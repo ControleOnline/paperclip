@@ -175,6 +175,7 @@ import {
   normalizeIssueIdentifier as normalizeIssueReferenceIdentifier,
 } from "@paperclipai/shared";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
+import { findActiveIssueLimitConflict } from "./heartbeat/active-issue-limit.js";
 import { isForeignKeyViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
@@ -12830,6 +12831,15 @@ export function issueService(db: Db) {
       await assertAssignableAgent(db, issueCompany.companyId, agentId, {
         kind: "work",
       });
+
+      const activeIssueLimit = await findActiveIssueLimitConflict(db, agentId, id);
+      if (activeIssueLimit) {
+        throw conflict("Issue checkout conflict", {
+          issueId: id,
+          reason: "agent_active_issue_limit",
+          ...activeIssueLimit,
+        });
+      }
 
       const now = new Date();
       const activePauseHold = await treeControlSvc.getActivePauseHoldGate(

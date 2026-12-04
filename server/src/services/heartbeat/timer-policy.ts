@@ -43,7 +43,7 @@ export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSele
     "skipTimerWhenNoActionableWork", "requireActionableTimerWork", "issueOnlyTimer"]) {
     if (heartbeat[key] !== undefined && typeof heartbeat[key] !== "boolean") return false;
   }
-  for (const key of ["intervalSec", "maxConcurrentRuns", "maxDailyRuns", "dailyRunLimit", "dailyRunCap", "maxRunsPerDay",
+  for (const key of ["intervalSec", "maxConcurrentRuns", "maxActiveIssues", "maxDailyRuns", "dailyRunLimit", "dailyRunCap", "maxRunsPerDay",
     "maxDailyCostCents", "dailyCostCentsLimit", "dailySpendCentsLimit", "dailyBudgetCents"]) {
     const v = heartbeat[key];
     if (v !== undefined && v !== null && v !== "" && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) return false;
