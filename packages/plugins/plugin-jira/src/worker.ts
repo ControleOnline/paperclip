@@ -1,0 +1,247 @@
+import { PLUGIN_RPC_ERROR_CODES, definePlugin, runWorker, type PluginContext, type PluginWebhookInput } from "@paperclipai/plugin-sdk";
+import { createJiraClient } from "./auth.js";
+import { parseConfig, type JiraConnectorConfig } from "./config.js";
+import type { FetchLike } from "./jira-client.js";
+import { HealthStore, LinkStore, emptyHealth, recordError } from "./link-store.js";
+import { PLUGIN_ID, SYNC_JOB_KEY } from "./manifest.js";
+import { SyncEngine } from "./sync-engine.js";
+import { parseWebhook, verifySignature } from "./webhook.js";
+
+export interface JiraPluginOptions {
+  fetch?: FetchLike;
+  now?: () => Date;
+}
+
+const RESOLUTIONS = ["keep_external", "dismiss", "unlink"] as const;
+
+function str(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * Host calls made outside a company-scoped invocation (scheduled jobs, webhooks)
+ * are only admitted for companies the plugin is configured for. For any other
+ * company the host answers with an invocation-scope denial
+ * ("company context is required"), which here just means "not configured".
+ */
+export function isCompanyScopeDenied(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  if ((error as { code?: unknown }).code === PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED) return true;
+  const message = error instanceof Error ? error.message : "";
+  return /is not allowed to perform "[^"]+": (?:company context is required|requested company|the current invocation is scoped)/.test(message);
+}
+
+function requireStr(params: Record<string, unknown>, key: string): string {
+  const value = str(params[key]);
+  if (!value) throw new Error(`${key} is required`);
+  return value;
+}
+
+export function createJiraPlugin(options: JiraPluginOptions = {}) {
+  let host: PluginContext | null = null;
+  const locks = new Map<string, Promise<unknown>>();
+  const now = options.now ?? (() => new Date());
+
+  function serialize<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = locks.get(key) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(fn);
+    locks.set(key, next.catch(() => undefined));
+    return next;
+  }
+
+  async function loadConfig(ctx: PluginContext, companyId: string): Promise<JiraConnectorConfig | null> {
+    const parsed = parseConfig(await ctx.config.get(companyId));
+    if (!parsed.config.enabled) return null;
+    if (parsed.errors.length > 0) {
+      const store = new HealthStore(ctx, companyId, `jira:${parsed.config.siteHost}:${companyId}`);
+      const health = await store.read();
+      recordError(health, { category: "config_invalid", message: parsed.errors.join("; "), at: now().toISOString() });
+      await store.write(health);
+      ctx.logger.warn("jira connector config invalid", { companyId, errors: parsed.errors });
+      return null;
+    }
+    return parsed.config;
+  }
+
+  async function withEngine<T>(ctx: PluginContext, companyId: string, fn: (engine: SyncEngine) => Promise<T>): Promise<T | null> {
+    return serialize(companyId, async () => {
+      const config = await loadConfig(ctx, companyId);
+      if (!config) return null;
+      const fetchImpl: FetchLike = options.fetch ?? ((url, init) => ctx.http.fetch(url, init));
+      let engine: SyncEngine | null = null;
+      try {
+        const client = await createJiraClient(ctx, companyId, config, fetchImpl);
+        engine = await SyncEngine.open({ ctx, pluginId: ctx.manifest.id ?? PLUGIN_ID, companyId, config, client, now });
+        return await fn(engine);
+      } catch (error) {
+        const store = new HealthStore(ctx, companyId, `jira:${config.siteHost}:${companyId}`);
+        const health = engine?.health ?? (await store.read());
+        const category = typeof error === "object" && error !== null && "category" in error ? (error as { category: never }).category : "provider_request";
+        recordError(health, { category, message: error instanceof Error ? error.message : String(error), at: now().toISOString() });
+        if (!engine) await store.write(health);
+        throw error;
+      } finally {
+        if (engine) await engine.close();
+      }
+    });
+  }
+
+  async function companyIds(ctx: PluginContext): Promise<string[]> {
+    const companies = await ctx.companies.list({ limit: 500 });
+    return companies.map((c) => c.id);
+  }
+
+  /**
+   * Companies with an enabled Jira config that this (company-less) invocation
+   * may act on. Every later host call passes the company id explicitly, so the
+   * host resolves it to that company's scope.
+   */
+  async function configuredCompanies(ctx: PluginContext): Promise<Array<{ companyId: string; config: ReturnType<typeof parseConfig> }>> {
+    const result: Array<{ companyId: string; config: ReturnType<typeof parseConfig> }> = [];
+    for (const companyId of await companyIds(ctx)) {
+      let raw: Record<string, unknown>;
+      try {
+        raw = await ctx.config.get(companyId);
+      } catch (error) {
+        if (isCompanyScopeDenied(error)) {
+          ctx.logger.debug("jira connector not configured for company; skipping", { companyId });
+          continue;
+        }
+        throw error;
+      }
+      const parsed = parseConfig(raw);
+      if (parsed.config.enabled) result.push({ companyId, config: parsed });
+    }
+    return result;
+  }
+
+  return definePlugin({
+    async setup(ctx) {
+      host = ctx;
+
+      ctx.jobs.register(SYNC_JOB_KEY, async (job) => {
+        const full = job.trigger !== "schedule";
+        const companies = await configuredCompanies(ctx);
+        if (companies.length === 0) ctx.logger.info("jira sync skipped: no company has the connector enabled");
+        for (const { companyId } of companies) {
+          try {
+            const stats = await withEngine(ctx, companyId, (engine) => engine.poll(full));
+            if (stats) ctx.logger.info("jira sync finished", { companyId, ...stats });
+          } catch (error) {
+            ctx.logger.error("jira sync failed", { companyId, error: error instanceof Error ? error.message : String(error) });
+          }
+        }
+      });
+
+      ctx.events.on("issue.updated", async (event) => {
+        if (!event.entityId) return;
+        try {
+          await withEngine(ctx, event.companyId, (engine) => engine.onIssueUpdated(event.entityId as string));
+        } catch (error) {
+          ctx.logger.warn("jira outbound projection failed", { issueId: event.entityId, error: error instanceof Error ? error.message : String(error) });
+        }
+      });
+
+      ctx.data.register("health", async (params) => {
+        const companyId = requireStr(params, "companyId");
+        const parsed = parseConfig(await ctx.config.get(companyId));
+        const instanceId = `jira:${parsed.config.siteHost}:${companyId}`;
+        const health = parsed.config.siteHost ? await new HealthStore(ctx, companyId, instanceId).read() : emptyHealth(instanceId);
+        return { enabled: parsed.config.enabled, configErrors: parsed.errors, configWarnings: parsed.warnings, health };
+      });
+
+      ctx.data.register("links", async (params) => {
+        const companyId = requireStr(params, "companyId");
+        const parsed = parseConfig(await ctx.config.get(companyId));
+        const links = await new LinkStore(ctx, companyId, parsed.config.siteHost).list();
+        return links.map((l) => ({
+          externalKey: l.externalKey,
+          externalTaskId: l.externalTaskId,
+          externalUrl: l.externalUrl,
+          issueId: l.issueId,
+          status: l.status,
+          statusDetail: l.statusDetail,
+          syncMode: l.syncMode,
+          runMode: l.runMode,
+          routing: l.routing,
+          lastInboundAt: l.lastInboundAt,
+          lastOutboundAt: l.lastOutboundAt,
+          lastReconcileAt: l.lastReconcileAt,
+          openConflicts: l.conflicts.filter((c) => c.status === "open"),
+        }));
+      });
+
+      ctx.data.register("issue-link", async (params) => {
+        const companyId = requireStr(params, "companyId");
+        const issueId = requireStr(params, "issueId");
+        const parsed = parseConfig(await ctx.config.get(companyId));
+        return (await new LinkStore(ctx, companyId, parsed.config.siteHost).getByIssue(issueId)) ?? null;
+      });
+
+      ctx.actions.register("sync-now", async (params) => {
+        const companyId = requireStr(params, "companyId");
+        return withEngine(ctx, companyId, (engine) => engine.poll(params.full === true));
+      });
+
+      ctx.actions.register("pause-link", async (params) => {
+        const companyId = requireStr(params, "companyId");
+        return withEngine(ctx, companyId, (engine) => engine.setPaused(requireStr(params, "externalTaskId"), true));
+      });
+
+      ctx.actions.register("resume-link", async (params) => {
+        const companyId = requireStr(params, "companyId");
+        return withEngine(ctx, companyId, (engine) => engine.setPaused(requireStr(params, "externalTaskId"), false));
+      });
+
+      ctx.actions.register("resolve-conflict", async (params) => {
+        const companyId = requireStr(params, "companyId");
+        const action = requireStr(params, "action") as (typeof RESOLUTIONS)[number];
+        if (!RESOLUTIONS.includes(action)) throw new Error(`action must be one of ${RESOLUTIONS.join(", ")}`);
+        return withEngine(ctx, companyId, (engine) => engine.resolveConflict(requireStr(params, "externalTaskId"), requireStr(params, "conflictId"), action));
+      });
+    },
+
+    async onWebhook(input: PluginWebhookInput) {
+      const ctx = host;
+      if (!ctx) throw new Error("plugin is not set up");
+      const hint = parseWebhook(input.rawBody, input.parsedBody, input.headers);
+      if (!hint) return;
+      for (const { companyId, config: parsed } of await configuredCompanies(ctx)) {
+        const config = parsed.config;
+        if (parsed.errors.length > 0) continue;
+        if (hint.siteHost && hint.siteHost !== config.siteHost && hint.siteHost !== "api.atlassian.com") continue;
+        let verified = false;
+        if (config.webhookSecret) {
+          const secret = await ctx.secrets.resolve(config.webhookSecret, { companyId, configPath: "webhookSecret" });
+          if (!verifySignature(input.rawBody, input.headers, secret)) {
+            const store = new HealthStore(ctx, companyId, `jira:${config.siteHost}:${companyId}`);
+            const health = await store.read();
+            recordError(health, { category: "webhook_signature", message: `rejected webhook ${input.requestId}`, at: now().toISOString() });
+            await store.write(health);
+            continue;
+          }
+          verified = true;
+        }
+        await withEngine(ctx, companyId, async (engine) => {
+          engine.health.lastWebhookAt = now().toISOString();
+          engine.health.webhookVerified = verified;
+          return engine.applyHint(hint.issueId);
+        });
+      }
+    },
+
+    async onValidateConfig(config) {
+      const parsed = parseConfig(config);
+      return { ok: parsed.errors.length === 0, errors: parsed.errors, warnings: parsed.warnings };
+    },
+
+    async onHealth() {
+      return { status: "ok", message: "Jira connector worker is running" };
+    },
+  });
+}
+
+const plugin = createJiraPlugin();
+
+export default plugin;
+runWorker(plugin, import.meta.url);

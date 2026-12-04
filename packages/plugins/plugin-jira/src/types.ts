@@ -1,0 +1,190 @@
+export const PROVIDER_KEY = "jira";
+
+export type StateCategory = "backlog" | "active" | "review" | "blocked" | "terminal";
+
+export type SyncMode = "import_only" | "export_only" | "bidirectional" | "observer" | "disabled";
+
+export type RunMode = "paperclip_controlled" | "symphony_compatible" | "external_observer";
+
+export type LinkStatus = "pending" | "healthy" | "conflict" | "error" | "paused" | "unlinked";
+
+export type ReopenPolicy = "reopen" | "follow_up";
+
+export type RoutingRuleKind =
+  | "comment_command"
+  | "custom_field"
+  | "label"
+  | "state_lane"
+  | "user_mapping"
+  | "default_route"
+  | "triage_fallback";
+
+export type ErrorCategory =
+  | "provider_auth"
+  | "provider_rate_limited"
+  | "provider_request"
+  | "provider_status"
+  | "provider_payload"
+  | "cursor_invalid"
+  | "webhook_signature"
+  | "config_invalid";
+
+export interface ExternalActor {
+  providerKey: string;
+  externalUserId: string;
+  displayName: string;
+  mappedUserId: string | null;
+  mappedAgentId: string | null;
+  isConnectorServiceAccount: boolean;
+}
+
+export interface ExternalTaskRef {
+  externalId: string;
+  externalKey: string | null;
+  state: string | null;
+}
+
+export interface ExternalAttachment {
+  id: string;
+  filename: string;
+  url: string;
+  mimeType: string | null;
+  size: number | null;
+}
+
+export interface ExternalWebLink {
+  title: string;
+  url: string;
+}
+
+export interface JiraEnvelope {
+  siteHost: string;
+  projectKey: string | null;
+  issueType: string | null;
+  statusId: string | null;
+  statusCategoryKey: string | null;
+  rawPriority: string | null;
+  components: string[];
+  parentKey: string | null;
+  attachments: ExternalAttachment[];
+  webLinks: ExternalWebLink[];
+  acceptanceCriteria: string | null;
+  customFields: Record<string, unknown>;
+  lossyNodes: string[];
+  stateMapped: boolean;
+}
+
+export interface ExternalTask {
+  providerKey: string;
+  externalId: string;
+  externalKey: string | null;
+  title: string;
+  description: string | null;
+  state: { name: string; category: StateCategory };
+  priority: number | null;
+  assignees: ExternalActor[];
+  labels: string[];
+  blockedBy: ExternalTaskRef[];
+  url: string | null;
+  branchName: string | null;
+  dueAt: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  revision: string | null;
+  envelope: JiraEnvelope;
+}
+
+export interface ExternalComment {
+  externalCommentId: string;
+  actor: ExternalActor;
+  body: string;
+  url: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface ConflictEntry {
+  id: string;
+  kind: "field" | "deletion" | "closure" | "routing" | "policy";
+  field: string | null;
+  baseValue: string | null;
+  externalValue: string | null;
+  paperclipValue: string | null;
+  detectedAt: string;
+  status: "open" | "resolved" | "dismissed";
+  resolution: string | null;
+}
+
+export interface BaseSnapshot {
+  title: string;
+  descriptionHash: string;
+  paperclipDescriptionHash: string;
+  stateName: string;
+  stateCategory: StateCategory;
+  paperclipStatus: string;
+}
+
+export interface HandoffEntry {
+  issueId: string;
+  endedAt: string;
+  cause: string;
+}
+
+export interface TaskLink {
+  id: string;
+  providerKey: string;
+  connectorInstanceId: string;
+  companyId: string;
+  projectId: string | null;
+  goalId: string | null;
+  issueId: string;
+  handoffHistory: HandoffEntry[];
+  externalWorkspaceId: string | null;
+  externalProjectId: string | null;
+  externalTaskId: string;
+  externalKey: string | null;
+  externalUrl: string | null;
+  originSide: "paperclip" | "external" | "manual_link";
+  syncMode: SyncMode;
+  runMode: RunMode;
+  fieldPolicy: Record<string, "external" | "paperclip" | "shared">;
+  baseSnapshot: BaseSnapshot;
+  lastExternalRevision: string | null;
+  lastPaperclipFingerprint: string | null;
+  lastInboundAt: string | null;
+  lastOutboundAt: string | null;
+  lastReconcileAt: string | null;
+  lastWakeAt: string | null;
+  expectedExternalState: string | null;
+  status: LinkStatus;
+  statusBeforePause: LinkStatus | null;
+  statusDetail: string | null;
+  routing: { ruleKind: RoutingRuleKind; agentId: string; fingerprint: string };
+  importedCommentIds: string[];
+  outboundKeys: string[];
+  conflicts: ConflictEntry[];
+  transitions: Array<{ at: string; from: LinkStatus; to: LinkStatus; cause: string }>;
+}
+
+export interface SyncError {
+  category: ErrorCategory;
+  message: string;
+  at: string;
+}
+
+export interface ConnectorHealth {
+  connectorInstanceId: string;
+  lastWebhookAt: string | null;
+  lastPollAt: string | null;
+  lastReconcileAt: string | null;
+  webhookVerified: boolean;
+  queueDepth: number;
+  retryCount: number;
+  conflictCount: number;
+  lastError: SyncError | null;
+  status: "healthy" | "degraded" | "error" | "paused";
+  pollCursor: string | null;
+  reconcileCursor: number;
+  warnings: string[];
+  errors: SyncError[];
+}

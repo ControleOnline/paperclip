@@ -1,0 +1,238 @@
+import type { ReopenPolicy, RoutingRuleKind, RunMode, StateCategory, SyncMode } from "./types.js";
+
+export interface SecretRef {
+  type: "secret_ref";
+  secretId: string;
+  version?: number | "latest";
+}
+
+export interface StateMappingEntry {
+  status: string;
+  category: StateCategory;
+}
+
+export interface RoutingRuleConfig {
+  kind: Exclude<RoutingRuleKind, "default_route" | "triage_fallback" | "comment_command">;
+  match: string;
+  field: string | null;
+  agentId: string;
+  enabled: boolean;
+}
+
+export interface TransitionMappingEntry {
+  paperclipStatus: string;
+  transition: string;
+}
+
+export interface WriteBackPolicy {
+  postBacklink: boolean;
+  postProgressComments: boolean;
+  postResultComment: boolean;
+  projectStatus: boolean;
+  allowPaperclipClosure: boolean;
+  transitions: TransitionMappingEntry[];
+}
+
+export type AuthMode = "oauth_connection" | "basic";
+
+export interface JiraConnectorConfig {
+  enabled: boolean;
+  authMode: AuthMode;
+  siteUrl: string;
+  siteHost: string;
+  cloudId: string | null;
+  oauthAccessToken: SecretRef | null;
+  email: string;
+  apiToken: SecretRef | null;
+  webhookSecret: SecretRef | null;
+  jql: string;
+  projectId: string | null;
+  goalId: string | null;
+  paperclipBaseUrl: string | null;
+  acceptanceCriteriaField: string | null;
+  maxImportedComments: number;
+  stateMapping: StateMappingEntry[];
+  routingRules: RoutingRuleConfig[];
+  defaultAgentId: string | null;
+  triageAgentId: string | null;
+  syncMode: SyncMode;
+  runMode: RunMode;
+  reopenPolicy: ReopenPolicy;
+  wakeOnExternalComment: boolean;
+  allowAutoClose: boolean;
+  wakeDebounceSeconds: number;
+  reconcileBatchSize: number;
+  pollOverlapMinutes: number;
+  serviceAccountId: string | null;
+  writeBack: WriteBackPolicy;
+}
+
+export interface ParsedConfig {
+  config: JiraConnectorConfig;
+  errors: string[];
+  warnings: string[];
+}
+
+const CATEGORIES: StateCategory[] = ["backlog", "active", "review", "blocked", "terminal"];
+const SYNC_MODES: SyncMode[] = ["import_only", "export_only", "bidirectional", "observer", "disabled"];
+const RUN_MODES: RunMode[] = ["paperclip_controlled", "symphony_compatible", "external_observer"];
+const RULE_KINDS: RoutingRuleConfig["kind"][] = ["custom_field", "label", "state_lane", "user_mapping"];
+
+function str(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function optStr(value: unknown): string | null {
+  const v = str(value);
+  return v.length > 0 ? v : null;
+}
+
+function bool(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function num(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function pick<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
+  return allowed.includes(value as T) ? (value as T) : fallback;
+}
+
+function records(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((v): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v));
+}
+
+export function isSecretRef(value: unknown): value is SecretRef {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    && (value as { type?: unknown }).type === "secret_ref"
+    && typeof (value as { secretId?: unknown }).secretId === "string";
+}
+
+export function normalizeName(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+function parseSiteUrl(raw: string, errors: string[]): { siteUrl: string; siteHost: string } {
+  if (!raw) return { siteUrl: "", siteHost: "" };
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:") errors.push("siteUrl must use https");
+    return { siteUrl: `${url.protocol}//${url.host}`, siteHost: url.host.toLowerCase() };
+  } catch {
+    errors.push("siteUrl is not a valid URL");
+    return { siteUrl: "", siteHost: "" };
+  }
+}
+
+export function parseConfig(raw: Record<string, unknown> | null | undefined): ParsedConfig {
+  const input = raw ?? {};
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const { siteUrl, siteHost } = parseSiteUrl(str(input.siteUrl), errors);
+  const writeBackRaw = (typeof input.writeBack === "object" && input.writeBack !== null ? input.writeBack : {}) as Record<string, unknown>;
+  const routingRaw = (typeof input.routing === "object" && input.routing !== null ? input.routing : {}) as Record<string, unknown>;
+
+  const stateMapping: StateMappingEntry[] = [];
+  for (const entry of records(input.stateMapping)) {
+    const status = str(entry.status);
+    const category = entry.category;
+    if (!status || !CATEGORIES.includes(category as StateCategory)) {
+      warnings.push(`Ignored invalid stateMapping entry for status "${status}"`);
+      continue;
+    }
+    stateMapping.push({ status: normalizeName(status), category: category as StateCategory });
+  }
+
+  const routingRules: RoutingRuleConfig[] = [];
+  for (const entry of records(routingRaw.rules)) {
+    const kind = entry.kind as RoutingRuleConfig["kind"];
+    const match = str(entry.match);
+    const agentId = str(entry.agentId);
+    if (!RULE_KINDS.includes(kind) || !match || !agentId) {
+      warnings.push(`Ignored invalid routing rule "${String(entry.kind)}:${match}"`);
+      continue;
+    }
+    if (kind === "custom_field" && !optStr(entry.field)) {
+      warnings.push(`Ignored custom_field routing rule without field for "${match}"`);
+      continue;
+    }
+    routingRules.push({ kind, match, field: optStr(entry.field), agentId, enabled: bool(entry.enabled, true) });
+  }
+
+  const transitions: TransitionMappingEntry[] = [];
+  for (const entry of records(writeBackRaw.transitions)) {
+    const paperclipStatus = str(entry.paperclipStatus);
+    const transition = str(entry.transition);
+    if (!paperclipStatus || !transition) continue;
+    transitions.push({ paperclipStatus, transition });
+  }
+
+  const config: JiraConnectorConfig = {
+    enabled: bool(input.enabled, false),
+    authMode: pick(input.authMode, ["oauth_connection", "basic"] as const, "oauth_connection"),
+    siteUrl,
+    siteHost,
+    cloudId: optStr(input.cloudId),
+    oauthAccessToken: isSecretRef(input.oauthAccessToken) ? input.oauthAccessToken : null,
+    email: str(input.email),
+    apiToken: isSecretRef(input.apiToken) ? input.apiToken : null,
+    webhookSecret: isSecretRef(input.webhookSecret) ? input.webhookSecret : null,
+    jql: str(input.jql),
+    projectId: optStr(input.projectId),
+    goalId: optStr(input.goalId),
+    paperclipBaseUrl: optStr(input.paperclipBaseUrl)?.replace(/\/+$/, "") ?? null,
+    acceptanceCriteriaField: optStr(input.acceptanceCriteriaField),
+    maxImportedComments: num(input.maxImportedComments, 20, 0, 100),
+    stateMapping,
+    routingRules,
+    defaultAgentId: optStr(routingRaw.defaultAgentId),
+    triageAgentId: optStr(routingRaw.triageAgentId),
+    syncMode: pick(input.syncMode, SYNC_MODES, "import_only"),
+    runMode: pick(input.runMode, RUN_MODES, "symphony_compatible"),
+    reopenPolicy: pick(input.reopenPolicy, ["reopen", "follow_up"] as const, "reopen"),
+    wakeOnExternalComment: bool(input.wakeOnExternalComment, true),
+    allowAutoClose: bool(input.allowAutoClose, false),
+    wakeDebounceSeconds: num(input.wakeDebounceSeconds, 60, 0, 3600),
+    reconcileBatchSize: num(input.reconcileBatchSize, 25, 1, 100),
+    pollOverlapMinutes: num(input.pollOverlapMinutes, 5, 1, 1440),
+    serviceAccountId: optStr(input.serviceAccountId),
+    writeBack: {
+      postBacklink: bool(writeBackRaw.postBacklink, true),
+      postProgressComments: bool(writeBackRaw.postProgressComments, true),
+      postResultComment: bool(writeBackRaw.postResultComment, true),
+      projectStatus: bool(writeBackRaw.projectStatus, true),
+      allowPaperclipClosure: bool(writeBackRaw.allowPaperclipClosure, false),
+      transitions,
+    },
+  };
+
+  if (config.enabled) {
+    if (!config.siteUrl) errors.push("siteUrl is required");
+    if (config.authMode === "oauth_connection" && !config.oauthAccessToken) {
+      errors.push("oauthAccessToken must reference the company secret that holds the Jira connection OAuth access token");
+    }
+    if (config.authMode === "basic" && !config.email) errors.push("email is required for basic auth");
+    if (config.authMode === "basic" && !config.apiToken) errors.push("apiToken must be a Paperclip secret reference for basic auth");
+    if (!config.jql) errors.push("jql is required");
+    if (!config.triageAgentId) errors.push("routing.triageAgentId is required so every import has an assignee");
+  }
+  if (config.stateMapping.length === 0) {
+    warnings.push("stateMapping is empty: Jira status categories are used (To Do=backlog, In Progress=active, Done=terminal)");
+  }
+  return { config, errors, warnings };
+}
+
+export function outboundAllowed(config: JiraConnectorConfig): boolean {
+  return config.syncMode === "bidirectional" || config.syncMode === "export_only";
+}
+
+export function inboundAllowed(config: JiraConnectorConfig): boolean {
+  return config.syncMode === "bidirectional" || config.syncMode === "import_only" || config.syncMode === "observer";
+}
+
+export function connectorInstanceId(companyId: string, config: JiraConnectorConfig): string {
+  return `jira:${config.siteHost}:${companyId}`;
+}
