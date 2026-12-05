@@ -1,0 +1,77 @@
+# Controle Online fork: compiles the managed-install payload of this branch on GitHub Actions
+# (the same build `paperclipai install --ref` runs), and publishes it as a release asset so the
+# servers (Frethical, Controle Online) only download and install it, without building locally.
+#
+# Install on a server (as the service user, Node 24.21.0):
+#   gh release download payload-<sha12> -R ControleOnline/paperclip -p '*.tar.gz'
+#   mkdir -p ~/.paperclip/cli/installs/git && tar -xzf paperclip-payload-<sha12>.tar.gz -C ~/.paperclip/cli/installs/git
+#   npx -y paperclipai@2026.1202.0 install --ref <sha> --repo ControleOnline/paperclip --yes   # reuses the payload
+name: Controle Online payload
+
+on:
+  push:
+    branches: [controleonline]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: controleonline-payload-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  payload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CLI_VERSION: 2026.1202.0
+      NODE_VERSION: 24.21.0
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Build the managed-install payload
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/pchome"
+          mkdir -p "$HOME"
+          cd "$HOME"
+          npx -y "paperclipai@${CLI_VERSION}" install --ref "${GITHUB_SHA}" --repo "${GITHUB_REPOSITORY}" --yes 2>&1 | tr '\r' '\n' | grep -viE 'npm warn|deprecat' | tail -80
+          ls -la "$HOME/.paperclip/cli/installs/git/"
+
+      - name: Package
+        id: pack
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/pchome/.paperclip/cli/installs/git"
+          dir=$(find "$root" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | head -1)
+          [ -n "$dir" ] || { echo "payload not found"; exit 1; }
+          name=$(basename "$dir")
+          tar -C "$root" -czf "paperclip-payload-${name}.tar.gz" "$name"
+          sha256sum "paperclip-payload-${name}.tar.gz" > "paperclip-payload-${name}.tar.gz.sha256"
+          ls -lh paperclip-payload-*
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paperclip-payload-${{ steps.pack.outputs.name }}
+          path: paperclip-payload-*
+          retention-days: 30
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="payload-${{ steps.pack.outputs.name }}"
+          notes="Payload de ${GITHUB_SHA} (branch ${GITHUB_REF_NAME}), Node ${NODE_VERSION}, linux-x64, CLI paperclipai@${CLI_VERSION}."
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" paperclip-payload-* -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" paperclip-payload-* -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "$notes"
+          fi
