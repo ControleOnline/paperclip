@@ -682,6 +682,15 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         },
       },
 
+      connections: {
+        async getAccessToken(connectionId, options = {}) {
+          return callHost("connections.getAccessToken", {
+            connectionId,
+            companyId: options.companyId,
+          });
+        },
+      },
+
       activity: {
         async log(entry): Promise<void> {
           await callHost("activity.log", {

@@ -790,6 +790,7 @@ Required SDK clients:
 - `ctx.jobs`
 - `ctx.http`
 - `ctx.secrets`
+- `ctx.connections`
 - `ctx.assets`
 - `ctx.activity`
 - `ctx.state`
@@ -879,6 +880,9 @@ export interface PluginContext {
   };
   secrets: {
     resolve(secretRef: { type: "secret_ref"; secretId: string; version?: number | "latest" }, options: { companyId: string; configPath?: string }): Promise<string>;
+  };
+  connections: {
+    getAccessToken(connectionId: string, options: { companyId: string }): Promise<{ accessToken: string; tokenType: string }>;
   };
   events: {
     on(name: string, fn: (event: unknown) => Promise<void>): void;
@@ -1586,6 +1590,8 @@ Rules:
 2. Save-time validation rejects refs to secrets outside the selected company.
 3. Secret refs resolve through the existing Paperclip secret provider system using explicit `companyId`.
 4. Plugin workers receive resolved secrets only at execution time, and resolution writes `secret_access_events` with `consumerType: "plugin_worker"`.
+
+A plugin that uses an existing OAuth app connection calls `ctx.connections.getAccessToken(connectionId, { companyId })` (capability `secrets.read-ref`). The host returns a valid access token and refreshes the connection first when the token is expired, so the refresh token never reaches the plugin. The call succeeds only for a shared, active connection in that company when one of the connection's credential secrets is bound to the plugin through a `secret_ref` config field. Personal and per-agent connections are refused.
 5. Secret values must never be written to:
    - plugin config JSON
    - activity logs

@@ -4045,6 +4045,10 @@ export function toolAccessService(
   }
 
   return {
+    resolvePluginConnectionHeaders: async (companyId: string, connectionId: string, pluginId: string): Promise<Record<string, string>> => {
+      const connection = await getConnectionRow(connectionId, companyId);
+      return resolveCredentialHeaders(connection, { actorType: "plugin", actorId: pluginId });
+    },
     /** Identity-only verification: no bot installation/repository access required. */
     verifyPersonalGitHubIdentity: async (companyId: string, connectionId: string, userId: string) => {
       const [connection] = await db.select().from(toolConnections).where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.id, connectionId), eq(toolConnections.enabled, true)));

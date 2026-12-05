@@ -74,6 +74,7 @@ import {
   writePluginLocalFolderTextAtomic,
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
+import { createDbPluginConnectionTokens } from "./plugin-connection-tokens.js";
 import { logActivity } from "./activity-log.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
@@ -780,6 +781,7 @@ export function buildHostServices(
   const stateStore = pluginStateStore(db);
   const pluginDb = pluginDatabaseService(db);
   const secretsHandler = createPluginSecretsHandler({ db, pluginId });
+  const connectionTokens = createDbPluginConnectionTokens(db, pluginId);
   const companies = companyService(db);
   const agents = agentService(db);
   const agentsLifecycle = createAgentLifecycle(db);
@@ -1808,6 +1810,14 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         return secretsHandler.resolve({ ...params, companyId });
+      },
+    },
+
+    connections: {
+      async getAccessToken(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        return connectionTokens.getAccessToken({ companyId, connectionId: params.connectionId });
       },
     },
 

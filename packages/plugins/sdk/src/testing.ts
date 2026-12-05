@@ -975,6 +975,12 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         return `resolved:${secretRef}`;
       },
     },
+    connections: {
+      async getAccessToken(connectionId) {
+        requireCapability(manifest, capabilitySet, "secrets.read-ref");
+        return { accessToken: `connection-token:${connectionId}`, tokenType: "Bearer" };
+      },
+    },
     activity: {
       async log(entry) {
         requireCapability(manifest, capabilitySet, "activity.log.write");

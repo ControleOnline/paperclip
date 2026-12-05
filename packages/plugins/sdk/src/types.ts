@@ -754,6 +754,40 @@ export interface PluginSecretsClient {
 }
 
 /**
+ * A short-lived access token for a company app connection.
+ *
+ * The host refreshes the connection when the token is expired or about to
+ * expire. The refresh token never leaves the host.
+ */
+export interface PluginConnectionAccessToken {
+  accessToken: string;
+  tokenType: string;
+}
+
+/**
+ * `ctx.connections` — use a company's existing OAuth app connection.
+ *
+ * Requires `secrets.read-ref` capability.
+ *
+ * The company must bind one of the connection's credential secrets to the
+ * plugin through a `secret_ref` field of the plugin config. Only connections
+ * with a shared organization credential are available to plugins.
+ */
+export interface PluginConnectionsClient {
+  /**
+   * Return a valid access token for the connection, refreshing it first when
+   * it is expired. Do not cache, log or persist the token.
+   *
+   * @param connectionId - Tool connection id or uid
+   * @param options.companyId - Company that owns the connection
+   */
+  getAccessToken(
+    connectionId: string,
+    options?: { companyId?: string },
+  ): Promise<PluginConnectionAccessToken>;
+}
+
+/**
  * Input for writing a plugin activity log entry.
  *
  * @see PLUGIN_SPEC.md §21.4 — Activity Log Changes
@@ -2317,6 +2351,9 @@ export interface PluginContext {
 
   /** Resolve secret references. Requires `secrets.read-ref`. */
   secrets: PluginSecretsClient;
+
+  /** Use existing OAuth app connections with host-side refresh. Requires `secrets.read-ref`. */
+  connections: PluginConnectionsClient;
 
   /** Write activity log entries. Requires `activity.log.write`. */
   activity: PluginActivityClient;
