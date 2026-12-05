@@ -455,6 +455,15 @@ export function prepareBundledPackage(sourceDir, destinationDir, { sourceRoot = 
   }
   writeFileSync(deployedPackagePath, `${JSON.stringify(stageBundledEsbuildOptionalDependencies(destinationDir,
     JSON.parse(readFileSync(deployedPackagePath, "utf8"))), null, 2)}\n`);
+
+  // ControleOnline fork: the staged copy is already built (files[] copied from the workspace) and lives outside
+  // the monorepo, so pack-time lifecycle scripts such as server's "pnpm run prepare:ui-dist && pnpm run build"
+  // cannot run there (../scripts is missing). npm pack of the staged copy must only pack it.
+  const packedManifest = JSON.parse(readFileSync(deployedPackagePath, "utf8"));
+  if (packedManifest.scripts) {
+    for (const lifecycle of ["prepack", "prepare", "postpack", "prepublishOnly"]) delete packedManifest.scripts[lifecycle];
+    writeFileSync(deployedPackagePath, `${JSON.stringify(packedManifest, null, 2)}\n`);
+  }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
