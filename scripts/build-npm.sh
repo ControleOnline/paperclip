@@ -77,6 +77,14 @@ node "$REPO_ROOT/scripts/prepare-npm-readme.mjs" \
   "$CLI_DIR/README.md" \
   "$README_ASSET_REF"
 
+# Managed git installs (`paperclipai install --ref`) stage @paperclipai/server with
+# prepare-bundled-package.mjs, which skips `prepack` and therefore needs server/ui-dist
+# to exist already. Build it here when missing so a git install can package the server.
+if [ ! -f "$REPO_ROOT/server/ui-dist/index.html" ]; then
+  echo "  [5b] Preparing server/ui-dist for bundled server packaging..."
+  PAPERCLIP_RELEASE_REUSE_UI_DIST=1 bash "$REPO_ROOT/scripts/prepare-server-ui-dist.sh"
+fi
+
 # ── Step 6: Summary ───────────────────────────────────────────────────────────
 BUNDLE_SIZE=$(wc -c < "$DIST_DIR/index.js" | xargs)
 echo "  [6/6] Build verification..."
