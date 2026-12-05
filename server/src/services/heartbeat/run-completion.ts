@@ -1,4 +1,5 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
+import { applyModelFallbackAfterFailure, restorePrimaryModelIfDue } from "../model-fallback.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
@@ -1114,6 +1115,50 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       await persistSessionState(finalizedRun);
     }
     await settleAgent();
+    await applyModelFallback(finalizedRun ?? null, outcome, runErrorMessage, runErrorCode, issueId);
+  }
+
+  /**
+   * ControleOnline fork (#5): move an agent to its next model option after a
+   * long allowance limit, or back to its primary model once due, and wake the
+   * task again on the new model. Never fails the completion.
+   */
+  async function applyModelFallback(
+    finalizedRun: Run | null,
+    outcome: RunSessionOutcome,
+    errorMessage: string | null | undefined,
+    errorCode: string | null | undefined,
+    issueId: string | null | undefined,
+  ) {
+    if (!finalizedRun) return;
+    try {
+      const current = await getAgent(finalizedRun.agentId);
+      if (!current) return;
+      if (outcome === "failed") {
+        const switched = await applyModelFallbackAfterFailure(db, {
+          agent: current,
+          runId: finalizedRun.id,
+          errorCode: errorCode ?? finalizedRun.errorCode,
+          errorFamily: readHeartbeatRunErrorFamily(finalizedRun),
+          errorMessage: errorMessage ?? finalizedRun.error,
+        });
+        if (switched && issueId) {
+          await enqueueWakeup(current.id, {
+            source: "automation",
+            triggerDetail: "system",
+            reason: "model_fallback_retry",
+            payload: { issueId, previousRunId: finalizedRun.id, model: switched.label },
+            idempotencyKey: `model_fallback:${finalizedRun.id}`,
+            requestedByActorType: "system",
+            contextSnapshot: { issueId, taskKey: issueId, wakeReason: "model_fallback_retry", forceFreshSession: true },
+          });
+        }
+        if (switched) return;
+      }
+      await restorePrimaryModelIfDue(db, current);
+    } catch (err) {
+      logger.warn({ err, runId: finalizedRun.id }, "model fallback evaluation failed");
+    }
   }
 
   /**

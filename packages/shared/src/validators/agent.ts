@@ -72,8 +72,33 @@ export const createAgentInstructionsBundleSchema = z.object({
   }),
 });
 
+/**
+ * ControleOnline fork: ordered (adapter, model) options an agent moves through
+ * when its current model is out of allowance (daily quota, no credit) or is
+ * unavailable. `adapterType` defaults to the agent's primary adapter. An
+ * option keeps the primary adapter config (without its model when the adapter
+ * differs) and merges its own `adapterConfig` over it.
+ * After `restoreAfterMinutes` the agent returns to its primary configuration.
+ */
+export const modelFallbackOptionSchema = z.object({
+  adapterType: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  adapterConfig: z.record(z.string(), z.unknown()).optional(),
+}).strict().refine((option) => Boolean(option.model || option.adapterType || option.adapterConfig), {
+  message: "A model fallback option needs a model, an adapterType or an adapterConfig",
+});
+
+export const modelFallbackPolicySchema = z.object({
+  options: z.array(modelFallbackOptionSchema).max(10),
+  restoreAfterMinutes: z.number().int().min(1).max(7 * 24 * 60).optional(),
+}).strict();
+
+export type ModelFallbackOption = z.infer<typeof modelFallbackOptionSchema>;
+export type ModelFallbackPolicy = z.infer<typeof modelFallbackPolicySchema>;
+
 export const agentRuntimeConfigSchema = z.object({
   aiConnection: aiConnectionBindingSchema.optional(),
+  modelFallback: modelFallbackPolicySchema.optional(),
   debug: z.object({
     providerTrace: z.literal("raw").optional(),
   }).strict().optional(),

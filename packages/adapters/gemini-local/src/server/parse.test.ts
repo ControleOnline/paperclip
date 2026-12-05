@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  classifyGeminiLimit,
   createGeminiJsonlParser,
   detectGeminiAuthRequired,
   isGeminiTransientNetworkError,
@@ -247,5 +248,20 @@ describe("Gemini accounting semantics", () => {
   it("preserves explicit zero and distinguishes absent prices", () => {
     expect(parseGeminiJsonl(JSON.stringify({ type: "result", total_cost_usd: 0 })).costUsd).toBe(0);
     expect(parseGeminiJsonl(JSON.stringify({ type: "result" })).costUsd).toBeNull();
+  });
+});
+
+describe("classifyGeminiLimit", () => {
+  const run = (stderr: string) => classifyGeminiLimit({ parsed: null, stdout: "", stderr });
+  it("treats a daily quota or missing credit as a long limit", () => {
+    expect(run("[API Error: You have exhausted your daily quota on this model.]")).toBe("quota");
+    expect(run("Quota exceeded for quota metric 'Generate Content API requests per day'")).toBe("quota");
+  });
+  it("treats a per-minute limit as a rate limit", () => {
+    expect(run("429 Too Many Requests: Quota exceeded for metric tokens per minute")).toBe("rate_limit");
+    expect(run("RESOURCE_EXHAUSTED: rate limit")).toBe("rate_limit");
+  });
+  it("ignores other failures", () => {
+    expect(run("Gemini exited with code 1")).toBeNull();
   });
 });

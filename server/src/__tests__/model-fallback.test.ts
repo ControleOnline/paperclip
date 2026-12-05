@@ -1,0 +1,96 @@
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, applyPendingMigrations, closeRegisteredClients, companies, createDb } from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { applyModelFallbackAfterFailure, modelSwitchedSince, restorePrimaryModelIfDue, shouldSwitchModelAfterFailure } from "../services/model-fallback.js";
+
+describe("model fallback trigger", () => {
+  it.each([
+    ["[API Error: You have exhausted your daily quota on this model.]", null, null],
+    ["Your credit balance is too low to access the API", null, null],
+    ["HTTP 402 Payment Required", null, null],
+    ["The model grok-5 does not exist or you do not have access to it", null, null],
+    ["", "model_not_found", null],
+    ["Claude usage limit reached", "provider_quota", "provider_quota"],
+  ])("switches on %j (code %s)", (errorMessage, errorCode, errorFamily) => {
+    expect(shouldSwitchModelAfterFailure({ errorMessage, errorCode, errorFamily })).toBe(true);
+  });
+
+  it.each([
+    ["429 Too Many Requests: rate limit of 15 requests per minute exceeded", null, "transient_upstream"],
+    ["Quota exceeded for metric: generate_content tokens per minute (TPM)", null, "provider_quota"],
+    ["You have exhausted your capacity on this model. Your quota will reset after 12s.", null, "provider_quota"],
+    ["Gemini exited with code 1", "adapter_failed", null],
+  ])("does not switch on %j", (errorMessage, errorCode, errorFamily) => {
+    expect(shouldSwitchModelAfterFailure({ errorMessage, errorCode, errorFamily })).toBe(false);
+  });
+});
+
+const externalDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
+const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)("model fallback on an agent", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  beforeAll(async () => {
+    if (externalDatabaseUrl) { await applyPendingMigrations(externalDatabaseUrl); db = createDb(externalDatabaseUrl); }
+    else {
+      database = await startEmbeddedPostgresTestDatabase("paperclip-model-fallback-");
+      db = createDb(database.connectionString);
+    }
+  }, 30_000);
+  afterAll(async () => { if (externalDatabaseUrl) await closeRegisteredClients(externalDatabaseUrl); await database?.cleanup(); }, 60_000);
+
+  async function seed(runtimeConfig: Record<string, unknown>) {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Fallback tests", issuePrefix: companyId.slice(0, 8) });
+    await db.insert(agents).values({ id: agentId, companyId, name: "QA", role: "qa", adapterType: "gemini_local",
+      adapterConfig: { model: "gemini-flash-latest", cwd: "/work" }, runtimeConfig });
+    const load = async () => (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!;
+    return { companyId, agentId, load };
+  }
+  const quota = { errorCode: "provider_quota", errorFamily: "provider_quota",
+    errorMessage: "[API Error: You have exhausted your daily quota on this model.]" };
+
+  it("walks the ordered options on long limits and returns to the primary model when due", async () => {
+    const { load } = await seed({ modelFallback: { restoreAfterMinutes: 30, options: [
+      { model: "gemini-flash-lite-latest" },
+      { adapterType: "claude_local", model: "claude-haiku-4-5", adapterConfig: { timeoutSec: 600 } },
+    ] } });
+    const t0 = new Date("2026-12-05T12:00:00Z");
+
+    const first = await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...quota, now: t0 });
+    expect(first?.label).toBe("gemini_local/gemini-flash-lite-latest");
+    let agent = await load();
+    expect(agent.adapterType).toBe("gemini_local");
+    expect(agent.adapterConfig).toEqual({ model: "gemini-flash-lite-latest", cwd: "/work" });
+    expect(modelSwitchedSince(agent, new Date(t0.getTime() - 1000))).toBe(true);
+
+    // A per-minute limit keeps the current option.
+    expect(await applyModelFallbackAfterFailure(db, { agent, runId: randomUUID(),
+      errorFamily: "transient_upstream", errorMessage: "rate limit: 15 requests per minute", now: t0 })).toBeNull();
+
+    const second = await applyModelFallbackAfterFailure(db, { agent, runId: randomUUID(), ...quota, now: t0 });
+    expect(second?.label).toBe("claude_local/claude-haiku-4-5");
+    agent = await load();
+    expect(agent.adapterType).toBe("claude_local");
+    expect(agent.adapterConfig).toEqual({ cwd: "/work", timeoutSec: 600, model: "claude-haiku-4-5" });
+
+    // No option left: the agent stays where it is.
+    expect(await applyModelFallbackAfterFailure(db, { agent, runId: randomUUID(), ...quota, now: t0 })).toBeNull();
+
+    expect(await restorePrimaryModelIfDue(db, agent, new Date(t0.getTime() + 29 * 60_000))).toBe(false);
+    expect(await restorePrimaryModelIfDue(db, agent, new Date(t0.getTime() + 31 * 60_000))).toBe(true);
+    agent = await load();
+    expect(agent.adapterType).toBe("gemini_local");
+    expect(agent.adapterConfig).toEqual({ model: "gemini-flash-latest", cwd: "/work" });
+    expect((agent.runtimeConfig as Record<string, unknown>).modelFallbackState).toBeUndefined();
+    expect((agent.runtimeConfig as Record<string, unknown>).modelFallback).toBeDefined();
+  });
+
+  it("leaves an agent without a fallback list unchanged", async () => {
+    const { load } = await seed({});
+    expect(await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...quota })).toBeNull();
+    expect((await load()).adapterConfig).toEqual({ model: "gemini-flash-latest", cwd: "/work" });
+  });
+});

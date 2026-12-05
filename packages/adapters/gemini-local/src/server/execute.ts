@@ -59,6 +59,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { DEFAULT_GEMINI_LOCAL_MODEL, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import {
+  classifyGeminiLimit,
   describeGeminiFailure,
   detectGeminiAuthRequired,
   isGeminiTransientNetworkError,
@@ -728,6 +729,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         stderrLine ||
         `Gemini exited with code ${attempt.proc.exitCode ?? -1}`;
       const failed = (attempt.proc.exitCode ?? 0) !== 0;
+      const limit = failed
+        ? classifyGeminiLimit({ parsed: attempt.parsed.resultEvent, stdout: attempt.proc.stdout, stderr: attempt.proc.stderr })
+        : null;
       const clearSessionForTurnLimit = isGeminiTurnLimitResult(
         attempt.parsed.resultEvent,
         attempt.proc.exitCode,
@@ -777,7 +781,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? "max_turns_exhausted"
           : failed && networkUnavailable
           ? "gemini_network_unavailable"
+          : limit === "quota"
+          ? "provider_quota"
+          : limit === "rate_limit"
+          ? "gemini_rate_limited"
           : null,
+        errorFamily: limit === "quota" ? "provider_quota" : limit === "rate_limit" ? "transient_upstream" : null,
         usage: attempt.parsed.usage,
         sessionId: resolvedSessionId,
         sessionParams: resolvedSessionParams,
