@@ -2622,6 +2622,7 @@ export function heartbeatService(
           readNonEmptyString(context.executionIdentityCause) ??
           readNonEmptyString(context.wakeReason) ??
           "dispatch",
+        assignmentWake: run.invocationSource === "assignment",
       }));
       // Initialization has persisted the active context, including an explicit
       // absence of identity inherited from an automatic continuation.

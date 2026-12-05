@@ -491,4 +491,30 @@ const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPos
     expect(retry.cause).toBe("company_default");
   });
 
+  it("gives an assignment-class wake of the task the person it resolved instead of a company-default origin", async () => {
+    const input = await seed();
+    const origin = await initializeRunIdentity(db, { ...input, messageIds: [], responsibleUserId: "default-owner", cause: "company_default" });
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: input.companyId, agentId: input.agentId, status: "running",
+      contextSnapshot: { issueId: input.issueId } });
+    const woken = await initializeRunIdentity(db, { companyId: input.companyId, runId, issueId: input.issueId,
+      parentContextId: origin.id, responsibleUserId: "owner", cause: "issue_unblock_requested", assignmentWake: true });
+    expect(woken).toMatchObject({ responsibleUserId: "owner", cause: "issue_unblock_requested" });
+    expect(woken.parentContextId).toBe(origin.id);
+  });
+
+  it("keeps the company-default origin for an automatic continuation or a wake that resolved no person", async () => {
+    const input = await seed();
+    const origin = await initializeRunIdentity(db, { ...input, messageIds: [], responsibleUserId: "default-owner", cause: "company_default" });
+    for (const wake of [
+      { assignmentWake: false, responsibleUserId: "owner", cause: "issue_continuation_needed" },
+      { assignmentWake: true, responsibleUserId: "default-owner", cause: "company_default" },
+    ]) {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId: input.companyId, agentId: input.agentId, status: "running" });
+      const continued = await initializeRunIdentity(db, { companyId: input.companyId, runId, parentContextId: origin.id, ...wake });
+      expect(continued).toMatchObject({ responsibleUserId: "default-owner", cause: "company_default" });
+    }
+  });
+
 });

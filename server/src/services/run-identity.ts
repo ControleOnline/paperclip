@@ -228,6 +228,15 @@ export async function initializeRunIdentity(
     parentRunId?: string | null;
     parentContextId?: string | null;
     cause: string;
+    /**
+     * The run is a new assignment-class wake of its task (an assignment, or a
+     * plugin's requestWakeup for the issue), not an automatic continuation.
+     * When the task's saved identity is only the company default and this
+     * wake resolved an accountable person (for example the issue's responsible
+     * user), the run takes that person, like a run assigned to the issue,
+     * instead of inheriting the absence of a person.
+     */
+    assignmentWake?: boolean;
   },
 ) {
   return db.transaction(async (tx) => {
@@ -344,7 +353,12 @@ export async function initializeRunIdentity(
     if (parentId && !origin)
       throw forbidden("Originating execution identity is unavailable");
     const connectionRecipient = acceptedConnectionRecipient(interaction);
-    const identity = operatorIdentity
+    const replacesCompanyDefault = !operatorIdentity && !isRetry && input.assignmentWake === true
+      && origin?.cause === "company_default" && input.cause !== "company_default"
+      && Boolean(input.responsibleUserId);
+    const identity = replacesCompanyDefault
+      ? { responsibleUserId: input.responsibleUserId, cause: input.cause }
+      : operatorIdentity
       ? { responsibleUserId: operatorIdentity.actorId, cause: operatorIdentity.cause }
       : !isRetry && connectionRecipient && origin?.responsibleUserId !== connectionRecipient
         ? { responsibleUserId: connectionRecipient, cause: "connection_handoff" }
