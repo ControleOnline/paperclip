@@ -84,6 +84,12 @@ if [ ! -f "$REPO_ROOT/server/ui-dist/index.html" ]; then
   echo "  [5b] Preparing server/ui-dist for bundled server packaging..."
   PAPERCLIP_RELEASE_REUSE_UI_DIST=1 bash "$REPO_ROOT/scripts/prepare-server-ui-dist.sh"
 fi
+# Same skills copy release.sh does: these packages list "skills" in their published files.
+for pkg_dir in server packages/adapters/claude-local packages/adapters/codex-local; do
+  if [ -d "$REPO_ROOT/skills" ] && [ ! -d "$REPO_ROOT/$pkg_dir/skills" ]; then
+    cp -r "$REPO_ROOT/skills" "$REPO_ROOT/$pkg_dir/skills"
+  fi
+done
 
 # ── Step 6: Summary ───────────────────────────────────────────────────────────
 BUNDLE_SIZE=$(wc -c < "$DIST_DIR/index.js" | xargs)
