@@ -258,6 +258,8 @@ export type {
   PluginLaunchersClient,
   PluginHttpClient,
   PluginSecretsClient,
+  PluginConnectionsClient,
+  PluginConnectionAccessToken,
   PluginActivityClient,
   PluginActivityLogEntry,
   PluginStateClient,

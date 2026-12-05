@@ -1,6 +1,6 @@
 import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspacePrepareResult, PluginWorkspaceResult } from "./workspace-provider.js";
 import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
-import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity } from "./types.js";
+import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity, PluginConnectionAccessToken } from "./types.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
 import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
 /**
@@ -1804,6 +1804,12 @@ export interface WorkerToHostMethods {
   "secrets.resolve": [
     params: { secretRef: string | EnvSecretRefBinding; companyId?: string; configPath?: string },
     result: string,
+  ];
+
+  // Connections
+  "connections.getAccessToken": [
+    params: { connectionId: string; companyId?: string },
+    result: PluginConnectionAccessToken,
   ];
 
   // Activity

@@ -159,6 +159,14 @@ export interface HostServices {
     ): Promise<string>;
   };
 
+  /** Provides `connections.getAccessToken`. */
+  connections: {
+    getAccessToken(
+      params: WorkerToHostMethods["connections.getAccessToken"][0],
+      context?: WorkerHostCallContext,
+    ): Promise<WorkerToHostMethods["connections.getAccessToken"][1]>;
+  };
+
   /** Provides `activity.log`. */
   activity: {
     log(params: {
@@ -420,6 +428,9 @@ const METHOD_CAPABILITY_MAP: Record<WorkerToHostMethodName, PluginCapability | n
 
   // Secrets
   "secrets.resolve": "secrets.read-ref",
+
+  // Connections
+  "connections.getAccessToken": "secrets.read-ref",
 
   // Activity
   "activity.log": "activity.log.write",
@@ -795,6 +806,12 @@ export function createHostClientHandlers(
     "secrets.resolve": gated("secrets.resolve", async (params, context) => {
       const companyId = resolveRequiredCompanyId("secrets.resolve", params, context);
       return services.secrets.resolve({ ...params, companyId }, context);
+    }),
+
+    // Connections
+    "connections.getAccessToken": gated("connections.getAccessToken", async (params, context) => {
+      const companyId = resolveRequiredCompanyId("connections.getAccessToken", params, context);
+      return services.connections.getAccessToken({ ...params, companyId }, context);
     }),
 
     // Activity
