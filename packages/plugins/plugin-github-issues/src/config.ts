@@ -1,0 +1,285 @@
+import type { ReopenPolicy, RoutingRuleKind, RunMode, StateCategory, SyncMode } from "./types.js";
+
+export interface SecretRef {
+  type: "secret_ref";
+  secretId: string;
+  version?: number | "latest";
+}
+
+export interface StateMappingEntry {
+  status: string;
+  category: StateCategory;
+}
+
+export interface RoutingRuleConfig {
+  kind: Extract<RoutingRuleKind, "label" | "project_column" | "user_mapping">;
+  match: string;
+  agentId: string;
+  enabled: boolean;
+}
+
+export interface TransitionMappingEntry {
+  paperclipStatus: string;
+  addLabels: string[];
+  removeLabels: string[];
+  column: string | null;
+}
+
+export interface WriteBackPolicy {
+  postBacklink: boolean;
+  postProgressComments: boolean;
+  postResultComment: boolean;
+  projectStatus: boolean;
+  allowPaperclipClosure: boolean;
+  transitions: TransitionMappingEntry[];
+}
+
+export interface ProjectConfig {
+  owner: string;
+  ownerType: "organization" | "user";
+  number: number;
+  statusField: string;
+  columns: string[];
+}
+
+export type AuthMode = "token" | "connection";
+
+export interface GitHubConnectorConfig {
+  enabled: boolean;
+  authMode: AuthMode;
+  token: SecretRef | null;
+  connectionId: string | null;
+  apiBaseUrl: string;
+  webBaseUrl: string;
+  host: string;
+  owner: string;
+  repositories: string[];
+  labels: string[];
+  project: ProjectConfig | null;
+  webhookSecret: SecretRef | null;
+  projectId: string | null;
+  goalId: string | null;
+  paperclipBaseUrl: string | null;
+  maxImportedComments: number;
+  stateMapping: StateMappingEntry[];
+  routingRules: RoutingRuleConfig[];
+  agentLabelPrefix: string;
+  defaultAgentId: string | null;
+  triageAgentId: string | null;
+  syncMode: SyncMode;
+  runMode: RunMode;
+  reopenPolicy: ReopenPolicy;
+  wakeOnExternalComment: boolean;
+  allowAutoClose: boolean;
+  wakeDebounceSeconds: number;
+  reconcileBatchSize: number;
+  pollOverlapMinutes: number;
+  serviceAccountLogin: string | null;
+  writeBack: WriteBackPolicy;
+}
+
+export interface ParsedConfig {
+  config: GitHubConnectorConfig;
+  errors: string[];
+  warnings: string[];
+}
+
+const CATEGORIES: StateCategory[] = ["backlog", "active", "review", "blocked", "terminal"];
+const SYNC_MODES: SyncMode[] = ["import_only", "export_only", "bidirectional", "observer", "disabled"];
+const RUN_MODES: RunMode[] = ["paperclip_controlled", "symphony_compatible", "external_observer"];
+const RULE_KINDS: RoutingRuleConfig["kind"][] = ["label", "project_column", "user_mapping"];
+const NAME = /^[A-Za-z0-9_.-]+$/;
+
+function str(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function optStr(value: unknown): string | null {
+  const v = str(value);
+  return v.length > 0 ? v : null;
+}
+
+function bool(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function num(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function pick<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
+  return allowed.includes(value as T) ? (value as T) : fallback;
+}
+
+function obj(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+function records(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((v): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v));
+}
+
+function strings(value: unknown): string[] {
+  const list = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
+  return [...new Set(list.map(str).filter((v) => v.length > 0))];
+}
+
+export function isSecretRef(value: unknown): value is SecretRef {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    && (value as { type?: unknown }).type === "secret_ref"
+    && typeof (value as { secretId?: unknown }).secretId === "string";
+}
+
+export function normalizeName(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+function parseApiBase(raw: string, errors: string[]): { apiBaseUrl: string; webBaseUrl: string; host: string } {
+  const value = raw || "https://api.github.com";
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:") errors.push("apiBaseUrl must use https");
+    const apiBaseUrl = `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, "")}`;
+    const host = url.host.toLowerCase();
+    const webHost = host === "api.github.com" ? "github.com" : host;
+    return { apiBaseUrl, webBaseUrl: `https://${webHost}`, host: webHost };
+  } catch {
+    errors.push("apiBaseUrl is not a valid URL");
+    return { apiBaseUrl: "https://api.github.com", webBaseUrl: "https://github.com", host: "github.com" };
+  }
+}
+
+export function parseConfig(raw: Record<string, unknown> | null | undefined): ParsedConfig {
+  const input = raw ?? {};
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const { apiBaseUrl, webBaseUrl, host } = parseApiBase(str(input.apiBaseUrl), errors);
+  const writeBackRaw = obj(input.writeBack);
+  const routingRaw = obj(input.routing);
+  const projectRaw = obj(input.project);
+  const owner = str(input.owner);
+
+  const repositories: string[] = [];
+  for (const entry of strings(input.repositories)) {
+    const full = entry.includes("/") ? entry : `${owner}/${entry}`;
+    const [repoOwner, repoName, extra] = full.split("/");
+    if (!repoOwner || !repoName || extra !== undefined || !NAME.test(repoOwner) || !NAME.test(repoName)) {
+      warnings.push(`Ignored invalid repository "${entry}"`);
+      continue;
+    }
+    if (normalizeName(repoOwner) !== normalizeName(owner)) {
+      warnings.push(`Ignored repository "${entry}" outside owner ${owner}`);
+      continue;
+    }
+    repositories.push(`${repoOwner}/${repoName}`);
+  }
+
+  const stateMapping: StateMappingEntry[] = [];
+  for (const entry of records(input.stateMapping)) {
+    const status = str(entry.status);
+    if (!status || !CATEGORIES.includes(entry.category as StateCategory)) {
+      warnings.push(`Ignored invalid stateMapping entry for "${status}"`);
+      continue;
+    }
+    stateMapping.push({ status: normalizeName(status), category: entry.category as StateCategory });
+  }
+
+  const routingRules: RoutingRuleConfig[] = [];
+  for (const entry of records(routingRaw.rules)) {
+    const kind = entry.kind as RoutingRuleConfig["kind"];
+    const match = str(entry.match);
+    const agentId = str(entry.agentId);
+    if (!RULE_KINDS.includes(kind) || !match || !agentId) {
+      warnings.push(`Ignored invalid routing rule "${String(entry.kind)}:${match}"`);
+      continue;
+    }
+    routingRules.push({ kind, match, agentId, enabled: bool(entry.enabled, true) });
+  }
+
+  const transitions: TransitionMappingEntry[] = [];
+  for (const entry of records(writeBackRaw.transitions)) {
+    const paperclipStatus = str(entry.paperclipStatus);
+    if (!paperclipStatus) continue;
+    const t = { paperclipStatus, addLabels: strings(entry.addLabels), removeLabels: strings(entry.removeLabels), column: optStr(entry.column) };
+    if (t.addLabels.length === 0 && t.removeLabels.length === 0 && !t.column) continue;
+    transitions.push(t);
+  }
+
+  const projectNumber = num(projectRaw.number, 0, 0, 1_000_000);
+  const projectOwner = str(projectRaw.owner) || owner;
+  const project: ProjectConfig | null = projectNumber > 0
+    ? {
+      owner: projectOwner,
+      ownerType: pick(projectRaw.ownerType, ["organization", "user"] as const, "organization"),
+      number: projectNumber,
+      statusField: str(projectRaw.statusField) || "Status",
+      columns: strings(projectRaw.columns),
+    }
+    : null;
+
+  const config: GitHubConnectorConfig = {
+    enabled: bool(input.enabled, false),
+    authMode: pick(input.authMode, ["token", "connection"] as const, "token"),
+    token: isSecretRef(input.token) ? input.token : null,
+    connectionId: optStr(input.connectionId),
+    apiBaseUrl,
+    webBaseUrl,
+    host,
+    owner,
+    repositories,
+    labels: strings(input.labels),
+    project,
+    webhookSecret: isSecretRef(input.webhookSecret) ? input.webhookSecret : null,
+    projectId: optStr(input.projectId),
+    goalId: optStr(input.goalId),
+    paperclipBaseUrl: optStr(input.paperclipBaseUrl)?.replace(/\/+$/, "") ?? null,
+    maxImportedComments: num(input.maxImportedComments, 20, 0, 100),
+    stateMapping,
+    routingRules,
+    agentLabelPrefix: typeof routingRaw.agentLabelPrefix === "string" ? normalizeName(routingRaw.agentLabelPrefix) : "agent:",
+    defaultAgentId: optStr(routingRaw.defaultAgentId),
+    triageAgentId: optStr(routingRaw.triageAgentId),
+    syncMode: pick(input.syncMode, SYNC_MODES, "import_only"),
+    runMode: pick(input.runMode, RUN_MODES, "symphony_compatible"),
+    reopenPolicy: pick(input.reopenPolicy, ["reopen", "follow_up"] as const, "reopen"),
+    wakeOnExternalComment: bool(input.wakeOnExternalComment, true),
+    allowAutoClose: bool(input.allowAutoClose, false),
+    wakeDebounceSeconds: num(input.wakeDebounceSeconds, 60, 0, 3600),
+    reconcileBatchSize: num(input.reconcileBatchSize, 25, 1, 100),
+    pollOverlapMinutes: num(input.pollOverlapMinutes, 5, 1, 1440),
+    serviceAccountLogin: optStr(input.serviceAccountLogin),
+    writeBack: {
+      postBacklink: bool(writeBackRaw.postBacklink, true),
+      postProgressComments: bool(writeBackRaw.postProgressComments, true),
+      postResultComment: bool(writeBackRaw.postResultComment, true),
+      projectStatus: bool(writeBackRaw.projectStatus, true),
+      allowPaperclipClosure: bool(writeBackRaw.allowPaperclipClosure, false),
+      transitions,
+    },
+  };
+
+  if (config.enabled) {
+    if (!config.owner || !NAME.test(config.owner)) errors.push("owner (GitHub organization or user) is required");
+    if (config.authMode === "token" && !config.token) errors.push("token must reference the company secret that holds a GitHub token");
+    if (config.authMode === "connection" && !config.connectionId) errors.push("connectionId is required for connection auth");
+    if (!config.triageAgentId) errors.push("routing.triageAgentId is required so every import has an assignee");
+    if (config.labels.length === 0 && !config.project?.columns.length) {
+      warnings.push("No labels or project columns filter the candidates: every open issue of the selected repositories is imported");
+    }
+  }
+  return { config, errors, warnings };
+}
+
+export function outboundAllowed(config: GitHubConnectorConfig): boolean {
+  return config.syncMode === "bidirectional" || config.syncMode === "export_only";
+}
+
+export function inboundAllowed(config: GitHubConnectorConfig): boolean {
+  return config.syncMode === "bidirectional" || config.syncMode === "import_only" || config.syncMode === "observer";
+}
+
+export function connectorInstanceId(companyId: string, config: Pick<GitHubConnectorConfig, "host" | "owner">): string {
+  return `github:${config.host}:${normalizeName(config.owner)}:${companyId}`;
+}

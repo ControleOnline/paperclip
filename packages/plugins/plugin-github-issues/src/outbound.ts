@@ -1,0 +1,185 @@
+import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
+import { normalizeName, outboundAllowed, type GitHubConnectorConfig } from "./config.js";
+import type { GitHubClient, ProjectMeta } from "./github-client.js";
+import { syncMarker } from "./task-packet.js";
+import type { ConnectorHealth, TaskLink } from "./types.js";
+
+const RESULT_MAX_CHARS = 8000;
+const MILESTONE_STATUSES = new Set(["in_progress", "in_review", "done", "blocked", "cancelled"]);
+
+export interface OutboundDeps {
+  ctx: Pick<PluginContext, "issues" | "agents" | "activity" | "logger">;
+  companyId: string;
+  config: GitHubConnectorConfig;
+  client: GitHubClient;
+  health: ConnectorHealth;
+  instanceId: string;
+  now: () => Date;
+  projectItemId: (link: TaskLink) => Promise<string | null>;
+}
+
+export function issueUrl(config: GitHubConnectorConfig, issue: Pick<Issue, "id" | "identifier">): string | null {
+  return config.paperclipBaseUrl ? `${config.paperclipBaseUrl}/issues/${issue.identifier ?? issue.id}` : null;
+}
+
+export function issueLabel(issue: Pick<Issue, "id" | "identifier">): string {
+  return issue.identifier ?? issue.id;
+}
+
+export function footer(deps: Pick<OutboundDeps, "config" | "instanceId">, issue: Pick<Issue, "id" | "identifier">): string {
+  const url = issueUrl(deps.config, issue);
+  return `<sub>Paperclip issue ${url ? `[${issueLabel(issue)}](${url})` : issueLabel(issue)}</sub>\n${syncMarker(deps.instanceId)}`;
+}
+
+export function neutralizeOutboundMentions(text: string): string {
+  return text.replace(/(^|[^\w`])@(?=[\w-])/g, "$1@​");
+}
+
+export class OutboundEngine {
+  private projectMeta: ProjectMeta | null = null;
+
+  constructor(private readonly deps: OutboundDeps) {}
+
+  get enabled(): boolean {
+    return outboundAllowed(this.deps.config);
+  }
+
+  private async audit(link: TaskLink, message: string, metadata: Record<string, unknown>): Promise<void> {
+    try {
+      await this.deps.ctx.activity.log({
+        companyId: this.deps.companyId,
+        message,
+        entityType: "issue",
+        entityId: link.issueId,
+        metadata: { connectorInstanceId: link.connectorInstanceId, providerKey: link.providerKey, linkId: link.id, externalKey: link.externalKey, ...metadata },
+      });
+    } catch (error) {
+      this.deps.ctx.logger.warn("github activity log failed", { error: String(error) });
+    }
+  }
+
+  async postComment(link: TaskLink, effectKey: string, body: string, issue: Pick<Issue, "id" | "identifier">): Promise<boolean> {
+    if (!this.enabled) return false;
+    const key = `${link.id}:${effectKey}`;
+    if (link.outboundKeys.includes(key)) return false;
+    const text = `${neutralizeOutboundMentions(body)}\n\n${footer(this.deps, issue)}`;
+    const commentId = await this.deps.client.addComment(link.repository, link.number, text);
+    link.outboundKeys.push(key);
+    link.lastOutboundAt = this.deps.now().toISOString();
+    await this.audit(link, `Posted GitHub comment on ${link.externalKey}`, { idempotencyKey: key, externalCommentId: commentId });
+    return true;
+  }
+
+  async postBacklink(link: TaskLink, issue: Pick<Issue, "id" | "identifier" | "title">): Promise<void> {
+    if (!this.enabled || !this.deps.config.writeBack.postBacklink) return;
+    const url = issueUrl(this.deps.config, issue);
+    if (!url) {
+      this.deps.health.warnings.push("postBacklink is on but paperclipBaseUrl is empty; backlink skipped");
+      return;
+    }
+    await this.postComment(link, `backlink:${issue.id}`, `Tracked in Paperclip as [${issueLabel(issue)}](${url}).`, issue);
+  }
+
+  private async moveColumn(link: TaskLink, column: string): Promise<string | null> {
+    const project = this.deps.config.project;
+    if (!project) {
+      this.deps.health.warnings.push(`transition column "${column}" needs project config`);
+      return null;
+    }
+    this.projectMeta ??= await this.deps.client.projectMeta(project);
+    const option = this.projectMeta.options.find((o) => normalizeName(o.name) === normalizeName(column));
+    if (!option) {
+      this.deps.health.warnings.push(`project column "${column}" does not exist`);
+      return null;
+    }
+    const itemId = await this.deps.projectItemId(link);
+    if (!itemId) {
+      this.deps.health.warnings.push(`${link.externalKey} is not in project ${project.owner}#${project.number}`);
+      return null;
+    }
+    await this.deps.client.setProjectColumn(this.projectMeta, itemId, option.id);
+    return option.name;
+  }
+
+  private async agentName(agentId: string | null): Promise<string> {
+    if (!agentId) return "Paperclip";
+    try {
+      const agent = await this.deps.ctx.agents.get(agentId, this.deps.companyId);
+      return agent?.name ?? "Paperclip agent";
+    } catch {
+      return "Paperclip agent";
+    }
+  }
+
+  private async latestResult(issue: Issue): Promise<string | null> {
+    try {
+      const comments = await this.deps.ctx.issues.listComments(issue.id, this.deps.companyId);
+      const byAssignee = comments.filter((c) => c.authorAgentId && c.authorAgentId === issue.assigneeAgentId);
+      const pool = byAssignee.length > 0 ? byAssignee : comments.filter((c) => c.authorType === "agent");
+      const last = pool[pool.length - 1];
+      if (!last?.body) return null;
+      return last.body.length > RESULT_MAX_CHARS ? `${last.body.slice(0, RESULT_MAX_CHARS)}\n\n[truncated]` : last.body;
+    } catch {
+      return null;
+    }
+  }
+
+  async projectStatus(link: TaskLink, issue: Issue): Promise<{ transitioned: string | null; commented: boolean }> {
+    const result = { transitioned: null as string | null, commented: false };
+    if (!this.enabled) return result;
+    const status = issue.status;
+    const wb = this.deps.config.writeBack;
+    const effect = `status:${status}:${new Date(issue.updatedAt).toISOString()}`;
+    if (link.outboundKeys.includes(`${link.id}:${effect}`)) return result;
+    const mapping = wb.transitions.find((t) => t.paperclipStatus === status);
+    const closureBlocked = status === "done" && !wb.allowPaperclipClosure;
+    let note: string | null = null;
+    if (wb.projectStatus && mapping) {
+      if (mapping.addLabels.length > 0) await this.deps.client.addLabels(link.repository, link.number, mapping.addLabels);
+      for (const label of mapping.removeLabels) await this.deps.client.removeLabel(link.repository, link.number, label);
+      if (mapping.column) {
+        const moved = await this.moveColumn(link, mapping.column);
+        if (moved) {
+          link.expectedExternalState = moved;
+          result.transitioned = moved;
+        } else {
+          note = `The configured project column "${mapping.column}" could not be set.`;
+        }
+      }
+      await this.audit(link, `Projected Paperclip status ${status} to ${link.externalKey}`, {
+        idempotencyKey: `${link.id}:${effect}`, addLabels: mapping.addLabels, removeLabels: mapping.removeLabels, column: result.transitioned,
+      });
+    }
+    if (status === "done" && wb.projectStatus && wb.allowPaperclipClosure) {
+      await this.deps.client.closeIssue(link.repository, link.number);
+      link.expectedExternalState = "closed";
+      result.transitioned ??= "closed";
+    } else if (closureBlocked) {
+      note = "Paperclip marked the work done. Closing the GitHub issue is left to GitHub users.";
+    }
+    const agent = await this.agentName(issue.assigneeAgentId);
+    const lines: string[] = [];
+    if ((status === "in_review" || status === "done") && wb.postResultComment) {
+      lines.push(`${agent} via Paperclip: work is ${status === "done" ? "done" : "ready for review"}.`);
+      const body = await this.latestResult(issue);
+      if (body) lines.push("", "Result:", "", body);
+    } else if (wb.postProgressComments && MILESTONE_STATUSES.has(status)) {
+      const verb: Record<string, string> = {
+        in_progress: "started work on this issue",
+        blocked: "is blocked on this issue",
+        cancelled: "cancelled the Paperclip issue",
+        in_review: "requested review",
+        done: "finished the Paperclip issue",
+      };
+      lines.push(`${agent} via Paperclip ${verb[status] ?? `moved the issue to ${status}`}.`);
+    }
+    if (note && lines.length === 0 && wb.postProgressComments) lines.push(`${agent} via Paperclip moved the issue to ${status}.`);
+    if (note) lines.push("", note);
+    if (lines.length > 0) {
+      result.commented = await this.postComment(link, effect, lines.join("\n"), issue);
+    } else {
+      link.outboundKeys.push(`${link.id}:${effect}`);
+    }
+    return result;
+  }
+}

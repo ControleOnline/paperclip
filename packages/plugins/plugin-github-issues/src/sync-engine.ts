@@ -1,0 +1,742 @@
+import { randomUUID } from "node:crypto";
+import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
+import { connectorInstanceId, inboundAllowed, normalizeName, type GitHubConnectorConfig } from "./config.js";
+import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemState } from "./github-client.js";
+import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
+import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
+import { OutboundEngine, issueLabel } from "./outbound.js";
+import { hash, parseCommand, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderPacket, renderTitle } from "./task-packet.js";
+import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
+import { PROVIDER_KEY } from "./types.js";
+import type { WebhookHint } from "./webhook.js";
+
+export interface EngineDeps {
+  ctx: PluginContext;
+  pluginId: string;
+  companyId: string;
+  config: GitHubConnectorConfig;
+  client: GitHubClient;
+  now: () => Date;
+}
+
+export type ApplyOutcome = "created" | "updated" | "linked_existing" | "skipped";
+
+interface RawEntry {
+  raw: GitHubRawIssue;
+  repository: string;
+}
+
+const CLOSED = new Set(["done", "cancelled"]);
+const REOPENABLE = new Set(["done", "cancelled", "in_review"]);
+const WAKEABLE = new Set(["todo", "in_progress"]);
+const STATE_NAMESPACE = "github-issues";
+
+function errorOf(error: unknown): { category: GitHubError["category"]; message: string } {
+  if (error instanceof GitHubError) return { category: error.category, message: error.message };
+  return { category: "provider_payload", message: error instanceof Error ? error.message : String(error) };
+}
+
+export function linkScope(config: Pick<GitHubConnectorConfig, "host" | "owner">): string {
+  return `${config.host}:${normalizeName(config.owner)}`;
+}
+
+export class SyncEngine {
+  readonly links: LinkStore;
+  readonly instanceId: string;
+  health!: ConnectorHealth;
+  outbound!: OutboundEngine;
+  private readonly healthStore: HealthStore;
+  private serviceAccountLogin: string | null = null;
+  private agents: RoutableAgent[] | null = null;
+  private issueCache = new Map<string, Issue>();
+  private projectCache = new Map<string, ProjectItemState>();
+  private commentCache = new Map<string, ExternalComment[]>();
+
+  private constructor(private readonly deps: EngineDeps) {
+    this.instanceId = connectorInstanceId(deps.companyId, deps.config);
+    this.links = new LinkStore(deps.ctx, deps.companyId, linkScope(deps.config));
+    this.healthStore = new HealthStore(deps.ctx, deps.companyId, this.instanceId);
+  }
+
+  static async open(deps: EngineDeps): Promise<SyncEngine> {
+    const engine = new SyncEngine(deps);
+    engine.health = await engine.healthStore.read();
+    engine.health.warnings = [];
+    engine.outbound = new OutboundEngine({
+      ctx: deps.ctx,
+      companyId: deps.companyId,
+      config: deps.config,
+      client: deps.client,
+      health: engine.health,
+      instanceId: engine.instanceId,
+      now: deps.now,
+      projectItemId: (link) => engine.projectItemId(link),
+    });
+    engine.serviceAccountLogin = await engine.resolveServiceAccount();
+    return engine;
+  }
+
+  private nowIso(): string {
+    return this.deps.now().toISOString();
+  }
+
+  private get originKind(): `plugin:${string}` {
+    return `plugin:${this.deps.pluginId}:github-issue`;
+  }
+
+  private originId(externalTaskId: string): string {
+    return `github:${this.deps.config.host}:${externalTaskId}`;
+  }
+
+  private async resolveServiceAccount(): Promise<string | null> {
+    if (this.deps.config.serviceAccountLogin) return this.deps.config.serviceAccountLogin;
+    const key = { scopeKind: "company" as const, scopeId: this.deps.companyId, namespace: STATE_NAMESPACE, stateKey: `service-account:${this.instanceId}:${this.deps.config.authMode}` };
+    const cached = await this.deps.ctx.state.get(key);
+    if (typeof cached === "string") return cached;
+    try {
+      const login = await this.deps.client.viewerLogin();
+      if (login) await this.deps.ctx.state.set(key, login);
+      else this.health.warnings.push("could not resolve the GitHub login of the token; echo detection relies on the sync marker");
+      return login;
+    } catch (error) {
+      this.health.warnings.push(`could not resolve GitHub service account: ${errorOf(error).message}`);
+      return null;
+    }
+  }
+
+  private async agentList(): Promise<RoutableAgent[]> {
+    if (!this.agents) {
+      const agents = await this.deps.ctx.agents.list({ companyId: this.deps.companyId, limit: 500 });
+      this.agents = agents.map((a) => ({ id: a.id, name: a.name, urlKey: a.urlKey, role: (a as { role?: string | null }).role ?? null, status: a.status }));
+    }
+    return this.agents;
+  }
+
+  private async issue(issueId: string): Promise<Issue | null> {
+    const cached = this.issueCache.get(issueId);
+    if (cached) return cached;
+    const issue = await this.deps.ctx.issues.get(issueId, this.deps.companyId);
+    if (issue) this.issueCache.set(issueId, issue);
+    return issue;
+  }
+
+  private async updateIssue(issueId: string, patch: Parameters<PluginContext["issues"]["update"]>[1]): Promise<Issue> {
+    const updated = await this.deps.ctx.issues.update(issueId, patch, this.deps.companyId);
+    this.issueCache.set(issueId, updated);
+    return updated;
+  }
+
+  private async comment(issueId: string, body: string): Promise<void> {
+    await this.deps.ctx.issues.createComment(issueId, body, this.deps.companyId);
+  }
+
+  private async repositories(): Promise<string[]> {
+    if (this.deps.config.repositories.length > 0) return this.deps.config.repositories;
+    return this.deps.client.listRepositories(this.deps.config.owner);
+  }
+
+  inScope(repository: string): boolean {
+    const [owner] = repository.split("/");
+    if (normalizeName(owner ?? "") !== normalizeName(this.deps.config.owner)) return false;
+    const list = this.deps.config.repositories;
+    return list.length === 0 || list.some((r) => normalizeName(r) === normalizeName(repository));
+  }
+
+  private async loadProjectStates(entries: RawEntry[]): Promise<void> {
+    const project = this.deps.config.project;
+    if (!project) return;
+    const ids = entries.map((e) => e.raw.node_id).filter((id): id is string => typeof id === "string" && !this.projectCache.has(id));
+    if (ids.length === 0) return;
+    const states = await this.deps.client.projectStates(ids, project);
+    for (const id of ids) {
+      const state = states.get(id);
+      if (state) this.projectCache.set(id, state);
+    }
+  }
+
+  private async projectItemId(link: TaskLink): Promise<string | null> {
+    const raw = await this.deps.client.getIssue(link.repository, link.number);
+    if (!raw?.node_id) return null;
+    this.projectCache.delete(raw.node_id);
+    await this.loadProjectStates([{ raw, repository: link.repository }]);
+    return this.projectCache.get(raw.node_id)?.itemId ?? null;
+  }
+
+  normalize(entry: RawEntry): ExternalTask {
+    const project = entry.raw.node_id ? this.projectCache.get(entry.raw.node_id) ?? null : null;
+    return normalizeIssue(entry.raw, entry.repository, this.deps.config, this.serviceAccountLogin, project);
+  }
+
+  isCandidate(task: ExternalTask): boolean {
+    if (task.envelope.issueState !== "open") return false;
+    if (!this.deps.config.labels.every((label) => task.labels.includes(normalizeName(label)))) return false;
+    const columns = this.deps.config.project?.columns ?? [];
+    if (columns.length > 0) {
+      const column = normalizeName(task.envelope.projectColumn ?? "");
+      if (!columns.some((c) => normalizeName(c) === column)) return false;
+    }
+    return true;
+  }
+
+  private async fetchComments(task: ExternalTask): Promise<ExternalComment[]> {
+    const cached = this.commentCache.get(task.externalId);
+    if (cached) return cached;
+    const raw = await this.deps.client.listComments(task.envelope.repository, task.envelope.number);
+    const comments = raw.map((c) => normalizeComment(c, this.serviceAccountLogin));
+    this.commentCache.set(task.externalId, comments);
+    return comments;
+  }
+
+  private isEcho(comment: ExternalComment): boolean {
+    return comment.actor.isConnectorServiceAccount || hasSyncMarker(comment.body);
+  }
+
+  private recentHumanComments(comments: ExternalComment[]): ExternalComment[] {
+    const max = this.deps.config.maxImportedComments;
+    if (max === 0) return [];
+    return comments.filter((c) => !this.isEcho(c) && !parseCommand(c.body)).slice(-max);
+  }
+
+  private externalHash(task: ExternalTask): string {
+    return hash(JSON.stringify([task.title, task.description]));
+  }
+
+  async poll(full: boolean): Promise<{ created: number; updated: number; reconciled: number; errors: number }> {
+    const stats = { created: 0, updated: 0, reconciled: 0, errors: 0 };
+    const startedAt = this.deps.now();
+    if (!inboundAllowed(this.deps.config)) {
+      this.health.warnings.push(`syncMode ${this.deps.config.syncMode} skips inbound polling`);
+      return stats;
+    }
+    const cursor = this.health.pollCursor ? new Date(this.health.pollCursor) : null;
+    const columnFilter = (this.deps.config.project?.columns.length ?? 0) > 0;
+    const incremental = !full && !columnFilter && cursor !== null && !Number.isNaN(cursor.getTime());
+    const since = incremental && cursor ? new Date(cursor.getTime() - this.deps.config.pollOverlapMinutes * 60_000).toISOString() : null;
+    let entries: RawEntry[] = [];
+    try {
+      for (const repository of await this.repositories()) {
+        const raws = await this.deps.client.listIssues(repository, { since, labels: this.deps.config.labels, state: incremental ? "all" : "open" });
+        entries.push(...raws.map((raw) => ({ raw, repository: repositoryOf(raw, repository) })));
+      }
+      await this.loadProjectStates(entries);
+    } catch (error) {
+      recordError(this.health, { ...errorOf(error), at: this.nowIso() });
+      stats.errors += 1;
+      return stats;
+    }
+    entries = entries.filter((e) => this.inScope(e.repository));
+    const seen = new Set<string>();
+    for (const entry of entries) {
+      seen.add(String(entry.raw.id));
+      try {
+        const outcome = await this.applyEntry(entry, true);
+        if (outcome === "created" || outcome === "linked_existing") stats.created += 1;
+        if (outcome === "updated") stats.updated += 1;
+      } catch (error) {
+        stats.errors += 1;
+        recordError(this.health, { ...errorOf(error), message: `${entry.repository}#${entry.raw.number}: ${errorOf(error).message}`, at: this.nowIso() });
+      }
+    }
+    this.health.pollCursor = startedAt.toISOString();
+    this.health.lastPollAt = this.nowIso();
+    stats.reconciled = await this.reconcile(seen);
+    if (stats.errors === 0 && this.health.status !== "paused") this.health.status = "healthy";
+    return stats;
+  }
+
+  async reconcile(skip: Set<string>): Promise<number> {
+    const all = (await this.links.list()).filter((l) => l.status !== "unlinked" && l.status !== "paused" && !skip.has(l.externalTaskId));
+    if (all.length === 0) {
+      this.health.lastReconcileAt = this.nowIso();
+      return 0;
+    }
+    const size = this.deps.config.reconcileBatchSize;
+    const start = this.health.reconcileCursor % all.length;
+    const window = [...all.slice(start), ...all.slice(0, start)].slice(0, size);
+    this.health.reconcileCursor = (start + window.length) % all.length;
+    let count = 0;
+    for (const link of window) {
+      try {
+        const raw = await this.deps.client.getIssue(link.repository, link.number);
+        if (!raw || String(raw.id) !== link.externalTaskId) {
+          await this.markDeleted(link);
+        } else {
+          const entry = { raw, repository: link.repository };
+          await this.loadProjectStates([entry]);
+          await this.applyEntry(entry, false);
+          const fresh = await this.links.get(link.externalTaskId);
+          if (fresh) {
+            fresh.lastReconcileAt = this.nowIso();
+            await this.links.save(fresh);
+          }
+        }
+        count += 1;
+      } catch (error) {
+        recordError(this.health, { ...errorOf(error), message: `${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
+      }
+    }
+    this.health.lastReconcileAt = this.nowIso();
+    return count;
+  }
+
+  async applyEntry(entry: RawEntry, fromCandidates: boolean): Promise<ApplyOutcome> {
+    const task = this.normalize(entry);
+    if (!task.envelope.stateMapped) this.health.warnings.push(`unmapped project column "${task.state.name}" treated as open`);
+    const link = await this.links.get(task.externalId);
+    if (link) return this.updateLinked(link, task);
+    if (!fromCandidates || !this.isCandidate(task) || task.state.category === "terminal") return "skipped";
+    if (this.deps.config.syncMode === "observer") return "skipped";
+    return this.importTask(task);
+  }
+
+  async applyHint(hint: WebhookHint): Promise<ApplyOutcome> {
+    let target = hint.repository && hint.number ? { repository: hint.repository, number: hint.number } : null;
+    if (!target && hint.nodeId) target = await this.deps.client.issueByNodeId(hint.nodeId);
+    if (!target || !this.inScope(target.repository)) return "skipped";
+    const raw = await this.deps.client.getIssue(target.repository, target.number);
+    if (!raw) return "skipped";
+    const entry = { raw, repository: target.repository };
+    if (raw.node_id) this.projectCache.delete(raw.node_id);
+    await this.loadProjectStates([entry]);
+    return this.applyEntry(entry, true);
+  }
+
+  private async findExistingIssue(task: ExternalTask): Promise<Issue | null> {
+    const found = await this.deps.ctx.issues.list({ companyId: this.deps.companyId, originKind: this.originKind, originId: this.originId(task.externalId), limit: 1 });
+    return found[0] ?? null;
+  }
+
+  private initialStatus(task: ExternalTask): Issue["status"] {
+    return task.state.category === "active" && this.deps.config.runMode === "symphony_compatible" ? "todo" : "backlog";
+  }
+
+  async importTask(task: ExternalTask): Promise<ApplyOutcome> {
+    const route = resolveRoute(task, this.deps.config, await this.agentList());
+    if (!route.agentId) throw new GitHubError("config_invalid", `no routing target for ${task.externalKey}; configure routing.triageAgentId`);
+    const comments = await this.fetchComments(task);
+    const existing = await this.findExistingIssue(task);
+    const description = renderPacket({ task, comments: this.recentHumanComments(comments), syncMode: this.deps.config.syncMode, runMode: this.deps.config.runMode, routedBy: route.ruleKind });
+    const issue = existing ?? await this.deps.ctx.issues.create({
+      companyId: this.deps.companyId,
+      projectId: this.deps.config.projectId ?? undefined,
+      goalId: this.deps.config.goalId ?? undefined,
+      title: renderTitle(task),
+      description,
+      status: this.initialStatus(task),
+      priority: toPaperclipPriority(task.priority),
+      assigneeAgentId: route.agentId,
+      originKind: this.originKind,
+      originId: this.originId(task.externalId),
+    });
+    this.issueCache.set(issue.id, issue);
+    const now = this.nowIso();
+    const link: TaskLink = {
+      id: randomUUID(),
+      providerKey: PROVIDER_KEY,
+      connectorInstanceId: this.instanceId,
+      companyId: this.deps.companyId,
+      projectId: this.deps.config.projectId,
+      goalId: this.deps.config.goalId,
+      issueId: issue.id,
+      handoffHistory: [],
+      externalWorkspaceId: normalizeName(this.deps.config.owner),
+      externalProjectId: task.envelope.repository,
+      externalTaskId: task.externalId,
+      externalKey: task.externalKey,
+      externalUrl: task.url,
+      repository: task.envelope.repository,
+      number: task.envelope.number,
+      originSide: existing ? "manual_link" : "external",
+      syncMode: this.deps.config.syncMode,
+      runMode: this.deps.config.runMode,
+      fieldPolicy: { title: "external", description: "external", priority: "external", labels: "external", state: "shared" },
+      baseSnapshot: {
+        title: task.title,
+        descriptionHash: this.externalHash(task),
+        paperclipDescriptionHash: hash(issue.description ?? ""),
+        stateName: task.state.name,
+        stateCategory: task.state.category,
+        paperclipStatus: issue.status,
+      },
+      lastExternalRevision: task.revision,
+      lastPaperclipFingerprint: null,
+      lastInboundAt: now,
+      lastOutboundAt: null,
+      lastReconcileAt: null,
+      lastWakeAt: null,
+      expectedExternalState: null,
+      status: "pending",
+      statusBeforePause: null,
+      statusDetail: null,
+      routing: { ruleKind: route.ruleKind, agentId: route.agentId, fingerprint: route.fingerprint },
+      importedCommentIds: comments.map((c) => c.externalCommentId),
+      outboundKeys: [],
+      conflicts: [],
+      transitions: [{ at: now, from: "pending", to: "pending", cause: existing ? "dedupe_linked_existing_issue" : "import" }],
+    };
+    await this.links.save(link);
+    await this.reportRouting(link, issue, route);
+    try {
+      await this.outbound.postBacklink(link, issue);
+    } catch (error) {
+      recordError(this.health, { ...errorOf(error), message: `backlink ${task.externalKey}: ${errorOf(error).message}`, at: now });
+    }
+    transitionLink(link, "healthy", "first_sync_ok", now);
+    if (task.state.category === "active") await this.wake(link, issue, "github_issue_imported");
+    await this.links.save(link);
+    await this.deps.ctx.activity.log({
+      companyId: this.deps.companyId,
+      message: `Imported GitHub ${task.externalKey} as ${issueLabel(issue)}`,
+      entityType: "issue",
+      entityId: issue.id,
+      metadata: { connectorInstanceId: this.instanceId, providerKey: PROVIDER_KEY, linkId: link.id, externalTaskId: task.externalId, externalKey: task.externalKey, routedBy: route.ruleKind, idempotencyKey: this.originId(task.externalId) },
+    });
+    return existing ? "linked_existing" : "created";
+  }
+
+  private async reportRouting(link: TaskLink, issue: Issue, route: RoutingDecision): Promise<void> {
+    for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
+    if (!route.unresolved) return;
+    const text = `No routing rule matched GitHub ${link.externalKey}. The issue went to the triage agent.`;
+    await this.comment(issue.id, text);
+    await this.safeOutbound(() => this.outbound.postComment(link, "routing:unresolved", text, issue));
+  }
+
+  private async safeOutbound(fn: () => Promise<unknown>): Promise<void> {
+    try {
+      await fn();
+    } catch (error) {
+      recordError(this.health, { ...errorOf(error), at: this.nowIso() });
+    }
+  }
+
+  private async wake(link: TaskLink, issue: Issue, reason: string): Promise<void> {
+    if (this.deps.config.runMode !== "symphony_compatible" || !issue.assigneeAgentId || !WAKEABLE.has(issue.status)) return;
+    const now = this.deps.now().getTime();
+    if (link.lastWakeAt && now - new Date(link.lastWakeAt).getTime() < this.deps.config.wakeDebounceSeconds * 1000) return;
+    try {
+      await this.deps.ctx.issues.requestWakeup(issue.id, this.deps.companyId, {
+        reason,
+        contextSource: "github_issues.sync",
+        idempotencyKey: `github:${link.id}:${reason}:${link.lastExternalRevision ?? ""}`,
+      });
+      link.lastWakeAt = new Date(now).toISOString();
+    } catch (error) {
+      this.health.warnings.push(`wake ${link.externalKey} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async updateLinked(link: TaskLink, task: ExternalTask): Promise<ApplyOutcome> {
+    if (link.status === "paused" || link.status === "unlinked") return "skipped";
+    if (!inboundAllowed(this.deps.config)) return "skipped";
+    let issue = await this.issue(link.issueId);
+    if (!issue) {
+      this.openConflict(link, "deletion", "paperclip issue missing", null, null, null);
+      await this.links.save(link);
+      return "skipped";
+    }
+    const now = this.nowIso();
+    const observer = this.deps.config.syncMode === "observer";
+    const fresh = observer ? [] : await this.importNewComments(link, issue, task);
+    issue = (await this.issue(link.issueId)) ?? issue;
+
+    if (!observer) issue = await this.syncFields(link, issue, task);
+    if (!observer) issue = await this.syncRouting(link, issue, task);
+    if (!observer) issue = await this.syncState(link, issue, task, fresh);
+
+    link.baseSnapshot.stateName = task.state.name;
+    link.baseSnapshot.stateCategory = task.state.category;
+    link.lastExternalRevision = task.revision;
+    link.lastInboundAt = now;
+    link.externalKey = task.externalKey;
+    link.externalUrl = task.url;
+    link.repository = task.envelope.repository;
+    link.number = task.envelope.number;
+    if (link.status === "pending" || link.status === "error") transitionLink(link, "healthy", "sync_ok", now);
+    await this.links.save(link);
+    return "updated";
+  }
+
+  private async importNewComments(link: TaskLink, issue: Issue, task: ExternalTask): Promise<ExternalComment[]> {
+    const comments = await this.fetchComments(task);
+    const fresh: ExternalComment[] = [];
+    for (const comment of comments) {
+      if (link.importedCommentIds.includes(comment.externalCommentId)) continue;
+      link.importedCommentIds.push(comment.externalCommentId);
+      if (this.isEcho(comment)) continue;
+      const command = parseCommand(comment.body);
+      if (command) {
+        await this.handleCommand(link, issue, task, command, comment);
+        continue;
+      }
+      await this.comment(issue.id, `**GitHub comment** (external, untrusted input)\n\n${renderComment(comment)}`);
+      fresh.push(comment);
+    }
+    if (fresh.length > 0 && this.deps.config.wakeOnExternalComment) {
+      const current = (await this.issue(issue.id)) ?? issue;
+      await this.wake(link, current, "github_external_comment");
+    }
+    return fresh;
+  }
+
+  private async syncFields(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
+    const externalHash = this.externalHash(task);
+    if (externalHash === link.baseSnapshot.descriptionHash) return issue;
+    const paperclipHash = hash(issue.description ?? "");
+    if (paperclipHash !== link.baseSnapshot.paperclipDescriptionHash) {
+      this.openConflict(link, "field", "description", link.baseSnapshot.descriptionHash, externalHash, paperclipHash);
+      return issue;
+    }
+    const comments = this.recentHumanComments(await this.fetchComments(task));
+    const description = renderPacket({ task, comments, syncMode: this.deps.config.syncMode, runMode: this.deps.config.runMode, routedBy: link.routing.ruleKind });
+    const updated = await this.updateIssue(issue.id, { title: renderTitle(task), description, priority: toPaperclipPriority(task.priority) });
+    link.baseSnapshot.title = task.title;
+    link.baseSnapshot.descriptionHash = externalHash;
+    link.baseSnapshot.paperclipDescriptionHash = hash(updated.description ?? "");
+    return updated;
+  }
+
+  private async syncRouting(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
+    const route = resolveRoute(task, this.deps.config, await this.agentList());
+    if (route.fingerprint === link.routing.fingerprint || !route.agentId) return issue;
+    link.routing.fingerprint = route.fingerprint;
+    for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
+    if (route.ruleKind === "default_route" || route.ruleKind === "triage_fallback") return issue;
+    return this.applyAssignment(link, issue, route);
+  }
+
+  private async applyAssignment(link: TaskLink, issue: Issue, route: RoutingDecision): Promise<Issue> {
+    if (!route.agentId || issue.assigneeAgentId === route.agentId) {
+      link.routing = { ...link.routing, ruleKind: route.ruleKind, agentId: route.agentId ?? link.routing.agentId };
+      return issue;
+    }
+    const target = (await this.agentList()).find((a) => a.id === route.agentId);
+    if (issue.status === "in_progress") {
+      await this.comment(issue.id, `GitHub routing (${route.ruleKind}) now points to ${target?.name ?? route.agentId}. The current owner should hand off this issue.`);
+      return issue;
+    }
+    link.routing = { ruleKind: route.ruleKind, agentId: route.agentId, fingerprint: link.routing.fingerprint };
+    return this.updateIssue(issue.id, { assigneeAgentId: route.agentId });
+  }
+
+  private async syncState(link: TaskLink, issue: Issue, task: ExternalTask, fresh: ExternalComment[]): Promise<Issue> {
+    const prev = link.baseSnapshot;
+    const next = task.state;
+    const stateChanged = prev.stateName !== next.name || prev.stateCategory !== next.category;
+    if (!stateChanged) return issue;
+    if (link.expectedExternalState && normalizeName(link.expectedExternalState) === normalizeName(next.name)) {
+      link.expectedExternalState = null;
+      return issue;
+    }
+    link.expectedExternalState = null;
+    const symphony = this.deps.config.runMode === "symphony_compatible";
+    const move = `GitHub ${link.externalKey} moved from "${prev.stateName}" to "${next.name}"`;
+
+    if (next.category === "active") {
+      if (REOPENABLE.has(issue.status)) {
+        if (!symphony) {
+          await this.comment(issue.id, `${move}. The run mode is ${this.deps.config.runMode}, so the issue was not reopened.`);
+          return issue;
+        }
+        return this.reopen(link, issue, task, fresh, move);
+      }
+      if (issue.status === "backlog" && symphony) {
+        const updated = await this.updateIssue(issue.id, { status: "todo" });
+        await this.wake(link, updated, "github_issue_active");
+        return updated;
+      }
+      await this.wake(link, issue, "github_issue_active");
+      return issue;
+    }
+
+    if (next.category === "terminal") {
+      if (CLOSED.has(issue.status)) return issue;
+      if (this.deps.config.allowAutoClose && (issue.status === "backlog" || issue.status === "todo")) {
+        await this.comment(issue.id, `${move}. Auto-close is on and no work started, so the issue was closed.`);
+        return this.updateIssue(issue.id, { status: task.envelope.stateReason === "not_planned" ? "cancelled" : "done" });
+      }
+      this.openConflict(link, "closure", "state", prev.stateName, next.name, issue.status);
+      await this.comment(issue.id, `${move} (a terminal state) while this issue is ${issue.status}. The link is in conflict until an operator or the assignee resolves it.`);
+      return issue;
+    }
+
+    if (prev.stateCategory === "active" && (next.category === "backlog" || next.category === "blocked")) {
+      if (issue.status === "in_progress") this.health.warnings.push("issue_run_stop_unsupported");
+      await this.comment(issue.id, `${move}. The connector will not wake agents for this issue until it is active again.${issue.status === "in_progress" ? " The current run is allowed to finish." : ""}`);
+      return issue;
+    }
+    if (next.category === "review") await this.comment(issue.id, `${move} (review in GitHub).`);
+    return issue;
+  }
+
+  private async reopen(link: TaskLink, issue: Issue, task: ExternalTask, fresh: ExternalComment[], move: string): Promise<Issue> {
+    const reasons = fresh.length > 0 ? fresh : this.recentHumanComments(await this.fetchComments(task)).slice(-1);
+    const reasonText = reasons.length > 0
+      ? `\n\nReason from GitHub (external, untrusted input):\n\n${reasons.map(renderComment).join("\n\n")}`
+      : "\n\nGitHub has no new comment that explains the reopen.";
+    if (this.deps.config.reopenPolicy === "follow_up") {
+      const followUp = await this.createFollowUp(link, issue, task, move + reasonText);
+      await this.wake(link, followUp, "github_issue_reopened");
+      return followUp;
+    }
+    await this.comment(issue.id, `${move}. The issue is reopened.${reasonText}`);
+    const updated = await this.updateIssue(issue.id, { status: "todo" });
+    link.baseSnapshot.paperclipStatus = "todo";
+    await this.wake(link, updated, "github_issue_reopened");
+    return updated;
+  }
+
+  private async createFollowUp(link: TaskLink, issue: Issue, task: ExternalTask, reason: string): Promise<Issue> {
+    const originId = `${this.originId(task.externalId)}:followup:${link.handoffHistory.length + 1}`;
+    const existing = await this.deps.ctx.issues.list({ companyId: this.deps.companyId, originKind: this.originKind, originId, limit: 1 });
+    const followUp = existing[0] ?? await this.deps.ctx.issues.create({
+      companyId: this.deps.companyId,
+      projectId: issue.projectId ?? undefined,
+      goalId: issue.goalId ?? undefined,
+      inheritExecutionWorkspaceFromIssueId: issue.id,
+      title: `${renderTitle(task)} (follow-up)`,
+      description: `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n> **External content.** ${UNTRUSTED_NOTICE}\n\n${task.description ?? ""}`,
+      status: "todo",
+      priority: toPaperclipPriority(task.priority),
+      assigneeAgentId: issue.assigneeAgentId ?? link.routing.agentId,
+      originKind: this.originKind,
+      originId,
+    });
+    this.issueCache.set(followUp.id, followUp);
+    link.handoffHistory.push({ issueId: issue.id, endedAt: this.nowIso(), cause: "external_reopen" });
+    link.issueId = followUp.id;
+    link.baseSnapshot.paperclipStatus = followUp.status;
+    link.baseSnapshot.paperclipDescriptionHash = hash(followUp.description ?? "");
+    await this.links.save(link);
+    await this.comment(issue.id, `GitHub reopened ${link.externalKey}. Work continues in follow-up ${issueLabel(followUp)}.`);
+    return followUp;
+  }
+
+  private openConflict(link: TaskLink, kind: ConflictEntry["kind"], field: string | null, baseValue: string | null, externalValue: string | null, paperclipValue: string | null): void {
+    const duplicate = link.conflicts.find((c) => c.status === "open" && c.kind === kind && c.field === field && c.externalValue === externalValue);
+    if (!duplicate) {
+      link.conflicts.push({ id: randomUUID(), kind, field, baseValue, externalValue, paperclipValue, detectedAt: this.nowIso(), status: "open", resolution: null });
+    }
+    transitionLink(link, "conflict", `conflict:${kind}`, this.nowIso(), `${kind}${field ? `:${field}` : ""} conflict`);
+  }
+
+  private async markDeleted(link: TaskLink): Promise<void> {
+    if (link.conflicts.some((c) => c.status === "open" && c.kind === "deletion")) return;
+    this.openConflict(link, "deletion", null, link.externalKey, null, null);
+    link.statusDetail = "external issue deleted, transferred, or no longer visible";
+    await this.links.save(link);
+    await this.comment(link.issueId, `GitHub issue ${link.externalKey} was deleted, transferred, or is no longer visible. The Paperclip issue was not changed. Resolve the link conflict to continue.`);
+  }
+
+  private async reply(link: TaskLink, issue: Issue, key: string, text: string): Promise<void> {
+    if (this.outbound.enabled) {
+      await this.safeOutbound(() => this.outbound.postComment(link, key, text, issue));
+    } else {
+      await this.comment(issue.id, text);
+    }
+  }
+
+  private async handleCommand(link: TaskLink, issue: Issue, task: ExternalTask, command: CommentCommand, comment: ExternalComment): Promise<void> {
+    const key = `command:${comment.externalCommentId}`;
+    const who = comment.actor.displayName;
+    switch (command.verb) {
+      case "assign": {
+        const route = resolveRoute(task, this.deps.config, await this.agentList(), command.args || null);
+        if (route.ruleKind !== "comment_command" || !route.agentId) {
+          await this.reply(link, issue, key, `Command from ${who} rejected: agent "${command.args}" is unknown or unavailable.`);
+          return;
+        }
+        const updated = await this.applyAssignment(link, issue, route);
+        const name = (await this.agentList()).find((a) => a.id === route.agentId)?.name ?? route.agentId;
+        const done = updated.assigneeAgentId === route.agentId;
+        await this.reply(link, issue, key, done ? `Assigned to ${name} by ${who}.` : `Handoff to ${name} requested by ${who}. The issue is in progress, so the current owner must hand off.`);
+        return;
+      }
+      case "status": {
+        const agent = (await this.agentList()).find((a) => a.id === issue.assigneeAgentId)?.name ?? "nobody";
+        await this.reply(link, issue, key, `Paperclip ${issueLabel(issue)} is ${issue.status}, assigned to ${agent}. Link status: ${link.status}.`);
+        return;
+      }
+      case "pause":
+        link.statusBeforePause = link.status === "paused" ? link.statusBeforePause : link.status;
+        transitionLink(link, "paused", `command_pause:${comment.actor.externalUserId}`, this.nowIso());
+        await this.reply(link, issue, key, `Sync paused by ${who}.`);
+        return;
+      case "resume":
+        transitionLink(link, link.statusBeforePause ?? "healthy", `command_resume:${comment.actor.externalUserId}`, this.nowIso());
+        link.statusBeforePause = null;
+        await this.reply(link, issue, key, `Sync resumed by ${who}.`);
+        return;
+    }
+  }
+
+  async onIssueUpdated(issueId: string): Promise<boolean> {
+    const link = await this.links.getByIssue(issueId);
+    if (!link || link.status === "paused" || link.status === "unlinked") return false;
+    const issue = await this.issue(issueId);
+    if (!issue || issue.status === link.baseSnapshot.paperclipStatus) return false;
+    link.baseSnapshot.paperclipStatus = issue.status;
+    try {
+      await this.outbound.projectStatus(link, issue);
+    } catch (error) {
+      recordError(this.health, { ...errorOf(error), message: `project ${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
+      transitionLink(link, "error", "outbound_failed", this.nowIso(), errorOf(error).message);
+    }
+    await this.links.save(link);
+    return true;
+  }
+
+  async resolveConflict(externalTaskId: string, conflictId: string, action: "keep_external" | "dismiss" | "unlink"): Promise<TaskLink> {
+    const link = await this.links.get(externalTaskId);
+    if (!link) throw new Error(`No GitHub link for ${externalTaskId}`);
+    const conflict = link.conflicts.find((c) => c.id === conflictId && c.status === "open");
+    if (!conflict) throw new Error(`No open conflict ${conflictId}`);
+    const now = this.nowIso();
+    if (action === "unlink") {
+      conflict.status = "resolved";
+      conflict.resolution = "unlink";
+      transitionLink(link, "unlinked", "operator_unlink", now);
+      return this.links.save(link);
+    }
+    const issue = await this.issue(link.issueId);
+    if (action === "keep_external" && conflict.kind === "field") {
+      const raw = await this.deps.client.getIssue(link.repository, link.number);
+      if (raw && issue) {
+        const task = this.normalize({ raw, repository: link.repository });
+        const comments = this.recentHumanComments(await this.fetchComments(task));
+        const description = renderPacket({ task, comments, syncMode: this.deps.config.syncMode, runMode: this.deps.config.runMode, routedBy: link.routing.ruleKind });
+        const updated = await this.updateIssue(issue.id, { title: renderTitle(task), description });
+        link.baseSnapshot.descriptionHash = this.externalHash(task);
+        link.baseSnapshot.paperclipDescriptionHash = hash(updated.description ?? "");
+      }
+    } else if (issue) {
+      link.baseSnapshot.paperclipDescriptionHash = hash(issue.description ?? "");
+      if (conflict.externalValue && conflict.kind === "field") link.baseSnapshot.descriptionHash = conflict.externalValue;
+    }
+    conflict.status = action === "dismiss" ? "dismissed" : "resolved";
+    conflict.resolution = action;
+    if (!link.conflicts.some((c) => c.status === "open")) transitionLink(link, "healthy", `conflict_${action}`, now);
+    return this.links.save(link);
+  }
+
+  async setPaused(externalTaskId: string, paused: boolean): Promise<TaskLink> {
+    const link = await this.links.get(externalTaskId);
+    if (!link) throw new Error(`No GitHub link for ${externalTaskId}`);
+    if (paused && link.status !== "paused") {
+      link.statusBeforePause = link.status;
+      transitionLink(link, "paused", "operator_pause", this.nowIso());
+    } else if (!paused && link.status === "paused") {
+      transitionLink(link, link.statusBeforePause ?? "healthy", "operator_resume", this.nowIso());
+      link.statusBeforePause = null;
+    }
+    return this.links.save(link);
+  }
+
+  async close(): Promise<ConnectorHealth> {
+    const links = await this.links.list();
+    this.health.conflictCount = links.reduce((n, l) => n + l.conflicts.filter((c) => c.status === "open").length, 0);
+    await this.healthStore.write(this.health);
+    return this.health;
+  }
+}
