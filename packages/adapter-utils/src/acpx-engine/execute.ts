@@ -100,6 +100,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
 import { createEphemeralSessionEnvironmentStore } from "./ephemeral-session-environment.js";
+import { resetUnansweredSessionRecord } from "./unanswered-session-record.js";
 import {
   createAcpRuntime,
   createAgentRegistry,
@@ -4557,7 +4558,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
 
         const previousParams = parseObject(ctx.runtime.sessionParams);
         const canResume = isCompatibleSession(previousParams, prepared);
-        const resumeSessionId = canResume ? asString(previousParams.acpSessionId, "") || undefined : undefined;
+        let resumeSessionId = canResume ? asString(previousParams.acpSessionId, "") || undefined : undefined;
         // Borrow the warm entry without removing it, so an overlapping run of the
         // same session still sees it. The borrow clears the entry's idle timer, so
         // the reused runtime cannot expire under its own timer while this run uses
@@ -4598,6 +4599,20 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // Resume with this run's launch environment; keep it out of the saved
         // conversation record without mutating the live runtime's options.
         const runtimeStore = createEphemeralSessionEnvironmentStore(persistedRuntimeStore, prepared.env);
+        // A saved record whose provider session never answered cannot be
+        // resumed (Gemini stores a conversation only after a completed turn).
+        // Open a new provider session instead of failing every later run on it,
+        // and give this run the fresh-session prompt.
+        if (!cached?.handle && prepared.mode === "persistent"
+          && await resetUnansweredSessionRecord(persistedRuntimeStore, prepared.sessionKey)) {
+          if (resumeSessionId) {
+            await ctx.onLog(
+              "stdout",
+              `[paperclip] ACPX session "${resumeSessionId}" never received a provider reply; starting a fresh session.\n`,
+            );
+            resumeSessionId = undefined;
+          }
+        }
         const launchSink = processIdentitySink;
         const runtimeOptions: PaperclipAcpRuntimeOptions = {
           cwd: prepared.cwd,
