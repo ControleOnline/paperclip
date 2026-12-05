@@ -9,6 +9,25 @@ import { fileURLToPath } from "node:url";
 const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const nativeTargets = ["linux-x64", "darwin-arm64", "darwin-x64"];
 
+// ControleOnline fork: versions of the workspace packages, so "workspace:*" becomes the dependency's own
+// version. Upstream releases give every package the same version, which hid that the depending package's
+// version was used (server 0.3.1 asked for @paperclipai/plugin-sdk@0.3.1, which is 1.0.0).
+let workspaceVersionsCache;
+function workspaceVersions() {
+  if (workspaceVersionsCache) return workspaceVersionsCache;
+  workspaceVersionsCache = new Map();
+  try {
+    const manifest = JSON.parse(readFileSync(resolve(repoRoot, "scripts/release-package-manifest.json"), "utf8"));
+    for (const entry of manifest) {
+      const workspacePackage = JSON.parse(readFileSync(resolve(repoRoot, entry.dir, "package.json"), "utf8"));
+      workspaceVersionsCache.set(workspacePackage.name, workspacePackage.version);
+    }
+  } catch {
+    // Without the manifest the depending package's version is used, as upstream does.
+  }
+  return workspaceVersionsCache;
+}
+
 export function materializePublishManifest(pkg) {
   const publishConfig = pkg.publishConfig ?? {};
   const publishManifest = { ...pkg };
@@ -24,7 +43,7 @@ export function materializePublishManifest(pkg) {
         if (typeof specifier !== "string" || !specifier.startsWith("workspace:")) return [name, specifier];
         const range = specifier.slice("workspace:".length);
         const prefix = range === "^" || range === "~" ? range : "";
-        return [name, `${prefix}${pkg.version}`];
+        return [name, `${prefix}${workspaceVersions().get(name) ?? pkg.version}`];
       }),
     );
   }
