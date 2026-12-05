@@ -67,3 +67,16 @@ describe("scheduled jira-sync job (no company context)", () => {
     expect(isCompanyScopeDenied(null)).toBe(false);
   });
 });
+
+describe("scheduled jira-sync job with the host's configured companies", () => {
+  it("syncs only the companies the host hands the job, without listing every company", async () => {
+    const env = await createJobEnv((companyId) => companyId === COMPANY);
+    const list = vi.spyOn(env.harness.ctx.companies, "list");
+    await env.harness.runJob(SYNC_JOB_KEY, { trigger: "schedule", companyIds: [COMPANY] });
+
+    expect(list).not.toHaveBeenCalled();
+    expect(env.configGet.mock.calls.map(([companyId]) => companyId)).not.toContain(OTHER_COMPANY);
+    expect(await env.issues()).toHaveLength(1);
+    expect(env.harness.logs.filter((l) => l.level === "error")).toEqual([]);
+  });
+});

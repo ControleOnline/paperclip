@@ -253,6 +253,13 @@ export interface PluginJobContext {
   trigger: "schedule" | "manual" | "retry";
   /** ISO 8601 timestamp when the run was scheduled to start. */
   scheduledAt: string;
+  /**
+   * Companies the plugin is configured for. A job runs outside any company
+   * invocation, so company-scoped host calls must pass one of these ids
+   * explicitly (for example `ctx.config.get(companyId)`). Absent on hosts that
+   * predate it.
+   */
+  companyIds?: string[];
 }
 
 // ---------------------------------------------------------------------------

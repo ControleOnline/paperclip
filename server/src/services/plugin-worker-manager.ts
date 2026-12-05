@@ -785,6 +785,9 @@ export interface PluginWorkerHandle {
    */
   setProactiveCompanyScopes(companyIds: readonly string[]): void;
 
+  /** The companies currently authorized for proactive work (see above). */
+  getProactiveCompanyScopes(): string[];
+
   /** Subscribe to worker events. */
   on<K extends WorkerHandleEventName>(
     event: K,
@@ -879,6 +882,14 @@ export interface PluginWorkerManager {
    * (non-invocation) context. No-op if the worker is not registered.
    */
   setProactiveCompanyScopes(pluginId: string, companyIds: readonly string[]): void;
+
+  /**
+   * The companies a plugin's worker may act on from proactive context: the
+   * companies the plugin is configured for. Empty if the worker is not
+   * registered. Company-less invocations (scheduled jobs) receive this list so
+   * they can act per company.
+   */
+  getProactiveCompanyScopes(pluginId: string): string[];
 
   /**
    * Stop all managed workers. Called during server shutdown.
@@ -3946,6 +3957,10 @@ export function createPluginWorkerHandle(
       }
     },
 
+    getProactiveCompanyScopes(): string[] {
+      return [...proactiveCompanyScopes];
+    },
+
     diagnostics(): WorkerDiagnostics {
       return {
         pluginId,
@@ -4239,6 +4254,10 @@ export function createPluginWorkerManager(
 
     setProactiveCompanyScopes(pluginId: string, companyIds: readonly string[]): void {
       workers.get(pluginId)?.setProactiveCompanyScopes(companyIds);
+    },
+
+    getProactiveCompanyScopes(pluginId: string): string[] {
+      return workers.get(pluginId)?.getProactiveCompanyScopes() ?? [];
     },
 
     async stopAll(): Promise<void> {

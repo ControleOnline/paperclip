@@ -96,9 +96,14 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
    * may act on. Every later host call passes the company id explicitly, so the
    * host resolves it to that company's scope.
    */
-  async function configuredCompanies(ctx: PluginContext): Promise<Array<{ companyId: string; config: ReturnType<typeof parseConfig> }>> {
+  async function configuredCompanies(
+    ctx: PluginContext,
+    hostCompanyIds?: readonly string[],
+  ): Promise<Array<{ companyId: string; config: ReturnType<typeof parseConfig> }>> {
     const result: Array<{ companyId: string; config: ReturnType<typeof parseConfig> }> = [];
-    for (const companyId of await companyIds(ctx)) {
+    // A host that hands the job its configured companies spares the probe of
+    // every company (older hosts do not, so fall back to listing them).
+    for (const companyId of hostCompanyIds ?? await companyIds(ctx)) {
       let raw: Record<string, unknown>;
       try {
         raw = await ctx.config.get(companyId);
@@ -121,7 +126,7 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
 
       ctx.jobs.register(SYNC_JOB_KEY, async (job) => {
         const full = job.trigger !== "schedule";
-        const companies = await configuredCompanies(ctx);
+        const companies = await configuredCompanies(ctx, job.companyIds);
         if (companies.length === 0) ctx.logger.info("jira sync skipped: no company has the connector enabled");
         for (const { companyId } of companies) {
           try {

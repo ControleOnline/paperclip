@@ -21,6 +21,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   let scheduler: ReturnType<typeof createPluginJobScheduler> | undefined;
   let coordinator: ReturnType<typeof createDeliveryWorkCoordinator> | undefined;
   let available = true, draining = false;
+  let configuredCompanies: string[] = [];
   let events: EventEmitter;
   const rpc = vi.fn<(...args: unknown[]) => Promise<unknown>>();
   const errors: unknown[] = [];
@@ -47,7 +48,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
   async function start(maxConcurrentJobs = 10, settlementTimeoutMs = 30_000) {
-    const workerManager = { isRunning: () => available, call: rpc, getWorker: () => events } as unknown as PluginWorkerManager;
+    const workerManager = { isRunning: () => available, call: rpc, getWorker: () => events,
+      getProactiveCompanyScopes: () => configuredCompanies } as unknown as PluginWorkerManager;
     scheduler = createPluginJobScheduler({ db, jobStore: pluginJobStore(db), workerManager,
       isBackgroundWorkEnabled: () => !draining, maxConcurrentJobs, settlementTimeoutMs });
     coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => !draining, canReconcile: () => true,
@@ -134,6 +136,15 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await start(); await completed();
     expect(rpc.mock.calls[0][2]).toMatchObject({ job: { scheduledAt: at.toISOString(), trigger: "schedule" } });
     expect((await pluginJobStore(db).getJobById(row.id))!.nextRunAt!.getTime()).toBeGreaterThan(Date.now());
+  });
+  it("hands a company-less job the companies its plugin is configured for", async () => {
+    configuredCompanies = ["company-a", "company-b"];
+    try {
+      await due(); await start(); await completed();
+      expect(rpc).toHaveBeenCalledWith(pluginId, "runJob",
+        { job: expect.objectContaining({ jobKey: "hourly", trigger: "schedule", companyIds: ["company-a", "company-b"] }) },
+        expect.any(Number));
+    } finally { configuredCompanies = []; }
   });
   it("pauses a due schedule and reactivates from the real status producer", async () => {
     const row = await due(); await pluginJobStore(db).updateJobStatus(row.id, "paused"); await start(); await quiet();
