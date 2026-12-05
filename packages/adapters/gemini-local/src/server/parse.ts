@@ -314,6 +314,29 @@ export function detectGeminiQuotaExhausted(input: {
   return { exhausted };
 }
 
+const GEMINI_LONG_QUOTA_RE =
+  /(?:daily quota|per[\s-]?day|exhausted your (?:daily )?quota|quota[^.\n]{0,40}exceeded|insufficient[_\s](?:quota|credits?|balance)|billing details|payment required|\b402\b)/i;
+const GEMINI_PER_MINUTE_RE =
+  /(?:per[\s-]?minute|\b(?:rpm|tpm)\b|requests? per min|tokens? per min|reset after \d+(?:\.\d+)?s\b|retry in \d+(?:\.\d+)?\s*s)/i;
+
+/**
+ * ControleOnline fork: separate a long allowance limit (daily quota, no
+ * credit) from a per-minute rate limit. The first is `provider_quota` (the
+ * agent can move to its next model option); the second retries on the same
+ * model.
+ */
+export function classifyGeminiLimit(input: {
+  parsed: Record<string, unknown> | null;
+  stdout: string;
+  stderr: string;
+}): "quota" | "rate_limit" | null {
+  const errors = extractGeminiErrorMessages(input.parsed ?? {});
+  const text = [...errors, input.stdout, input.stderr].join("\n");
+  if (!GEMINI_QUOTA_EXHAUSTED_RE.test(text) && !GEMINI_LONG_QUOTA_RE.test(text)) return null;
+  if (GEMINI_LONG_QUOTA_RE.test(text) && !GEMINI_PER_MINUTE_RE.test(text)) return "quota";
+  return "rate_limit";
+}
+
 export function isGeminiTurnLimitResult(
   parsed: Record<string, unknown> | null | undefined,
   exitCode?: number | null,

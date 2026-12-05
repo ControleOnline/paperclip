@@ -4,6 +4,8 @@ import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { agentProviderLimitCooldown } from "../native-runtime/native-startup-retry.js";
 import { parseObject } from "../../adapters/utils.js";
+import { and, eq } from "drizzle-orm";
+import { modelSwitchedSince } from "../model-fallback.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -54,6 +56,9 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       return null;
     });
     if (!cooldown) return false;
+    // ControleOnline fork (#5): the limit belonged to the model the agent used
+    // then. An agent that moved to another model option since must not wait.
+    if (await modelChangedSinceLimit(agent, cooldown.sourceRunId)) return false;
     const resetAt = cooldown.resetAt.toISOString();
     const message = `The provider usage limit for this agent is expected to reset at ${resetAt}${
       cooldown.resetReported ? "" : " (no reset time was reported, so Paperclip waits one hour)"
@@ -111,6 +116,17 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       }
     }
     return true;
+  }
+
+  async function modelChangedSinceLimit(agent: Agent, sourceRunId: string | null | undefined): Promise<boolean> {
+    if (!sourceRunId || !parseObject(agent.runtimeConfig).modelFallbackState) return false;
+    const [source] = await db
+      .select({ finishedAt: heartbeatRuns.finishedAt, updatedAt: heartbeatRuns.updatedAt })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, sourceRunId), eq(heartbeatRuns.companyId, agent.companyId)))
+      .limit(1);
+    const observedAt = source?.finishedAt ?? source?.updatedAt;
+    return Boolean(observedAt && modelSwitchedSince(agent, observedAt));
   }
 
   return { deferRunForProviderLimit };

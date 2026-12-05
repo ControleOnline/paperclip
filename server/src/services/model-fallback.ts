@@ -1,0 +1,184 @@
+import type { Db } from "@paperclipai/db";
+import { agents } from "@paperclipai/db";
+import { modelFallbackPolicySchema, type ModelFallbackOption, type ModelFallbackPolicy } from "@paperclipai/shared";
+import { logger } from "../middleware/logger.js";
+import { logActivity } from "./activity-log.js";
+import { agentService } from "./agents.js";
+
+type Agent = typeof agents.$inferSelect;
+
+/**
+ * ControleOnline fork (issue #5): an agent can keep an ordered list of
+ * (adapter, model) options in `runtimeConfig.modelFallback`. When a run fails
+ * because the current model is out of allowance for a long period (daily
+ * quota, no credit, HTTP 402) or is unavailable, the agent moves to the next
+ * option and its task is woken again. After `restoreAfterMinutes` the next
+ * completed run puts the agent back on its primary configuration. A per-minute
+ * limit (RPM/TPM 429) never switches: the run retries on the same model.
+ */
+
+export interface ModelFallbackState {
+  /** Index into `options` of the option in use. */
+  activeIndex: number;
+  /** The configuration the agent had before the first switch. */
+  primary: { adapterType: string; adapterConfig: Record<string, unknown> };
+  switchedAt: string;
+  restoreAt: string;
+  reason: string;
+}
+
+const DEFAULT_RESTORE_AFTER_MINUTES = 60;
+
+const PER_MINUTE_LIMIT_RE =
+  /per[\s-]?minute|\b(?:rpm|tpm)\b|requests? per min|tokens? per min|retry in \d+(?:\.\d+)?\s*s(?:ec(?:onds?)?)?\b|reset after \d+(?:\.\d+)?s\b/i;
+const LONG_LIMIT_RE =
+  /daily quota|per[\s-]?day|exhausted your (?:daily )?quota|quota (?:has been )?exceeded|insufficient[_\s](?:quota|credits?|balance|funds)|credit balance|out of credits|no (?:remaining )?credits|payment required|\b402\b|billing|usage limit/i;
+const MODEL_UNAVAILABLE_RE =
+  /model\b[^.\n]{0,60}\b(?:not found|not available|unavailable|does not exist|is not supported|not supported)/i;
+
+export function readModelFallbackPolicy(agent: Pick<Agent, "runtimeConfig">): ModelFallbackPolicy | null {
+  const raw = (agent.runtimeConfig as Record<string, unknown> | null)?.modelFallback;
+  if (raw === undefined || raw === null) return null;
+  const parsed = modelFallbackPolicySchema.safeParse(raw);
+  if (!parsed.success || parsed.data.options.length === 0) return null;
+  return parsed.data;
+}
+
+function readState(agent: Pick<Agent, "runtimeConfig">): ModelFallbackState | null {
+  const raw = (agent.runtimeConfig as Record<string, unknown> | null)?.modelFallbackState;
+  if (!raw || typeof raw !== "object") return null;
+  const state = raw as Partial<ModelFallbackState>;
+  if (typeof state.activeIndex !== "number" || !state.primary || typeof state.primary.adapterType !== "string"
+    || typeof state.restoreAt !== "string") return null;
+  return state as ModelFallbackState;
+}
+
+/**
+ * Whether a failed run should move the agent to its next model option. A
+ * per-minute limit waits and retries on the same model instead.
+ */
+export function shouldSwitchModelAfterFailure(input: {
+  errorCode?: string | null;
+  errorFamily?: string | null;
+  errorMessage?: string | null;
+}): boolean {
+  const message = input.errorMessage ?? "";
+  if (input.errorCode === "model_not_found" || MODEL_UNAVAILABLE_RE.test(message)) return true;
+  if (PER_MINUTE_LIMIT_RE.test(message)) return false;
+  if (LONG_LIMIT_RE.test(message)) return true;
+  return input.errorFamily === "provider_quota" || input.errorCode === "provider_quota";
+}
+
+function configurationFor(option: ModelFallbackOption, primary: ModelFallbackState["primary"]) {
+  const adapterType = option.adapterType ?? primary.adapterType;
+  // Shared local-adapter settings (cwd, instructions, skills, timeouts) carry
+  // over; another adapter does not inherit the primary adapter's model.
+  const base: Record<string, unknown> = { ...primary.adapterConfig };
+  if (adapterType !== primary.adapterType) delete base.model;
+  const adapterConfig: Record<string, unknown> = { ...base, ...(option.adapterConfig ?? {}) };
+  if (option.model) adapterConfig.model = option.model;
+  return { adapterType, adapterConfig };
+}
+
+function describe(configuration: { adapterType: string; adapterConfig: Record<string, unknown> }) {
+  const model = typeof configuration.adapterConfig.model === "string" ? configuration.adapterConfig.model : "default model";
+  return `${configuration.adapterType}/${model}`;
+}
+
+async function saveConfiguration(db: Db, agent: Agent, configuration: {
+  adapterType: string; adapterConfig: Record<string, unknown>; runtimeConfig: Record<string, unknown>;
+}) {
+  return agentService(db).update(agent.id, configuration, {
+    allowPendingApprovalConfigUpdate: true,
+    recordRevision: { source: "model_fallback", createdByAgentId: null, createdByUserId: null },
+  });
+}
+
+/**
+ * After a failed run: when the failure is a long allowance limit or an
+ * unavailable model and the agent has a next option, switch to it. Returns the
+ * new configuration, or null when nothing changed.
+ */
+export async function applyModelFallbackAfterFailure(db: Db, input: {
+  agent: Agent;
+  runId: string;
+  errorCode?: string | null;
+  errorFamily?: string | null;
+  errorMessage?: string | null;
+  now?: Date;
+}): Promise<{ adapterType: string; adapterConfig: Record<string, unknown>; label: string } | null> {
+  const { agent } = input;
+  const policy = readModelFallbackPolicy(agent);
+  if (!policy || !shouldSwitchModelAfterFailure(input)) return null;
+  const state = readState(agent);
+  const nextIndex = (state?.activeIndex ?? -1) + 1;
+  if (nextIndex >= policy.options.length) return null;
+  const primary = state?.primary ?? {
+    adapterType: agent.adapterType,
+    adapterConfig: { ...((agent.adapterConfig as Record<string, unknown> | null) ?? {}) },
+  };
+  const next = configurationFor(policy.options[nextIndex]!, primary);
+  const now = input.now ?? new Date();
+  const restoreAfterMinutes = policy.restoreAfterMinutes ?? DEFAULT_RESTORE_AFTER_MINUTES;
+  const reason = (input.errorMessage ?? input.errorCode ?? "provider limit").slice(0, 300);
+  const nextState: ModelFallbackState = {
+    activeIndex: nextIndex,
+    primary,
+    switchedAt: now.toISOString(),
+    restoreAt: new Date(now.getTime() + restoreAfterMinutes * 60_000).toISOString(),
+    reason,
+  };
+  const from = describe({
+    adapterType: agent.adapterType,
+    adapterConfig: (agent.adapterConfig as Record<string, unknown> | null) ?? {},
+  });
+  const label = describe(next);
+  await saveConfiguration(db, agent, {
+    ...next,
+    runtimeConfig: { ...((agent.runtimeConfig as Record<string, unknown> | null) ?? {}), modelFallbackState: nextState },
+  });
+  await logActivity(db, {
+    companyId: agent.companyId,
+    actorType: "system",
+    actorId: "model_fallback",
+    agentId: agent.id,
+    runId: input.runId,
+    action: "agent.model_fallback_switched",
+    entityType: "agent",
+    entityId: agent.id,
+    details: { from, to: label, optionIndex: nextIndex, restoreAt: nextState.restoreAt, reason },
+  }).catch((err: unknown) => logger.warn({ err, agentId: agent.id }, "failed to log the model fallback switch"));
+  logger.info({ agentId: agent.id, runId: input.runId, from, to: label }, "agent switched to its next model option");
+  return { ...next, label };
+}
+
+/**
+ * Put an agent that is on a fallback option back on its primary configuration
+ * once the restore time passed. Returns true when it changed the agent.
+ */
+export async function restorePrimaryModelIfDue(db: Db, agent: Agent, now = new Date()): Promise<boolean> {
+  const state = readState(agent);
+  if (!state || Date.parse(state.restoreAt) > now.getTime()) return false;
+  const runtimeConfig = { ...((agent.runtimeConfig as Record<string, unknown> | null) ?? {}) };
+  delete runtimeConfig.modelFallbackState;
+  await saveConfiguration(db, agent, { ...state.primary, runtimeConfig });
+  const to = describe(state.primary);
+  await logActivity(db, {
+    companyId: agent.companyId,
+    actorType: "system",
+    actorId: "model_fallback",
+    agentId: agent.id,
+    action: "agent.model_fallback_restored",
+    entityType: "agent",
+    entityId: agent.id,
+    details: { to, switchedAt: state.switchedAt },
+  }).catch((err: unknown) => logger.warn({ err, agentId: agent.id }, "failed to log the model fallback restore"));
+  logger.info({ agentId: agent.id, to }, "agent restored to its primary model");
+  return true;
+}
+
+/** Whether the agent moved to another model after the given time. */
+export function modelSwitchedSince(agent: Pick<Agent, "runtimeConfig">, at: Date): boolean {
+  const state = readState(agent);
+  return Boolean(state && Date.parse(state.switchedAt) >= at.getTime());
+}
