@@ -82,9 +82,14 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     let error: string | undefined;
     try {
       await jobStore.markRunning(runId);
+      // A job runs outside any company invocation. Hand it the companies the
+      // plugin is configured for, so it can act per company (each host call
+      // passing that companyId) instead of failing with "company context is
+      // required".
+      const companyIds = workerManager.getProactiveCompanyScopes?.(job.pluginId) ?? [];
       await workerManager.call(job.pluginId, "runJob", {
         job: { jobKey: job.jobKey, runId, trigger,
-          scheduledAt: (trigger === "schedule" ? job.nextRunAt! : new Date()).toISOString() },
+          scheduledAt: (trigger === "schedule" ? job.nextRunAt! : new Date()).toISOString(), companyIds },
       }, jobTimeoutMs);
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);

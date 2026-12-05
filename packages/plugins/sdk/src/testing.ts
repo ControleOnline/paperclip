@@ -2726,6 +2726,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         runId: partial.runId ?? randomUUID(),
         trigger: partial.trigger ?? "manual",
         scheduledAt: partial.scheduledAt ?? new Date().toISOString(),
+        ...(partial.companyIds ? { companyIds: [...partial.companyIds] } : {}),
       });
     },
     async getData<T = unknown>(key: string, params: Record<string, unknown> = {}) {
