@@ -1,0 +1,124 @@
+import { createHash } from "node:crypto";
+import { normalizeName, type GitHubConnectorConfig } from "./config.js";
+import type { ExternalTask, RoutingRuleKind } from "./types.js";
+
+export interface RoutableAgent {
+  id: string;
+  name: string;
+  urlKey: string;
+  role?: string | null;
+  status: string;
+}
+
+export interface RoutingDecision {
+  agentId: string | null;
+  ruleKind: RoutingRuleKind;
+  unresolved: boolean;
+  warnings: string[];
+  fingerprint: string;
+}
+
+export interface CommentCommand {
+  verb: "assign" | "status" | "pause" | "resume";
+  args: string;
+}
+
+export const COMMAND_VERBS = ["assign", "status", "pause", "resume"] as const;
+
+const UNAVAILABLE = new Set(["paused", "terminated", "pending_approval"]);
+
+export function hash(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 16);
+}
+
+export function routingFingerprint(task: ExternalTask): string {
+  return hash(JSON.stringify({
+    labels: [...task.labels].sort(),
+    column: normalizeName(task.envelope.projectColumn ?? ""),
+    assignee: task.assignees.map((a) => normalizeName(a.externalUserId)).sort(),
+  }));
+}
+
+export function findAgentByName(agents: RoutableAgent[], name: string): RoutableAgent | null {
+  const wanted = normalizeName(name.replace(/^@/, "").replace(/​/g, ""));
+  return agents.find((a) => a.id === wanted || normalizeName(a.urlKey) === wanted || normalizeName(a.name) === wanted)
+    ?? agents.find((a) => a.role && normalizeName(a.role) === wanted)
+    ?? null;
+}
+
+export function parseCommand(body: string): CommentCommand | null {
+  for (const line of body.split("\n")) {
+    const match = /^\s*\/paperclip\s+([a-z]+)\b(.*)$/i.exec(line);
+    if (!match) continue;
+    const verb = (match[1] ?? "").toLowerCase();
+    if ((COMMAND_VERBS as readonly string[]).includes(verb)) {
+      return { verb: verb as CommentCommand["verb"], args: (match[2] ?? "").replace(/​/g, "").trim() };
+    }
+    return null;
+  }
+  return null;
+}
+
+export function resolveRoute(
+  task: ExternalTask,
+  config: GitHubConnectorConfig,
+  agents: RoutableAgent[],
+  commandAgentName: string | null = null,
+): RoutingDecision {
+  const warnings: string[] = [];
+  const fingerprint = routingFingerprint(task);
+  const byId = new Map(agents.map((a) => [a.id, a]));
+  const usable = (agentId: string, source: string): boolean => {
+    const agent = byId.get(agentId);
+    if (!agent) {
+      warnings.push(`${source} targets missing agent ${agentId}`);
+      return false;
+    }
+    if (UNAVAILABLE.has(agent.status)) {
+      warnings.push(`${source} targets agent ${agent.name} in status ${agent.status}`);
+      return false;
+    }
+    return true;
+  };
+  const decide = (agentId: string, ruleKind: RoutingRuleKind): RoutingDecision => ({ agentId, ruleKind, unresolved: false, warnings, fingerprint });
+
+  if (commandAgentName) {
+    const agent = findAgentByName(agents, commandAgentName);
+    if (agent && usable(agent.id, "comment_command")) return decide(agent.id, "comment_command");
+    if (!agent) warnings.push(`comment_command names unknown agent "${commandAgentName}"`);
+  }
+
+  const enabled = config.routingRules.filter((r) => r.enabled);
+  for (const rule of enabled.filter((r) => r.kind === "label")) {
+    if (task.labels.includes(normalizeName(rule.match)) && usable(rule.agentId, `label ${rule.match}`)) return decide(rule.agentId, "label");
+  }
+  if (config.agentLabelPrefix) {
+    for (const label of task.labels) {
+      if (!label.startsWith(config.agentLabelPrefix)) continue;
+      const name = label.slice(config.agentLabelPrefix.length);
+      const agent = name ? findAgentByName(agents, name) : null;
+      if (agent && usable(agent.id, `label ${label}`)) return decide(agent.id, "agent_label");
+      if (!agent) warnings.push(`label ${label} names unknown agent`);
+    }
+  }
+
+  const column = normalizeName(task.envelope.projectColumn ?? "");
+  if (column) {
+    for (const rule of enabled.filter((r) => r.kind === "project_column")) {
+      if (normalizeName(rule.match) === column && usable(rule.agentId, `project_column ${rule.match}`)) return decide(rule.agentId, "project_column");
+    }
+  }
+
+  const assignees = task.assignees.map((a) => normalizeName(a.externalUserId));
+  for (const rule of enabled.filter((r) => r.kind === "user_mapping")) {
+    if (assignees.includes(normalizeName(rule.match)) && usable(rule.agentId, `user_mapping ${rule.match}`)) return decide(rule.agentId, "user_mapping");
+  }
+
+  if (config.defaultAgentId && usable(config.defaultAgentId, "default_route")) return decide(config.defaultAgentId, "default_route");
+
+  if (config.triageAgentId && byId.has(config.triageAgentId)) {
+    return { agentId: config.triageAgentId, ruleKind: "triage_fallback", unresolved: true, warnings, fingerprint };
+  }
+  warnings.push("triage agent is not configured or missing");
+  return { agentId: null, ruleKind: "triage_fallback", unresolved: true, warnings, fingerprint };
+}

@@ -1,0 +1,161 @@
+import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
+
+export const PLUGIN_ID = "paperclip.github-issues";
+export const SYNC_JOB_KEY = "github-issues-sync";
+export const WEBHOOK_KEY = "github";
+
+const CATEGORY_ENUM = ["backlog", "active", "review", "blocked", "terminal"];
+const PAPERCLIP_STATUS_ENUM = ["todo", "in_progress", "in_review", "done", "blocked", "cancelled"];
+
+const manifest: PaperclipPluginManifestV1 = {
+  id: PLUGIN_ID,
+  apiVersion: 1,
+  version: "0.1.0",
+  displayName: "GitHub Issues",
+  description: "Imports GitHub issues as Paperclip issues, routes them to agents by label or project column, and writes results back under a policy.",
+  author: "Paperclip contributors",
+  categories: ["connector"],
+  capabilities: [
+    "companies.read",
+    "agents.read",
+    "issues.read",
+    "issues.create",
+    "issues.update",
+    "issues.wakeup",
+    "issue.comments.read",
+    "issue.comments.create",
+    "plugin.state.read",
+    "plugin.state.write",
+    "events.subscribe",
+    "jobs.schedule",
+    "webhooks.receive",
+    "http.outbound",
+    "secrets.read-ref",
+    "activity.log.write",
+  ],
+  entrypoints: {
+    worker: "./dist/worker.js",
+  },
+  jobs: [
+    {
+      jobKey: SYNC_JOB_KEY,
+      displayName: "GitHub Issues sync",
+      description: "Polls the selected repositories, imports new issues, applies changes, and reconciles linked issues.",
+      schedule: "*/5 * * * *",
+    },
+  ],
+  webhooks: [
+    {
+      endpointKey: WEBHOOK_KEY,
+      displayName: "GitHub webhook",
+      description: "Optional GitHub webhook (issues, issue_comment, projects_v2_item). Payloads are hints: the connector reads the issue back from the API.",
+    },
+  ],
+  instanceConfigSchema: {
+    type: "object",
+    properties: {
+      enabled: { type: "boolean", title: "Enabled", default: false },
+      authMode: {
+        type: "string",
+        title: "Authentication",
+        enum: ["token", "connection"],
+        default: "token",
+        description: "token uses a GitHub token stored as a company secret. connection uses the company's GitHub app connection; Paperclip refreshes its token.",
+      },
+      token: { type: "string", format: "secret-ref", title: "GitHub token", description: "Fine-grained token with Issues read/write (and Projects for project columns)." },
+      connectionId: { type: "string", title: "GitHub connection ID", description: "connection auth only. Also select one of that connection's credentials in a secret field so the plugin is allowed to use it." },
+      connectionCredential: { type: "string", format: "secret-ref", title: "GitHub connection credential (connection auth only)", description: "Select the connection's access token secret. It authorizes this plugin to use the connection; the token is always read fresh from the host." },
+      apiBaseUrl: { type: "string", title: "GitHub API base URL", default: "https://api.github.com", description: "GitHub Enterprise Server: https://<host>/api/v3" },
+      owner: { type: "string", title: "Organization or user", description: "Example: ControleOnline" },
+      repositories: { type: "array", title: "Repositories", items: { type: "string" }, description: "Names under the owner. Empty means every repository of the owner." },
+      labels: { type: "array", title: "Required labels", items: { type: "string" }, description: "An issue is a candidate only when it has all of these labels." },
+      project: {
+        type: "object",
+        title: "GitHub Project (optional)",
+        properties: {
+          owner: { type: "string", title: "Project owner", description: "Defaults to the organization above." },
+          ownerType: { type: "string", enum: ["organization", "user"], default: "organization" },
+          number: { type: "number", title: "Project number" },
+          statusField: { type: "string", title: "Column field", default: "Status" },
+          columns: { type: "array", title: "Candidate columns", items: { type: "string" }, description: "Only issues in these columns are imported. Empty means any column." },
+        },
+      },
+      webhookSecret: { type: "string", format: "secret-ref", title: "Webhook secret", description: "Optional. Verifies the X-Hub-Signature-256 header." },
+      projectId: { type: "string", title: "Paperclip project ID" },
+      goalId: { type: "string", title: "Paperclip goal ID" },
+      paperclipBaseUrl: { type: "string", title: "Paperclip base URL for backlinks", description: "Example: https://paperclip.example.com/ABC" },
+      maxImportedComments: { type: "number", title: "Comments copied into the issue", default: 20 },
+      syncMode: { type: "string", enum: ["import_only", "export_only", "bidirectional", "observer", "disabled"], default: "import_only" },
+      runMode: { type: "string", enum: ["paperclip_controlled", "symphony_compatible", "external_observer"], default: "symphony_compatible" },
+      reopenPolicy: { type: "string", enum: ["reopen", "follow_up"], default: "reopen" },
+      wakeOnExternalComment: { type: "boolean", default: true },
+      allowAutoClose: { type: "boolean", default: false },
+      wakeDebounceSeconds: { type: "number", default: 60 },
+      reconcileBatchSize: { type: "number", default: 25 },
+      pollOverlapMinutes: { type: "number", default: 5 },
+      serviceAccountLogin: { type: "string", title: "GitHub login of the connector identity", description: "Optional. Found from the token when empty." },
+      stateMapping: {
+        type: "array",
+        title: "GitHub state or project column to category",
+        description: "Defaults: open = active, closed = terminal. Keys are \"open\", \"closed\", or a project column name.",
+        items: {
+          type: "object",
+          properties: {
+            status: { type: "string", title: "open, closed, or project column" },
+            category: { type: "string", enum: CATEGORY_ENUM },
+          },
+          required: ["status", "category"],
+        },
+      },
+      routing: {
+        type: "object",
+        title: "Routing",
+        properties: {
+          triageAgentId: { type: "string", title: "Triage agent ID (required)" },
+          defaultAgentId: { type: "string", title: "Default agent ID" },
+          agentLabelPrefix: { type: "string", title: "Agent label prefix", default: "agent:", description: "A label like agent:<name, url key, or role> routes to that agent. Empty disables it." },
+          rules: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                kind: { type: "string", enum: ["label", "project_column", "user_mapping"] },
+                match: { type: "string", title: "Label, project column, or GitHub login" },
+                agentId: { type: "string" },
+                enabled: { type: "boolean", default: true },
+              },
+              required: ["kind", "match", "agentId"],
+            },
+          },
+        },
+      },
+      writeBack: {
+        type: "object",
+        title: "Write-back policy",
+        properties: {
+          postBacklink: { type: "boolean", default: true },
+          postProgressComments: { type: "boolean", default: true },
+          postResultComment: { type: "boolean", default: true },
+          projectStatus: { type: "boolean", default: true },
+          allowPaperclipClosure: { type: "boolean", default: false },
+          transitions: {
+            type: "array",
+            title: "Paperclip status to labels and project column",
+            items: {
+              type: "object",
+              properties: {
+                paperclipStatus: { type: "string", enum: PAPERCLIP_STATUS_ENUM },
+                addLabels: { type: "array", items: { type: "string" } },
+                removeLabels: { type: "array", items: { type: "string" } },
+                column: { type: "string", title: "Project column" },
+              },
+              required: ["paperclipStatus"],
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+export default manifest;

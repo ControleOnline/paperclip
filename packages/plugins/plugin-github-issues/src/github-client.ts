@@ -1,0 +1,270 @@
+import type { ErrorCategory } from "./types.js";
+
+export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
+
+export interface GitHubRawUser {
+  login?: string;
+  id?: number;
+  type?: string;
+}
+
+export interface GitHubRawIssue {
+  id: number;
+  node_id?: string;
+  number: number;
+  title?: string;
+  body?: string | null;
+  state?: string;
+  state_reason?: string | null;
+  html_url?: string;
+  user?: GitHubRawUser | null;
+  assignees?: GitHubRawUser[] | null;
+  labels?: Array<string | { name?: string }>;
+  milestone?: { title?: string; due_on?: string | null } | null;
+  created_at?: string;
+  updated_at?: string;
+  pull_request?: unknown;
+  repository_url?: string;
+}
+
+export interface GitHubRawComment {
+  id: number;
+  body?: string | null;
+  user?: GitHubRawUser | null;
+  html_url?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ProjectItemState {
+  itemId: string;
+  column: string | null;
+}
+
+export interface ProjectMeta {
+  projectId: string;
+  fieldId: string;
+  options: Array<{ id: string; name: string }>;
+}
+
+export class GitHubError extends Error {
+  readonly category: ErrorCategory;
+  readonly status: number | null;
+  readonly retryAfterSeconds: number | null;
+
+  constructor(category: ErrorCategory, message: string, status: number | null = null, retryAfterSeconds: number | null = null) {
+    super(message);
+    this.name = "GitHubError";
+    this.category = category;
+    this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+export function graphqlUrl(apiBaseUrl: string): string {
+  const base = apiBaseUrl.replace(/\/+$/, "");
+  return base.endsWith("/api/v3") ? `${base.slice(0, -3)}graphql` : `${base}/graphql`;
+}
+
+function nextLink(header: string | null): string | null {
+  if (!header) return null;
+  for (const part of header.split(",")) {
+    const match = /<([^>]+)>\s*;\s*rel="next"/.exec(part);
+    if (match?.[1]) return match[1];
+  }
+  return null;
+}
+
+function repoPath(repository: string): string {
+  const [owner, name] = repository.split("/");
+  return `/repos/${encodeURIComponent(owner ?? "")}/${encodeURIComponent(name ?? "")}`;
+}
+
+export class GitHubClient {
+  private readonly base: string;
+
+  constructor(apiBaseUrl: string, private readonly token: string, private readonly fetchImpl: FetchLike) {
+    this.base = apiBaseUrl.replace(/\/+$/, "");
+  }
+
+  private async send(method: string, url: string, body?: unknown): Promise<Response> {
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, {
+        method,
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "paperclip-github-issues",
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch (error) {
+      throw new GitHubError("provider_request", `GitHub request failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const path = url.replace(this.base, "").split("?")[0];
+    if (response.status === 429 || (response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0")) {
+      const reset = Number(response.headers.get("x-ratelimit-reset"));
+      const retryAfter = Number(response.headers.get("retry-after"));
+      const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : Number.isFinite(reset) && reset > 0 ? Math.max(0, Math.ceil(reset - Date.now() / 1000)) : null;
+      throw new GitHubError("provider_rate_limited", "GitHub rate limit reached", response.status, wait);
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new GitHubError("provider_auth", `GitHub rejected credentials for ${method} ${path} (${response.status})`, response.status);
+    }
+    if (!response.ok) throw new GitHubError("provider_status", `GitHub ${method} ${path} returned ${response.status}`, response.status);
+    return response;
+  }
+
+  private async json<T>(response: Response, label: string): Promise<T> {
+    if (response.status === 204) return undefined as T;
+    const text = await response.text();
+    if (!text) return undefined as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new GitHubError("provider_payload", `GitHub returned invalid JSON for ${label}`, response.status);
+    }
+  }
+
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    return this.json<T>(await this.send(method, `${this.base}${path}`, body), path.split("?")[0] ?? path);
+  }
+
+  private async paginate<T>(path: string, limit: number): Promise<T[]> {
+    const out: T[] = [];
+    let url: string | null = `${this.base}${path}`;
+    while (url && out.length < limit) {
+      const response: Response = await this.send("GET", url);
+      const page = await this.json<T[]>(response, path.split("?")[0] ?? path);
+      if (!Array.isArray(page)) throw new GitHubError("provider_payload", `GitHub ${path.split("?")[0]} did not return a list`);
+      out.push(...page);
+      url = nextLink(response.headers.get("link"));
+    }
+    return out.slice(0, limit);
+  }
+
+  async viewerLogin(): Promise<string | null> {
+    try {
+      const me = await this.request<GitHubRawUser>("GET", "/user");
+      return me?.login ?? null;
+    } catch (error) {
+      if (error instanceof GitHubError && (error.status === 403 || error.status === 404)) return null;
+      throw error;
+    }
+  }
+
+  async listRepositories(owner: string, limit = 500): Promise<string[]> {
+    let repos: Array<{ full_name?: string; archived?: boolean; has_issues?: boolean }>;
+    try {
+      repos = await this.paginate(`/orgs/${encodeURIComponent(owner)}/repos?per_page=100&type=all`, limit);
+    } catch (error) {
+      if (!(error instanceof GitHubError) || error.status !== 404) throw error;
+      repos = await this.paginate(`/users/${encodeURIComponent(owner)}/repos?per_page=100&type=owner`, limit);
+    }
+    return repos.filter((r) => r.full_name && !r.archived && r.has_issues !== false).map((r) => r.full_name as string);
+  }
+
+  async listIssues(repository: string, options: { since: string | null; labels: string[]; state: "open" | "all" }, limit = 1000): Promise<GitHubRawIssue[]> {
+    const query = new URLSearchParams({ state: options.state, sort: "updated", direction: "asc", per_page: "100" });
+    if (options.since) query.set("since", options.since);
+    if (options.labels.length > 0) query.set("labels", options.labels.join(","));
+    const issues = await this.paginate<GitHubRawIssue>(`${repoPath(repository)}/issues?${query.toString()}`, limit);
+    return issues.filter((issue) => !issue.pull_request);
+  }
+
+  async getIssue(repository: string, number: number): Promise<GitHubRawIssue | null> {
+    try {
+      const issue = await this.request<GitHubRawIssue>("GET", `${repoPath(repository)}/issues/${number}`);
+      return issue && !issue.pull_request ? issue : null;
+    } catch (error) {
+      if (error instanceof GitHubError && (error.status === 404 || error.status === 410)) return null;
+      throw error;
+    }
+  }
+
+  async listComments(repository: string, number: number, limit = 500): Promise<GitHubRawComment[]> {
+    return this.paginate<GitHubRawComment>(`${repoPath(repository)}/issues/${number}/comments?per_page=100`, limit);
+  }
+
+  async addComment(repository: string, number: number, body: string): Promise<string> {
+    const result = await this.request<{ id: number }>("POST", `${repoPath(repository)}/issues/${number}/comments`, { body });
+    return String(result?.id ?? "");
+  }
+
+  async addLabels(repository: string, number: number, labels: string[]): Promise<void> {
+    if (labels.length === 0) return;
+    await this.request("POST", `${repoPath(repository)}/issues/${number}/labels`, { labels });
+  }
+
+  async removeLabel(repository: string, number: number, label: string): Promise<void> {
+    try {
+      await this.request("DELETE", `${repoPath(repository)}/issues/${number}/labels/${encodeURIComponent(label)}`);
+    } catch (error) {
+      if (!(error instanceof GitHubError) || error.status !== 404) throw error;
+    }
+  }
+
+  async closeIssue(repository: string, number: number): Promise<void> {
+    await this.request("PATCH", `${repoPath(repository)}/issues/${number}`, { state: "closed", state_reason: "completed" });
+  }
+
+  async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
+    const result = await this.json<{ data?: T; errors?: Array<{ message?: string }> }>(
+      await this.send("POST", graphqlUrl(this.base), { query, variables }),
+      "graphql",
+    );
+    if (result?.errors?.length) {
+      throw new GitHubError("provider_payload", `GitHub GraphQL error: ${result.errors.map((e) => e.message ?? "unknown").join("; ")}`);
+    }
+    if (!result?.data) throw new GitHubError("provider_payload", "GitHub GraphQL response has no data");
+    return result.data;
+  }
+
+  async issueByNodeId(nodeId: string): Promise<{ repository: string; number: number } | null> {
+    const data = await this.graphql<{ node?: { number?: number; repository?: { nameWithOwner?: string } } | null }>(
+      "query($id: ID!) { node(id: $id) { ... on Issue { number repository { nameWithOwner } } } }",
+      { id: nodeId },
+    );
+    const node = data.node;
+    return node?.number && node.repository?.nameWithOwner ? { repository: node.repository.nameWithOwner, number: node.number } : null;
+  }
+
+  async projectStates(nodeIds: string[], project: { owner: string; number: number; statusField: string }): Promise<Map<string, ProjectItemState>> {
+    const out = new Map<string, ProjectItemState>();
+    for (let i = 0; i < nodeIds.length; i += 50) {
+      const ids = nodeIds.slice(i, i + 50);
+      const data = await this.graphql<{ nodes: Array<{ id?: string; projectItems?: { nodes?: Array<{ id: string; project?: { number?: number; owner?: { login?: string } }; fieldValueByName?: { name?: string } | null }> } } | null> }>(
+        `query($ids: [ID!]!, $field: String!) { nodes(ids: $ids) { ... on Issue { id projectItems(first: 20) { nodes { id project { number owner { ... on Organization { login } ... on User { login } } } fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }`,
+        { ids, field: project.statusField },
+      );
+      for (const node of data.nodes ?? []) {
+        if (!node?.id) continue;
+        const item = node.projectItems?.nodes?.find((candidate) =>
+          candidate.project?.number === project.number && (candidate.project.owner?.login ?? "").toLowerCase() === project.owner.toLowerCase());
+        if (item) out.set(node.id, { itemId: item.id, column: item.fieldValueByName?.name ?? null });
+      }
+    }
+    return out;
+  }
+
+  async projectMeta(project: { owner: string; ownerType: "organization" | "user"; number: number; statusField: string }): Promise<ProjectMeta> {
+    const root = project.ownerType === "user" ? "user" : "organization";
+    const data = await this.graphql<Record<string, { projectV2?: { id?: string; field?: { id?: string; options?: Array<{ id: string; name: string }> } | null } | null } | null>>(
+      `query($login: String!, $number: Int!, $field: String!) { ${root}(login: $login) { projectV2(number: $number) { id field(name: $field) { ... on ProjectV2SingleSelectField { id options { id name } } } } } }`,
+      { login: project.owner, number: project.number, field: project.statusField },
+    );
+    const p = data[root]?.projectV2;
+    if (!p?.id || !p.field?.id) throw new GitHubError("config_invalid", `GitHub project ${project.owner}#${project.number} or its field "${project.statusField}" was not found`);
+    return { projectId: p.id, fieldId: p.field.id, options: p.field.options ?? [] };
+  }
+
+  async setProjectColumn(meta: ProjectMeta, itemId: string, optionId: string): Promise<void> {
+    await this.graphql(
+      "mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) { projectV2Item { id } } }",
+      { project: meta.projectId, item: itemId, field: meta.fieldId, option: optionId },
+    );
+  }
+}
