@@ -223,6 +223,56 @@ export function stageBundledProviderOptionalDependencies(destinationDir, publish
   return result;
 }
 
+// ControleOnline fork: the producer install only holds the bundled dependencies, so npm hoists their own
+// dependencies to the top of the bundled graph. A hoisted package that is also a direct, unbundled dependency
+// of the published package (zod 4.4.3 pinned for the Claude bridge) then shadows the version the package
+// itself declared: the server resolved zod 4.4.3 next to @paperclipai/shared's zod 4.6.7, and
+// z.toJSONSchema of a shared schema threw a TypeError, so /api/mcp/project-tools returned 500.
+// Keep such a package only below the bundled packages that use it, so the published package resolves its
+// own declared dependency from the consumer's install.
+export function isolateShadowingBundledDependencies(destinationDir, publishManifest, bundledDependencies) {
+  const graphRoot = resolve(destinationDir, "node_modules");
+  if (!lstatExists(graphRoot)) return [];
+  const bundled = new Set(bundledDependencies);
+  const direct = new Set([
+    ...Object.keys(publishManifest.dependencies ?? {}),
+    ...Object.keys(publishManifest.optionalDependencies ?? {}),
+  ].filter((name) => !bundled.has(name)));
+  const readManifest = (directory) => {
+    try { return JSON.parse(readFileSync(resolve(directory, "package.json"), "utf8")); }
+    catch { return null; }
+  };
+  const declares = (manifest, name) => ["dependencies", "peerDependencies", "optionalDependencies"]
+    .some((section) => manifest?.[section] && Object.hasOwn(manifest[section], name));
+  const packagesIn = (directory) => readdirSync(directory).filter((entry) => !entry.startsWith("."))
+    .flatMap((entry) => entry.startsWith("@")
+      ? readdirSync(resolve(directory, entry)).map((child) => `${entry}/${child}`)
+      : [entry]);
+  const subtreeDeclares = (directory, name, depth = 0) => {
+    if (depth > 64) return false;
+    if (declares(readManifest(directory), name)) return true;
+    const nested = resolve(directory, "node_modules");
+    if (!lstatExists(nested)) return false;
+    return packagesIn(nested).some((child) => subtreeDeclares(resolve(nested, child), name, depth + 1));
+  };
+  const moved = [];
+  for (const name of direct) {
+    const shadow = resolve(graphRoot, name);
+    if (!lstatExists(shadow)) continue;
+    for (const owner of packagesIn(graphRoot)) {
+      if (owner === name) continue;
+      const ownerDirectory = resolve(graphRoot, owner);
+      const target = resolve(ownerDirectory, "node_modules", name);
+      if (lstatExists(target) || !subtreeDeclares(ownerDirectory, name)) continue;
+      mkdirSync(dirname(target), { recursive: true });
+      cpSync(shadow, target, { recursive: true });
+    }
+    rmSync(shadow, { recursive: true, force: true });
+    moved.push(name);
+  }
+  return moved;
+}
+
 function lstatExists(path) {
   try { lstatSync(path); return true; }
   catch (error) { if (error.code === "ENOENT") return false; throw error; }
@@ -429,6 +479,7 @@ export function prepareBundledPackage(sourceDir, destinationDir, { sourceRoot = 
   );
   writeFileSync(deployedPackagePath, `${JSON.stringify(publishManifest, null, 2)}\n`);
   applyBundledDependencyPatches(destinationDir, bundledDependencies, sourceRoot);
+  isolateShadowingBundledDependencies(destinationDir, publishManifest, bundledDependencies);
   if (profiles.length) writeFileSync(deployedPackagePath, `${JSON.stringify(stageBundledProviderOptionalDependencies(destinationDir, publishManifest, profiles), null, 2)}\n`);
 
   if (bundledDependencies.includes("acpx")) {
