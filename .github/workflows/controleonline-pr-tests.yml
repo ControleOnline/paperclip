@@ -1,0 +1,74 @@
+# Controle Online fork: runs the vitest files a pull request adds or changes, on Linux, with the
+# embedded Postgres the server tests use. The upstream CI needs runners this fork does not have.
+name: Controle Online PR tests
+
+on:
+  pull_request:
+    branches: [controleonline]
+  workflow_dispatch:
+    inputs:
+      files:
+        description: "Space-separated test files to run (repo-relative)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: controleonline-pr-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  vitest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.21.0
+
+      - name: Select changed test files
+        id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          INPUT_FILES: ${{ github.event.inputs.files }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_FILES:-}" ]; then
+            printf '%s\n' $INPUT_FILES > "$RUNNER_TEMP/tests.txt"
+          else
+            git diff --name-only --diff-filter=AM "$BASE_SHA" HEAD \
+              | grep -E '\.(test|spec)\.(ts|tsx|mts|mjs|js)$' > "$RUNNER_TEMP/tests.txt" || true
+          fi
+          cat "$RUNNER_TEMP/tests.txt"
+          echo "count=$(grep -c . "$RUNNER_TEMP/tests.txt" || true)" >> "$GITHUB_OUTPUT"
+
+      - name: Install
+        if: steps.select.outputs.count != '0'
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          (cd packages/plugins/sdk && npx tsc -p tsconfig.json)
+
+      - name: Run vitest per package
+        if: steps.select.outputs.count != '0'
+        run: |
+          set -uo pipefail
+          status=0
+          # Group files by the nearest directory that has a package.json.
+          while read -r file; do
+            dir=$(dirname "$file")
+            while [ "$dir" != "." ] && [ ! -f "$dir/package.json" ]; do dir=$(dirname "$dir"); done
+            printf '%s\t%s\n' "$dir" "${file#"$dir"/}"
+          done < "$RUNNER_TEMP/tests.txt" | sort > "$RUNNER_TEMP/grouped.tsv"
+          for pkg in $(cut -f1 "$RUNNER_TEMP/grouped.tsv" | uniq); do
+            files=$(awk -F'\t' -v p="$pkg" '$1==p {print $2}' "$RUNNER_TEMP/grouped.tsv" | tr '\n' ' ')
+            echo "::group::$pkg: $files"
+            (cd "$pkg" && npx vitest run $files) || status=1
+            echo "::endgroup::"
+          done
+          exit $status
