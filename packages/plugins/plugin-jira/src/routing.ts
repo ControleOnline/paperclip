@@ -158,3 +158,21 @@ export function resolveReviewer(config: JiraConnectorConfig, agents: RoutableAge
   if (agent.id === assigneeAgentId) return { agentId: null, warnings: [] };
   return { agentId: agent.id, warnings: [] };
 }
+
+/**
+ * The agent that receives imported tasks no rule routes elsewhere: the
+ * configured delivery agent, else the legacy default agent ID. Null when
+ * neither names an available agent (the triage fallback then applies).
+ */
+export function resolveDeliveryAgent(config: JiraConnectorConfig, agents: RoutableAgent[]): string | null {
+  const available = (agent: RoutableAgent | null | undefined): agent is RoutableAgent => Boolean(agent) && !UNAVAILABLE.has(agent!.status);
+  if (config.deliveryAgent) {
+    const agent = findAgentByName(agents, config.deliveryAgent);
+    if (available(agent)) return agent.id;
+  }
+  if (config.defaultAgentId) {
+    const agent = agents.find((a) => a.id === config.defaultAgentId);
+    if (available(agent)) return agent.id;
+  }
+  return null;
+}

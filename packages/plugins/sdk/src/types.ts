@@ -1659,6 +1659,12 @@ export interface PluginIssuesClient {
       blockedByIssueIds?: string[];
       labelIds?: string[];
       executionWorkspaceSettings?: Record<string, unknown> | null;
+      /**
+       * Replace the review stages of the issue's execution policy with one
+       * review stage for this agent; `null` removes the review stages. Other
+       * policy settings stay. Same checks as on create.
+       */
+      reviewerAgentId?: string | null;
     },
     companyId: string,
     actor?: PluginIssueMutationActor,

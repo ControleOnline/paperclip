@@ -22,6 +22,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { SecretBindingPicker, type SecretBindingValue } from "./SecretBindingPicker";
+import { AgentRefPicker } from "./AgentRefPicker";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -120,6 +121,7 @@ export function resolveType(schema: JsonSchemaNode): string {
   if (schema.enum) return "enum";
   if (schema.const !== undefined) return "const";
   if (schema.format === "secret-ref") return "secret-ref";
+  if (schema.format === "agent-ref") return "agent-ref";
   if (Array.isArray(schema.type)) {
     // Use the first non-null type
     return schema.type.find((t) => t !== "null") ?? "string";
@@ -152,6 +154,7 @@ export function getDefaultForSchema(schema: JsonSchemaNode): unknown {
   switch (type) {
     case "string":
     case "secret-ref":
+    case "agent-ref":
     case "number":
     case "integer":
       return undefined;
@@ -213,7 +216,7 @@ export function validateField(
     return "Enter a valid JSON object";
   }
 
-  if (type === "string" || type === "secret-ref") {
+  if (type === "string" || type === "secret-ref" || type === "agent-ref") {
     const str = String(value);
     if (schema.minLength != null && str.length < schema.minLength) {
       return `Must be at least ${schema.minLength} characters`;
@@ -1183,6 +1186,25 @@ const FormField = React.memo(({
           error={error}
           options={propSchema.enum ?? []}
         />
+      );
+
+    case "agent-ref":
+      return (
+        <FieldWrapper
+          label={label}
+          description={propSchema.description}
+          required={isRequired}
+          error={error}
+          disabled={isReadOnly}
+        >
+          <AgentRefPicker
+            value={typeof value === "string" ? value : null}
+            onChange={onChange}
+            disabled={isReadOnly}
+            label={label}
+            isRequired={isRequired}
+          />
+        </FieldWrapper>
       );
 
     case "secret-ref":

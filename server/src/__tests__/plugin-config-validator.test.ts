@@ -97,3 +97,16 @@ describe("validateInstanceConfig secret-ref parsing matches the secrets handler"
     });
   });
 });
+
+describe("validateInstanceConfig agent-ref fields", () => {
+  const agentSchema = {
+    type: "object",
+    properties: { routing: { type: "object", properties: { deliveryAgent: { type: "string", format: "agent-ref" } } } },
+  } as unknown as JsonSchema;
+
+  it("accepts the agent ID or name the agent select stores", () => {
+    expect(validateInstanceConfig({ routing: { deliveryAgent: SECRET_ID } }, agentSchema)).toEqual({ valid: true });
+    expect(validateInstanceConfig({ routing: { deliveryAgent: "Developer" } }, agentSchema)).toEqual({ valid: true });
+    expect(validateInstanceConfig({ routing: { deliveryAgent: 5 } }, agentSchema).valid).toBe(false);
+  });
+});

@@ -3,7 +3,7 @@ import { DEFAULT_DELIVERY_AGENT, parseConfig } from "../src/config.js";
 import manifest from "../src/manifest.js";
 import { resolveReviewer } from "../src/routing.js";
 import { doc, para } from "./fake-jira.js";
-import { createEnv } from "./env.js";
+import { COMPANY, baseConfig, createEnv } from "./env.js";
 
 function seedTask(env: Awaited<ReturnType<typeof createEnv>>) {
   env.fake.addIssue({ id: "10001", key: "TMS-1", summary: "Emitir CT-e", description: doc(para("Gerar o XML.")) });
@@ -54,5 +54,56 @@ describe("delivery and reviewer agents", () => {
     expect(resolveReviewer(config("Developer"), agents, "agent-dev")).toEqual({ agentId: null, warnings: [] });
     expect(resolveReviewer(config("Ghost"), agents, "agent-dev").warnings.join(" ")).toContain("Ghost");
     expect(resolveReviewer(config("Sleeper"), agents, "agent-dev").warnings.join(" ")).toContain("paused");
+  });
+});
+
+describe("applying the panel's agents to imported issues", () => {
+  it("moves open, not started imports to the delivery agent, sets the reviewer, and wakes one", async () => {
+    const triageOnly = { triageAgentId: "agent-triage", deliveryAgent: "nobody", rules: [{ kind: "label", match: "qa", agentId: "agent-qa" }] };
+    const env = await createEnv({ routing: triageOnly });
+    for (const [id, key, labels] of [["10001", "TMS-1", []], ["10002", "TMS-2", []], ["10003", "TMS-3", ["qa"]], ["10004", "TMS-4", []]] as const) {
+      env.fake.addIssue({ id, key, summary: key, description: doc(para("x")), labels: [...labels] });
+    }
+    await env.sync();
+    const byTitle = async () => new Map((await env.issues()).map((i) => [i.title.slice(1, 6), i]));
+    let issues = await byTitle();
+    expect([...issues.values()].map((i) => i.assigneeAgentId).sort()).toEqual(["agent-qa", "agent-triage", "agent-triage", "agent-triage"]);
+    await env.harness.ctx.issues.update(issues.get("TMS-2")!.id, { status: "in_progress" }, COMPANY);
+
+    const config = baseConfig({ routing: { ...triageOnly, deliveryAgent: "agent-dev", reviewerAgent: "Manager" } });
+    env.harness.setConfig(config);
+    env.clock.advance(10 * 60_000);
+    env.wake.mockClear();
+    await env.plugin.definition.onConfigChanged!(config, { companyId: COMPANY });
+
+    issues = await byTitle();
+    expect(issues.get("TMS-1")!.assigneeAgentId).toBe("agent-dev");
+    expect(issues.get("TMS-4")!.assigneeAgentId).toBe("agent-dev");
+    expect(reviewers(issues.get("TMS-1")!)).toEqual(["agent-triage"]);
+    expect(issues.get("TMS-2")!.assigneeAgentId).toBe("agent-triage");
+    expect(reviewers(issues.get("TMS-2")!)).toEqual([]);
+    expect(issues.get("TMS-3")!.assigneeAgentId).toBe("agent-qa");
+    expect(reviewers(issues.get("TMS-3")!)).toEqual(["agent-triage"]);
+    expect(env.wake).toHaveBeenCalledTimes(1);
+
+    env.wake.mockClear();
+    await env.plugin.definition.onConfigChanged!(config, { companyId: COMPANY });
+    expect(env.wake).not.toHaveBeenCalled();
+    expect((await env.comments(issues.get("TMS-1")!.id)).filter((c) => c.body.startsWith("Reassigned to Developer"))).toHaveLength(1);
+  });
+
+  it("wakes nobody while the delivery agent already has an issue in progress", async () => {
+    const env = await createEnv({ routing: { triageAgentId: "agent-triage", deliveryAgent: "nobody" } });
+    env.fake.addIssue({ id: "10001", key: "TMS-1", summary: "one", description: doc(para("x")) });
+    await env.sync();
+    await env.harness.ctx.issues.create({ companyId: COMPANY, title: "busy", status: "in_progress", assigneeAgentId: "agent-dev" });
+    const config = baseConfig({ routing: { triageAgentId: "agent-triage", deliveryAgent: "Developer" } });
+    env.harness.setConfig(config);
+    env.clock.advance(10 * 60_000);
+    env.wake.mockClear();
+    await env.plugin.definition.onConfigChanged!(config, { companyId: COMPANY });
+    const moved = (await env.issues()).find((i) => i.title.includes("TMS-1"))!;
+    expect(moved.assigneeAgentId).toBe("agent-dev");
+    expect(env.wake).not.toHaveBeenCalled();
   });
 });

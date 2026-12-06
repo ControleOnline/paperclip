@@ -785,6 +785,27 @@ export function buildHostServices(
   const connectionTokens = createDbPluginConnectionTokens(db, pluginId);
   const companies = companyService(db);
   const agents = agentService(db);
+
+  /**
+   * The execution policy that makes `reviewerAgentId` the only review stage of
+   * an issue (or removes the review stages for null). Other policy settings
+   * stay. The reviewer must belong to the company and differ from the assignee.
+   */
+  async function pluginReviewerPolicy(
+    existingPolicy: unknown,
+    reviewerAgentId: string | null,
+    assigneeAgentId: string | null,
+    companyId: string,
+  ) {
+    if (reviewerAgentId) {
+      requireInCompany("Agent", await agents.getById(reviewerAgentId), companyId);
+      if (reviewerAgentId === assigneeAgentId) throw new Error("reviewerAgentId must differ from assigneeAgentId");
+    }
+    const current = normalizeIssueExecutionPolicy(existingPolicy ?? null);
+    const stages = (current?.stages ?? []).filter((stage) => stage.type !== "review");
+    if (reviewerAgentId) stages.push({ type: "review", participants: [{ type: "agent", agentId: reviewerAgentId }] } as never);
+    return normalizeIssueExecutionPolicy({ ...(current ?? {}), stages });
+  }
   const agentsLifecycle = createAgentLifecycle(db);
   const managedAgents = pluginManagedAgentService(db, {
     pluginId,
@@ -2155,16 +2176,9 @@ export function buildHostServices(
         const { actorAgentId, actorUserId, actorRunId, originKind, surfaceVisibility, reviewerAgentId, ...issueInput } = params;
         // A plugin can name a reviewer: the issue gets one review stage with
         // that agent, so the assignee executes and the reviewer only reviews.
-        let executionPolicy: ReturnType<typeof normalizeIssueExecutionPolicy> | undefined;
-        if (reviewerAgentId) {
-          requireInCompany("Agent", await agents.getById(reviewerAgentId), companyId);
-          if (reviewerAgentId === issueInput.assigneeAgentId) {
-            throw new Error("reviewerAgentId must differ from assigneeAgentId");
-          }
-          executionPolicy = normalizeIssueExecutionPolicy({
-            stages: [{ type: "review", participants: [{ type: "agent", agentId: reviewerAgentId }] }],
-          });
-        }
+        const executionPolicy = reviewerAgentId
+          ? await pluginReviewerPolicy(null, reviewerAgentId, issueInput.assigneeAgentId ?? null, companyId)
+          : undefined;
         const normalizedOriginKind = normalizePluginOriginKind(
           surfaceVisibility === "plugin_operation" && !originKind
             ? pluginOperationIssueOriginKind(pluginKey)
@@ -2222,6 +2236,13 @@ export function buildHostServices(
         delete patch.actorAgentId;
         delete patch.actorUserId;
         delete patch.actorRunId;
+        if (patch.reviewerAgentId !== undefined) {
+          const reviewerAgentId = typeof patch.reviewerAgentId === "string" && patch.reviewerAgentId ? patch.reviewerAgentId : null;
+          delete patch.reviewerAgentId;
+          if (existing.executionState) throw new Error("Cannot change the reviewer of an issue with a review in progress");
+          const assigneeAgentId = typeof patch.assigneeAgentId === "string" ? patch.assigneeAgentId : existing.assigneeAgentId ?? null;
+          patch.executionPolicy = await pluginReviewerPolicy(existing.executionPolicy ?? null, reviewerAgentId, assigneeAgentId, companyId);
+        }
         if (patch.originKind !== undefined) {
           patch.originKind = normalizePluginOriginKind(patch.originKind);
         }
