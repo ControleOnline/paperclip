@@ -9,6 +9,8 @@ import {
   issueThreadInteractions,
   agentRuntimeState,
   agentWakeupRequests,
+  companyMemberships,
+  authUsers,
   activityLog,
   budgetPolicies,
   companies,
@@ -73,6 +75,7 @@ const mockedAppendHeartbeatRunEvent = vi.mocked(appendHeartbeatRunEvent);
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 const PROVIDER_QUOTA_TEST_ADAPTER = "provider_quota_test";
+const FREE_TIER_LIMIT_TEST_ADAPTER = "free_tier_limit_test";
 
 if (!embeddedPostgresSupport.supported) {
   console.warn(
@@ -127,6 +130,23 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
         testedAt: new Date().toISOString(),
       }),
     });
+    // A free-tier limit reported only in the provider's wording, after work started.
+    registerServerAdapter({
+      type: FREE_TIER_LIMIT_TEST_ADAPTER,
+      execute: async () => ({
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        errorMessage: "[API Error: You exceeded your current quota, please check your plan and billing details. Please retry in 54.2s.]",
+        errorCode: "acpx_turn_failed",
+      }),
+      testEnvironment: async () => ({
+        adapterType: FREE_TIER_LIMIT_TEST_ADAPTER,
+        status: "pass",
+        checks: [],
+        testedAt: new Date().toISOString(),
+      }),
+    });
   }, 20_000);
 
   afterEach(async () => {
@@ -143,6 +163,7 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
 
   afterAll(async () => {
     unregisterServerAdapter(PROVIDER_QUOTA_TEST_ADAPTER);
+    unregisterServerAdapter(FREE_TIER_LIMIT_TEST_ADAPTER);
     await tempDb?.cleanup();
   });
 
@@ -182,6 +203,7 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     await db.delete(budgetPolicies);
     await db.delete(agents);
     await db.delete(companySkills);
+    await db.delete(companyMemberships);
     await db.delete(companies);
   }
 
@@ -336,6 +358,65 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, scheduled.run!.id));
     expect(await heartbeat.scheduleBoundedRetry(scheduled.run!.id, { now, random: () => 0 })).toMatchObject({ outcome: "retry_exhausted" });
   });
+  it("waits out a free-tier quota stated only in the provider's words instead of leaving the agent in error", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `F${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Free Tier",
+      role: "engineer",
+      status: "idle",
+      adapterType: FREE_TIER_LIMIT_TEST_ADAPTER,
+      adapterConfig: {},
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+      permissions: {},
+    });
+
+    await db.insert(authUsers).values({ id: "responsible-user", name: "Owner", email: "owner@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "owner" });
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Free tier task", status: "todo", assigneeAgentId: agentId });
+
+    const startedAt = Date.now();
+    const run = await heartbeat.invoke(agentId, "on_demand", { issueId, taskKey: issueId }, "manual");
+    const failedRun = await waitForRunToFinish(heartbeat, run!.id, 30_000);
+    expect(failedRun?.status).toBe("failed");
+    expect(failedRun?.errorCode).toBe("provider_quota");
+    const resultJson = failedRun?.resultJson as Record<string, unknown> | null;
+    expect(resultJson?.errorFamily).toBe("provider_quota");
+    const retryNotBefore = Date.parse(String(resultJson?.retryNotBefore));
+    expect(retryNotBefore).toBeGreaterThanOrEqual(startedAt + 54_000);
+    expect(retryNotBefore).toBeLessThan(Date.now() + 56_000);
+
+    // The task resumes on its own once the allowance returns.
+    await expect
+      .poll(
+        () => db.select({ status: heartbeatRuns.status, scheduledRetryAt: heartbeatRuns.scheduledRetryAt })
+          .from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run!.id)).then((rows) => rows[0]?.status ?? null),
+        { timeout: 10_000, interval: 50 },
+      )
+      .toBe("scheduled_retry");
+    const [retry] = await db.select({ scheduledRetryAt: heartbeatRuns.scheduledRetryAt })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run!.id));
+    expect(retry!.scheduledRetryAt!.getTime()).toBeGreaterThanOrEqual(retryNotBefore);
+
+    await expect
+      .poll(
+        () => db.select({ status: agents.status, errorReason: agents.errorReason }).from(agents)
+          .where(eq(agents.id, agentId)).then((rows) => rows[0] ?? null),
+        { timeout: 5_000, interval: 50 },
+      )
+      .toEqual({ status: "idle", errorReason: null });
+  });
+
   it("records pre-provider quota rejection, schedules the reset-time retry, and leaves the agent idle", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
