@@ -322,6 +322,7 @@ export type {
 } from "./adapter-skills.js";
 export type {
   Agent,
+  AgentProviderLimit,
   AgentAccessState,
   AgentChainOfCommandEntry,
   AgentDetail,

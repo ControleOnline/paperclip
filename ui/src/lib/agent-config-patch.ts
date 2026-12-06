@@ -8,6 +8,11 @@ export interface AgentConfigOverlay {
   heartbeat: Record<string, unknown>;
   debug: Record<string, unknown>;
   runtime: Record<string, unknown>;
+  /**
+   * Top-level `runtimeConfig` keys replaced as a whole (for example
+   * `modelFallback`). `undefined` removes the key.
+   */
+  runtimeKeys?: Record<string, unknown>;
 }
 
 export function omitUndefinedEntries(value: Record<string, unknown>) {
@@ -77,6 +82,18 @@ export function buildAgentUpdatePatch(agent: Agent, overlay: AgentConfigOverlay)
 
   if (Object.keys(overlay.runtime).length > 0) {
     Object.assign(patch, overlay.runtime);
+  }
+
+  const runtimeKeys = overlay.runtimeKeys ?? {};
+  if (Object.keys(runtimeKeys).length > 0) {
+    const base = (patch.runtimeConfig as Record<string, unknown> | undefined)
+      ?? { ...((agent.runtimeConfig ?? {}) as Record<string, unknown>) };
+    const nextRuntimeConfig: Record<string, unknown> = { ...base };
+    for (const [key, value] of Object.entries(runtimeKeys)) {
+      if (value === undefined) delete nextRuntimeConfig[key];
+      else nextRuntimeConfig[key] = value;
+    }
+    patch.runtimeConfig = nextRuntimeConfig;
   }
 
   return patch;

@@ -50,7 +50,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, SelectPopover } from "@/components/ui/select";
 import { AdapterMark } from "./AdapterMark";
-import { FolderOpen, Heart, X, Copy, Check, ExternalLink, Loader2, TriangleAlert, Bug } from "lucide-react";
+import { FolderOpen, Heart, X, Copy, Check, ExternalLink, Loader2, TriangleAlert, Bug, Shuffle, ArrowUp, ArrowDown, Plus } from "lucide-react";
 import { asBoolean, asFiniteNumber, asObject, cn } from "../lib/utils";
 import { copyTextToClipboard } from "../lib/clipboard";
 import {
@@ -177,6 +177,7 @@ const emptyOverlay: AgentConfigOverlay = {
   heartbeat: {},
   debug: {},
   runtime: {},
+  runtimeKeys: {},
 };
 
 /** Stable empty object used as fallback for missing env config to avoid new-object-per-render. */
@@ -201,7 +202,8 @@ function isOverlayDirty(o: AgentConfigOverlay): boolean {
     Object.keys(o.adapterConfig).length > 0 ||
     Object.keys(o.heartbeat).length > 0 ||
     Object.keys(o.debug).length > 0 ||
-    Object.keys(o.runtime).length > 0
+    Object.keys(o.runtime).length > 0 ||
+    Object.keys(o.runtimeKeys ?? {}).length > 0
   );
 }
 
@@ -261,6 +263,7 @@ export function subtractPersistedOverlay(
     heartbeat: subtractGroup(current.heartbeat, persisted.heartbeat),
     debug: subtractGroup(current.debug, persisted.debug),
     runtime: subtractGroup(current.runtime, persisted.runtime),
+    runtimeKeys: subtractGroup(current.runtimeKeys ?? {}, persisted.runtimeKeys ?? {}),
   };
 }
 
@@ -541,14 +544,14 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
 
   const isDirty = !isCreate && (isOverlayDirty(overlay) || environmentDraftDirty);
 
-  type RecordOverlayGroup = "identity" | "adapterConfig" | "heartbeat" | "debug" | "runtime";
+  type RecordOverlayGroup = "identity" | "adapterConfig" | "heartbeat" | "debug" | "runtime" | "runtimeKeys";
 
   const displayedOriginals = new Map<string, unknown>();
 
   /** Read effective value: overlay if dirty, else original */
   function eff<T>(group: RecordOverlayGroup, field: string, original: T): T {
     displayedOriginals.set(`${group}.${field}`, original);
-    const o = overlay[group];
+    const o = overlay[group] ?? {};
     if (field in o) return o[field] as T;
     return original;
   }
@@ -557,7 +560,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   function mark(group: RecordOverlayGroup, field: string, value: unknown) {
     const key = `${group}.${field}`;
     setOverlay((prev) => {
-      const next = { ...prev[group] };
+      const next = { ...(prev[group] ?? {}) };
       if (displayedOriginals.has(key) && overlayValuesEqual(value, displayedOriginals.get(key))) {
         delete next[field];
       } else {
@@ -2359,6 +2362,28 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               </div>
             </div>
           </CollapsibleSection>
+          </div>
+        </div>
+      ) : null}
+
+      {/* ---- Fallback models (ControleOnline fork #18) ---- */}
+      {!isCreate && !isExternalRunner ? (
+        <div data-config-section="model-fallback" className={cn(!cards && "border-b border-border")}>
+          {cards
+            ? <h3 className="text-sm font-medium flex items-center gap-2 mb-3"><Shuffle className="h-3 w-3" /> Fallback models</h3>
+            : <div className="px-4 py-2 text-xs font-medium text-muted-foreground flex items-center gap-2"><Shuffle className="h-3 w-3" /> Fallback models</div>
+          }
+          <div className={cn(cards ? "border border-border rounded-lg p-4" : "px-4 pb-3")}>
+            <ModelFallbackEditor
+              value={eff<unknown>("runtimeKeys", "modelFallback", runtimeConfig.modelFallback)}
+              onChange={(next) => mark("runtimeKeys", "modelFallback", next)}
+              primaryAdapterType={adapterType}
+              primaryModels={models}
+              companyId={selectedCompanyId ?? null}
+              environmentId={currentDefaultEnvironmentId || null}
+              disabledTypes={adapterPickerDisabledTypes}
+              nativeRunnerEnabled={experimentalSettings?.enableNativeRunner === true}
+            />
           </div>
         </div>
       ) : null}
@@ -4454,4 +4479,199 @@ function ThinkingEffortDropdown({
         suffix: option.id ? <span className="text-xs text-muted-foreground font-mono">{option.id}</span> : undefined,
       }))} />
   </Field>;
+}
+
+/* ---- Fallback models (ControleOnline fork #18) ---- */
+
+const MODEL_FALLBACK_MAX_OPTIONS = 10;
+const MODEL_FALLBACK_DEFAULT_RESTORE_MINUTES = 60;
+const MODEL_FALLBACK_MAX_RESTORE_MINUTES = 7 * 24 * 60;
+
+type FallbackOptionDraft = { adapterType?: string; model?: string; adapterConfig?: Record<string, unknown> };
+type FallbackPolicyDraft = { options: FallbackOptionDraft[]; restoreAfterMinutes?: number };
+
+/** Reads a stored `runtimeConfig.modelFallback`, keeping unknown option fields. */
+export function readModelFallbackDraft(value: unknown): FallbackPolicyDraft {
+  if (!value || typeof value !== "object") return { options: [] };
+  const raw = value as Record<string, unknown>;
+  const options = Array.isArray(raw.options)
+    ? raw.options.filter((option): option is FallbackOptionDraft => Boolean(option) && typeof option === "object")
+    : [];
+  const restore = typeof raw.restoreAfterMinutes === "number" ? raw.restoreAfterMinutes : undefined;
+  return { options, ...(restore !== undefined ? { restoreAfterMinutes: restore } : {}) };
+}
+
+/** The stored value for a draft: undefined removes the policy. */
+export function writeModelFallbackDraft(draft: FallbackPolicyDraft): FallbackPolicyDraft | undefined {
+  if (draft.options.length === 0 && draft.restoreAfterMinutes === undefined) return undefined;
+  return {
+    options: draft.options.map((option) => Object.fromEntries(
+      Object.entries(option).filter(([, entry]) => entry !== undefined && entry !== ""),
+    ) as FallbackOptionDraft),
+    ...(draft.restoreAfterMinutes !== undefined ? { restoreAfterMinutes: draft.restoreAfterMinutes } : {}),
+  };
+}
+
+function FallbackModelPicker({
+  adapterType,
+  primaryAdapterType,
+  primaryModels,
+  companyId,
+  environmentId,
+  value,
+  onChange,
+}: {
+  adapterType: string;
+  primaryAdapterType: string;
+  primaryModels: AdapterModel[];
+  companyId: string | null;
+  environmentId: string | null;
+  value: string;
+  onChange: (model: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const samePrimary = adapterType === primaryAdapterType;
+  const modelsQuery = useQuery({
+    queryKey: companyId
+      ? queryKeys.agents.adapterModels(companyId, adapterType, environmentId, "model-fallback")
+      : ["agents", "none", "adapter-models", adapterType, "model-fallback"],
+    queryFn: () => agentsApi.adapterModels(companyId!, adapterType, { environmentId }),
+    enabled: Boolean(companyId) && !samePrimary,
+  });
+  return (
+    <ModelDropdown
+      models={samePrimary ? primaryModels : modelsQuery.data ?? []}
+      loadingModels={!samePrimary && modelsQuery.isLoading}
+      value={value}
+      onChange={onChange}
+      open={open}
+      onOpenChange={setOpen}
+      allowDefault
+      required={false}
+      groupByProvider={false}
+      creatable
+    />
+  );
+}
+
+/**
+ * Edits `runtimeConfig.modelFallback`: the ordered (adapter, model) options an
+ * agent moves through when its model is out of allowance, and the minutes
+ * before it returns to its primary configuration.
+ */
+export function ModelFallbackEditor({
+  value,
+  onChange,
+  primaryAdapterType,
+  primaryModels,
+  companyId,
+  environmentId,
+  disabledTypes,
+  nativeRunnerEnabled,
+}: {
+  value: unknown;
+  onChange: (next: FallbackPolicyDraft | undefined) => void;
+  primaryAdapterType: string;
+  primaryModels: AdapterModel[];
+  companyId: string | null;
+  environmentId: string | null;
+  disabledTypes: Set<string>;
+  nativeRunnerEnabled: boolean;
+}) {
+  const draft = readModelFallbackDraft(value);
+  const emit = (next: FallbackPolicyDraft) => onChange(writeModelFallbackDraft(next));
+  const updateOption = (index: number, patch: FallbackOptionDraft) => {
+    emit({ ...draft, options: draft.options.map((option, i) => (i === index ? { ...option, ...patch } : option)) });
+  };
+  const move = (index: number, delta: number) => {
+    const target = index + delta;
+    if (target < 0 || target >= draft.options.length) return;
+    const options = [...draft.options];
+    [options[index], options[target]] = [options[target]!, options[index]!];
+    emit({ ...draft, options });
+  };
+  return (
+    <div className="space-y-3" data-testid="model-fallback-editor">
+      <p className="text-xs text-muted-foreground">
+        When the current model reaches a long provider limit (daily quota, no credit) or is unavailable, the agent
+        moves to the next model in this list and its task starts again. A per-minute limit keeps the model.
+      </p>
+      {draft.options.length === 0 ? (
+        <p className="text-xs text-muted-foreground">No fallback models. The agent waits for its provider limit to reset.</p>
+      ) : (
+        <ol className="space-y-2">
+          {draft.options.map((option, index) => {
+            const optionAdapterType = option.adapterType ?? primaryAdapterType;
+            return (
+              <li key={index} data-testid="model-fallback-option" className="flex flex-wrap items-center gap-2">
+                <span className="w-5 shrink-0 text-right font-mono text-xs text-muted-foreground">{index + 1}.</span>
+                <div className="min-w-40 flex-1">
+                  <AdapterTypeDropdown
+                    value={optionAdapterType}
+                    disabledTypes={disabledTypes}
+                    nativeRunnerEnabled={nativeRunnerEnabled}
+                    onChange={(adapterType) => updateOption(index, {
+                      adapterType,
+                      // Another adapter does not share the previous adapter's model ids.
+                      ...(adapterType !== optionAdapterType ? { model: undefined } : {}),
+                    })}
+                  />
+                </div>
+                <div className="min-w-40 flex-1">
+                  <FallbackModelPicker
+                    adapterType={optionAdapterType}
+                    primaryAdapterType={primaryAdapterType}
+                    primaryModels={primaryModels}
+                    companyId={companyId}
+                    environmentId={environmentId}
+                    value={option.model ?? ""}
+                    onChange={(model) => updateOption(index, { model: model || undefined })}
+                  />
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <Button type="button" size="icon-xs" variant="ghost" aria-label={`Move fallback ${index + 1} up`}
+                    disabled={index === 0} onClick={() => move(index, -1)}>
+                    <ArrowUp />
+                  </Button>
+                  <Button type="button" size="icon-xs" variant="ghost" aria-label={`Move fallback ${index + 1} down`}
+                    disabled={index === draft.options.length - 1} onClick={() => move(index, 1)}>
+                    <ArrowDown />
+                  </Button>
+                  <Button type="button" size="icon-xs" variant="ghost" aria-label={`Remove fallback ${index + 1}`}
+                    onClick={() => emit({ ...draft, options: draft.options.filter((_, i) => i !== index) })}>
+                    <X />
+                  </Button>
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+      <Button
+        type="button"
+        size="xs"
+        variant="outline"
+        disabled={draft.options.length >= MODEL_FALLBACK_MAX_OPTIONS}
+        onClick={() => emit({ ...draft, options: [...draft.options, { adapterType: primaryAdapterType }] })}
+      >
+        <Plus /> Add fallback model
+      </Button>
+      <Field
+        label="Return to primary after (min)"
+        hint={`After this many minutes on a fallback model, the next finished run puts the agent back on its primary model. Default ${MODEL_FALLBACK_DEFAULT_RESTORE_MINUTES}.`}
+      >
+        <DraftNumberInput
+          aria-label="Return to primary after (min)"
+          value={draft.restoreAfterMinutes ?? MODEL_FALLBACK_DEFAULT_RESTORE_MINUTES}
+          min={1}
+          max={MODEL_FALLBACK_MAX_RESTORE_MINUTES}
+          onCommit={(minutes) => emit({
+            ...draft,
+            restoreAfterMinutes: clampInteger(Math.round(minutes), 1, MODEL_FALLBACK_MAX_RESTORE_MINUTES),
+          })}
+          className={inputClass}
+        />
+      </Field>
+    </div>
+  );
 }

@@ -1,4 +1,5 @@
 import { QueryErrorState } from "./QueryView";
+import { AgentProviderLimitBadge } from "@/components/agents/AgentProviderLimit";
 import { ISSUE_SORT_FIELDS, sortIssues, type IssueSort, type IssueSortField } from "../lib/issue-sort";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
@@ -994,6 +995,7 @@ function StreamlinedIssuesList({
     if (!id || !agents) return null;
     return agents.find((a) => a.id === id)?.name ?? null;
   }, [agents]);
+  const agentById = useMemo(() => new Map((agents ?? []).map((agent) => [agent.id, agent])), [agents]);
 
   const companyUserLabelMap = useMemo(
     () => buildCompanyUserLabelMap(companyMembers?.users),
@@ -2336,6 +2338,13 @@ function StreamlinedIssuesList({
                                   {issueBadge}
                                 </Badge>
                               )
+                            ) : null}
+                            {issue.assigneeAgentId && issue.status !== "done" && issue.status !== "cancelled" ? (
+                              <AgentProviderLimitBadge
+                                agent={agentById.get(issue.assigneeAgentId)}
+                                blockingOnly
+                                className="ml-1.5"
+                              />
                             ) : null}
                             {isSuccessfulRunHandoffRequired(issue) ? (
                               <Badge variant="outline"

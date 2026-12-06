@@ -90,6 +90,30 @@ export interface AgentChainOfCommandEntry {
   title: string | null;
 }
 
+/**
+ * ControleOnline fork: why an agent is not on its primary model right now and
+ * when that ends. Derived on read; never persisted.
+ * - `provider_limit`: the provider reported an exhausted allowance; new work
+ *   waits until `resetAt`.
+ * - `model_fallback`: the agent works on a fallback model option and returns to
+ *   its primary configuration at `resetAt`.
+ */
+export interface AgentProviderLimit {
+  kind: "provider_limit" | "model_fallback";
+  /** ISO time when the limit is expected to reset or the primary model returns. */
+  resetAt: string;
+  /** False when no reset time was reported and a default wait applies. */
+  reported: boolean;
+  category: string;
+  /** ISO time the limit was observed or the agent moved to the fallback option. */
+  since: string | null;
+  /** The model in use, as `adapterType/model`, while on a fallback option. */
+  activeModel: string | null;
+  /** The primary model, as `adapterType/model`, while on a fallback option. */
+  primaryModel: string | null;
+  reason: string | null;
+}
+
 export interface Agent {
   id: string;
   companyId: string;
@@ -122,6 +146,8 @@ export interface Agent {
   metadata: Record<string, unknown> | null;
   orgChainHealth?: AgentOrgChainHealth;
   createdByUserId?: string | null;
+  /** Present on agent read routes; null when the agent runs on its primary model without a limit. */
+  providerLimit?: AgentProviderLimit | null;
   createdAt: Date;
   updatedAt: Date;
 }

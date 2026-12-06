@@ -173,4 +173,28 @@ describe("buildAgentUpdatePatch", () => {
       desiredSkills: ["research", "code-review"],
     });
   });
+
+  it("replaces whole runtimeConfig keys and keeps the rest of the runtime config", () => {
+    const agent = makeAgent();
+    agent.runtimeConfig = {
+      ...agent.runtimeConfig,
+      modelFallback: { options: [{ model: "old" }] },
+      modelFallbackState: { activeIndex: 0 },
+    };
+    const policy = { options: [{ adapterType: "codex_local", model: "gpt-5.4" }], restoreAfterMinutes: 30 };
+
+    const patch = buildAgentUpdatePatch(agent, makeOverlay({
+      heartbeat: { intervalSec: 600 },
+      runtimeKeys: { modelFallback: policy },
+    }));
+    expect(patch.runtimeConfig).toEqual({
+      heartbeat: { enabled: true, intervalSec: 600 },
+      modelFallback: policy,
+      modelFallbackState: { activeIndex: 0 },
+    });
+
+    const cleared = buildAgentUpdatePatch(agent, makeOverlay({ runtimeKeys: { modelFallback: undefined } }));
+    expect(cleared.runtimeConfig).not.toHaveProperty("modelFallback");
+    expect(cleared.runtimeConfig).toHaveProperty("heartbeat");
+  });
 });
