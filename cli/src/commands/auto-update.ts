@@ -214,7 +214,7 @@ export function buildRunnerUnits(input: {
   envFile?: string;
   instanceId: string;
 }): Record<string, string> {
-  const unit = "paperclip-auto-update";
+  const unit = "paperclip-updater";
   const systemctl = "/usr/bin/systemctl";
   const restartCommand = `sudo -n ${systemctl} restart ${input.serviceName}`;
   return {
@@ -247,7 +247,7 @@ export function buildRunnerUnits(input: {
       "Nice=10",
       "",
     ].join("\n"),
-    "sudoers.d/paperclip-auto-update": [
+    "sudoers.d/paperclip-updater": [
       `# Lets the auto-update runner restart only ${input.serviceName}.service.`,
       `${input.user} ALL=(root) NOPASSWD: ${systemctl} restart ${input.serviceName}`,
       "",

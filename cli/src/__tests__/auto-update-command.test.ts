@@ -128,10 +128,10 @@ describe("auto-update runner", () => {
       envFile: "/etc/paperclip/env",
       instanceId: "default",
     });
-    expect(files["paperclip-auto-update.path"]).toContain("PathExists=/home/paperclip/.paperclip/instances/default/maintenance/auto-update-request.json");
-    expect(files["paperclip-auto-update.service"]).toContain("User=paperclip");
-    expect(files["paperclip-auto-update.service"]).toContain("Environment=TMPDIR=/var/tmp");
-    expect(files["paperclip-auto-update.service"]).toContain('auto-update run --restart-command "sudo -n /usr/bin/systemctl restart paperclip"');
-    expect(files["sudoers.d/paperclip-auto-update"]).toContain("paperclip ALL=(root) NOPASSWD: /usr/bin/systemctl restart paperclip");
+    expect(files["paperclip-updater.path"]).toContain("PathExists=/home/paperclip/.paperclip/instances/default/maintenance/auto-update-request.json");
+    expect(files["paperclip-updater.service"]).toContain("User=paperclip");
+    expect(files["paperclip-updater.service"]).toContain("Environment=TMPDIR=/var/tmp");
+    expect(files["paperclip-updater.service"]).toContain('auto-update run --restart-command "sudo -n /usr/bin/systemctl restart paperclip"');
+    expect(files["sudoers.d/paperclip-updater"]).toContain("paperclip ALL=(root) NOPASSWD: /usr/bin/systemctl restart paperclip");
   });
 });
