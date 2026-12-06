@@ -117,6 +117,37 @@ async function saveGitHubSummary(
 }
 
 /** No company secrets or ambient credentials are consulted by this path. */
+/**
+ * ControleOnline fork (#22): a run whose identity fell back to the company
+ * default (for example a plugin-imported task) uses, in order, the issue's
+ * responsible person, the standing delegation registered for the agent, and
+ * the company's default responsible person. The first that has a managed
+ * GitHub identity wins; a dedicated agent grant still wins at every step.
+ */
+export async function resolveCompanyDefaultRunCredential<T extends { credential?: unknown; configured?: boolean }>(
+  db: Db,
+  companyId: string,
+  issueId: string | null,
+  companyDefaultUserId: string | null,
+  resolveFor: (responsibleUserId: string | null, allowStandingDelegation: boolean) => Promise<T>,
+): Promise<T> {
+  const issueResponsibleUserId = issueId
+    ? await db.select({ responsibleUserId: issues.responsibleUserId }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
+      .then((rows) => rows[0]?.responsibleUserId ?? null)
+    : null;
+  const attempts: Array<[string | null, boolean]> = [];
+  if (issueResponsibleUserId) attempts.push([issueResponsibleUserId, false]);
+  attempts.push([null, true]);
+  if (companyDefaultUserId && companyDefaultUserId !== issueResponsibleUserId) attempts.push([companyDefaultUserId, false]);
+  let last: T | null = null;
+  for (const [responsibleUserId, allowStandingDelegation] of attempts) {
+    last = await resolveFor(responsibleUserId, allowStandingDelegation);
+    if (last.credential || last.configured === false) return last;
+  }
+  return last!;
+}
+
 export async function resolveGitHubOperationCredentials(
   db: Db,
   input: {
@@ -148,24 +179,18 @@ export async function resolveGitHubOperationCredentials(
     };
   }
   try {
-    const resolved = await resolveManagedGitHubCredential(
-      db,
-      secretService(db),
-      input.companyId,
-      {
+    const issueId = typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null;
+    const resolveFor = (responsibleUserId: string | null, allowStandingDelegation: boolean) =>
+      resolveManagedGitHubCredential(db, secretService(db), input.companyId, {
         agentId: input.agentId,
         heartbeatRunId: input.runId,
-        allowStandingDelegation: false,
-        responsibleUserId:
-          context?.cause === "company_default"
-            ? null
-            : (context?.responsibleUserId ?? null),
-        issueId:
-          typeof run.contextSnapshot?.issueId === "string"
-            ? run.contextSnapshot.issueId
-            : null,
-      },
-    );
+        allowStandingDelegation,
+        responsibleUserId,
+        issueId,
+      });
+    const resolved = context?.cause === "company_default"
+      ? await resolveCompanyDefaultRunCredential(db, input.companyId, issueId, context.responsibleUserId ?? null, resolveFor)
+      : await resolveFor(context?.responsibleUserId ?? null, false);
     if (resolved.credential) {
       summary = {
         status: "available",

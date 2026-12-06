@@ -20,6 +20,7 @@ import {
   heartbeatRuns,
   issueComments,
   issues,
+  connectionGrantDelegations,
   projects,
   runIdentityContexts,
   toolApplications,
@@ -560,16 +561,32 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         env: {},
       });
     });
-    it("does not resolve the company default person's GitHub", async () => {
+    // ControleOnline fork (#22): a company-default run uses the issue's
+    // responsible person, then the agent's standing delegation, then the
+    // company's default responsible person.
+    it("resolves a company-default run through the issue's responsible person first", async () => {
       const input = await seed();
       await grant(input, "A");
-      await db
-        .update(runIdentityContexts)
-        .set({ cause: "company_default" })
-        .where(eq(runIdentityContexts.runId, input.runId));
-      expect((await resolveGitHubOperationCredentials(db, input)).env).toEqual(
-        {},
-      );
+      await grant(input, "B");
+      await db.update(issues).set({ responsibleUserId: "B" }).where(eq(issues.id, input.issueId));
+      await db.update(runIdentityContexts).set({ cause: "company_default" }).where(eq(runIdentityContexts.runId, input.runId));
+      expect(await resolveGitHubOperationCredentials(db, input)).toMatchObject({ status: "available", login: "B" });
+    });
+    it("resolves a company-default run through the agent's standing delegation", async () => {
+      const input = await seed();
+      await grant(input, "A");
+      const delegatedGrant = await grant(input, "B");
+      await db.insert(connectionGrantDelegations).values({
+        companyId: input.companyId, grantId: delegatedGrant.id, agentId: input.agentId, createdByUserId: "B",
+      });
+      await db.update(runIdentityContexts).set({ cause: "company_default" }).where(eq(runIdentityContexts.runId, input.runId));
+      expect(await resolveGitHubOperationCredentials(db, input)).toMatchObject({ status: "available", login: "B" });
+    });
+    it("falls back to the company default person for a company-default run", async () => {
+      const input = await seed();
+      await grant(input, "A");
+      await db.update(runIdentityContexts).set({ cause: "company_default" }).where(eq(runIdentityContexts.runId, input.runId));
+      expect(await resolveGitHubOperationCredentials(db, input)).toMatchObject({ status: "available", login: "A" });
     });
     it.each([false, true])(
       "withholds sponsor and dedicated credentials from every low-trust policy source (dedicated=%s)",
