@@ -1,4 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { normalizeIssueExecutionPolicy } from "./issue-execution-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
 import { createLiveEventDelivery } from "../realtime/live-event-delivery.js";
@@ -2151,7 +2152,19 @@ export function buildHostServices(
       async create(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
-        const { actorAgentId, actorUserId, actorRunId, originKind, surfaceVisibility, ...issueInput } = params;
+        const { actorAgentId, actorUserId, actorRunId, originKind, surfaceVisibility, reviewerAgentId, ...issueInput } = params;
+        // A plugin can name a reviewer: the issue gets one review stage with
+        // that agent, so the assignee executes and the reviewer only reviews.
+        let executionPolicy: ReturnType<typeof normalizeIssueExecutionPolicy> | undefined;
+        if (reviewerAgentId) {
+          requireInCompany("Agent", await agents.getById(reviewerAgentId), companyId);
+          if (reviewerAgentId === issueInput.assigneeAgentId) {
+            throw new Error("reviewerAgentId must differ from assigneeAgentId");
+          }
+          executionPolicy = normalizeIssueExecutionPolicy({
+            stages: [{ type: "review", participants: [{ type: "agent", agentId: reviewerAgentId }] }],
+          });
+        }
         const normalizedOriginKind = normalizePluginOriginKind(
           surfaceVisibility === "plugin_operation" && !originKind
             ? pluginOperationIssueOriginKind(pluginKey)
@@ -2170,6 +2183,7 @@ export function buildHostServices(
         }
         const issue = (await issues.create(companyId, {
           ...(issueInput as any),
+          ...(executionPolicy ? { executionPolicy } : {}),
           originKind: normalizedOriginKind,
           originId: params.originId ?? null,
           originRunId: params.originRunId ?? actorRunId ?? null,
@@ -2191,6 +2205,7 @@ export function buildHostServices(
             originId: issue.originId,
             billingCode: issue.billingCode,
             blockedByIssueIds: params.blockedByIssueIds ?? [],
+            ...(reviewerAgentId ? { reviewerAgentId } : {}),
           },
         });
         return issue;

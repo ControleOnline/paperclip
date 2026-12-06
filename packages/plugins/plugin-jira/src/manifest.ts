@@ -104,8 +104,18 @@ const manifest: PaperclipPluginManifestV1 = {
         type: "object",
         title: "Routing",
         properties: {
+          deliveryAgent: {
+            type: "string",
+            title: "Delivery agent",
+            description: "Name, URL key, or ID of the agent that receives imported tasks no routing rule sends elsewhere. Empty: the legacy default agent ID, else the agent named Developer.",
+          },
+          reviewerAgent: {
+            type: "string",
+            title: "Reviewer agent (optional)",
+            description: "Name, URL key, or ID of the agent that reviews imported tasks, for example Manager. It becomes the task's review stage and never executes the task.",
+          },
           triageAgentId: { type: "string", title: "Triage agent ID (required)" },
-          defaultAgentId: { type: "string", title: "Default agent ID" },
+          defaultAgentId: { type: "string", title: "Default agent ID (legacy; the delivery agent wins)" },
           rules: {
             type: "array",
             items: {

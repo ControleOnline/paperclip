@@ -46,6 +46,8 @@ Main fields:
 | `siteUrl` | `https://your-site.atlassian.net` |
 | `jql` | `project = ABC AND status = 10007 AND assignee = <accountId>` |
 | `stateMapping` | `10007 → active`, `Review → active`, `Testing → review`, `Done → terminal` |
+| `routing.deliveryAgent` | name, URL key, or ID of the agent that receives tasks no rule routes; empty: legacy `routing.defaultAgentId`, else the agent named `Developer` |
+| `routing.reviewerAgent` | optional; name, URL key, or ID of the reviewer (for example `Manager`). It becomes the issue's review stage and does not execute the task |
 | `routing.triageAgentId` | required; receives tasks that match no rule |
 | `routing.rules` | `state_lane 10007 → <developer agent id>`, `label needs-qa → <qa agent id>` |
 | `projectId`, `goalId` | Paperclip target |

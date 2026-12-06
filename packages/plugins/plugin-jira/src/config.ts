@@ -55,6 +55,10 @@ export interface JiraConnectorConfig {
   routingRules: RoutingRuleConfig[];
   defaultAgentId: string | null;
   triageAgentId: string | null;
+  /** Agent (name, URL key, or ID) that receives imported tasks no rule routes elsewhere. */
+  deliveryAgent: string | null;
+  /** Agent (name, URL key, or ID) that reviews imported tasks; it never executes them. */
+  reviewerAgent: string | null;
   syncMode: SyncMode;
   runMode: RunMode;
   reopenPolicy: ReopenPolicy;
@@ -127,6 +131,18 @@ function parseSiteUrl(raw: string, errors: string[]): { siteUrl: string; siteHos
   }
 }
 
+export const DEFAULT_DELIVERY_AGENT = "Developer";
+
+/**
+ * The panel's delivery agent wins; a legacy defaultAgentId is kept when the
+ * panel leaves it empty; with neither, tasks go to the "Developer" agent.
+ */
+function deliveryAgent(routingRaw: Record<string, unknown>): string | null {
+  const configured = optStr(routingRaw.deliveryAgent);
+  if (configured) return configured;
+  return optStr(routingRaw.defaultAgentId) ? null : DEFAULT_DELIVERY_AGENT;
+}
+
 export function parseConfig(raw: Record<string, unknown> | null | undefined): ParsedConfig {
   const input = raw ?? {};
   const errors: string[] = [];
@@ -190,6 +206,8 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     routingRules,
     defaultAgentId: optStr(routingRaw.defaultAgentId),
     triageAgentId: optStr(routingRaw.triageAgentId),
+    deliveryAgent: deliveryAgent(routingRaw),
+    reviewerAgent: optStr(routingRaw.reviewerAgent),
     syncMode: pick(input.syncMode, SYNC_MODES, "import_only"),
     runMode: pick(input.runMode, RUN_MODES, "symphony_compatible"),
     reopenPolicy: pick(input.reopenPolicy, ["reopen", "follow_up"] as const, "reopen"),

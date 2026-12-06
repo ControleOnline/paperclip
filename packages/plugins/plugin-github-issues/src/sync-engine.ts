@@ -5,7 +5,7 @@ import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemSt
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
-import { hash, parseCommand, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { hash, parseCommand, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderPacket, renderTitle } from "./task-packet.js";
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
@@ -311,6 +311,13 @@ export class SyncEngine {
     return task.state.category === "active" && this.deps.config.runMode === "symphony_compatible" ? "todo" : "backlog";
   }
 
+  /** The configured reviewer for a task the given agent executes, if any. */
+  private async reviewerFor(assigneeAgentId: string | null): Promise<string | undefined> {
+    const reviewer = resolveReviewer(this.deps.config, await this.agentList(), assigneeAgentId);
+    for (const warning of reviewer.warnings) if (!this.health.warnings.includes(warning)) this.health.warnings.push(warning);
+    return reviewer.agentId ?? undefined;
+  }
+
   async importTask(task: ExternalTask): Promise<ApplyOutcome> {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (!route.agentId) throw new GitHubError("config_invalid", `no routing target for ${task.externalKey}; configure routing.triageAgentId`);
@@ -326,6 +333,7 @@ export class SyncEngine {
       status: this.initialStatus(task),
       priority: toPaperclipPriority(task.priority),
       assigneeAgentId: route.agentId,
+      reviewerAgentId: await this.reviewerFor(route.agentId),
       originKind: this.originKind,
       originId: this.originId(task.externalId),
     });
@@ -600,6 +608,7 @@ export class SyncEngine {
       status: "todo",
       priority: toPaperclipPriority(task.priority),
       assigneeAgentId: issue.assigneeAgentId ?? link.routing.agentId,
+      reviewerAgentId: await this.reviewerFor(issue.assigneeAgentId ?? link.routing.agentId),
       originKind: this.originKind,
       originId,
     });

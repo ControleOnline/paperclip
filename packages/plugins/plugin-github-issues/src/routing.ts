@@ -114,6 +114,12 @@ export function resolveRoute(
     if (assignees.includes(normalizeName(rule.match)) && usable(rule.agentId, `user_mapping ${rule.match}`)) return decide(rule.agentId, "user_mapping");
   }
 
+  if (config.deliveryAgent) {
+    const agent = findAgentByName(agents, config.deliveryAgent);
+    if (agent && usable(agent.id, "delivery agent")) return decide(agent.id, "default_route");
+    if (!agent) warnings.push(`delivery agent "${config.deliveryAgent}" is not an agent of this company`);
+  }
+
   if (config.defaultAgentId && usable(config.defaultAgentId, "default_route")) return decide(config.defaultAgentId, "default_route");
 
   if (config.triageAgentId && byId.has(config.triageAgentId)) {
@@ -121,4 +127,23 @@ export function resolveRoute(
   }
   warnings.push("triage agent is not configured or missing");
   return { agentId: null, ruleKind: "triage_fallback", unresolved: true, warnings, fingerprint };
+}
+
+export interface ReviewerDecision {
+  agentId: string | null;
+  warnings: string[];
+}
+
+/**
+ * The configured reviewer of imported tasks. It never executes the task: the
+ * importer hands it to the host as the issue's review stage. A reviewer that is
+ * missing, unavailable, or the assignee itself is skipped with a warning.
+ */
+export function resolveReviewer(config: GitHubConnectorConfig, agents: RoutableAgent[], assigneeAgentId: string | null): ReviewerDecision {
+  if (!config.reviewerAgent) return { agentId: null, warnings: [] };
+  const agent = findAgentByName(agents, config.reviewerAgent);
+  if (!agent) return { agentId: null, warnings: [`reviewer agent "${config.reviewerAgent}" is not an agent of this company`] };
+  if (UNAVAILABLE.has(agent.status)) return { agentId: null, warnings: [`reviewer agent ${agent.name} is in status ${agent.status}`] };
+  if (agent.id === assigneeAgentId) return { agentId: null, warnings: [] };
+  return { agentId: agent.id, warnings: [] };
 }

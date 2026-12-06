@@ -55,7 +55,7 @@ describe("inbound import", () => {
   });
 
   it("only imports open issues with every required label and ignores pull requests", async () => {
-    const env = await createEnv();
+    const env = await createEnv({ routing: { triageAgentId: "agent-triage", deliveryAgent: "nobody" } });
     env.fake.addIssue({ number: 1, title: "no label", labels: ["bug"] });
     env.fake.addIssue({ number: 2, title: "closed", labels: ["paperclip"], state: "closed" });
     env.fake.addIssue({ number: 3, title: "pr", labels: ["paperclip"], pullRequest: true });

@@ -1617,6 +1617,13 @@ export interface PluginIssuesClient {
     priority?: Issue["priority"];
     assigneeAgentId?: string;
     assigneeUserId?: string | null;
+    /**
+     * Agent that reviews the work. The host adds a single review stage with
+     * this agent to the issue's execution policy, so the assignee executes and
+     * the reviewer only reviews. Must belong to the company and differ from
+     * the assignee.
+     */
+    reviewerAgentId?: string | null;
     requestDepth?: number;
     billingCode?: string | null;
     assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;

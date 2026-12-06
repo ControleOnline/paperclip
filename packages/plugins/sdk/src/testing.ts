@@ -1680,6 +1680,11 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       async create(input) {
         requireCapability(manifest, capabilitySet, "issues.create");
         const now = new Date();
+        const reviewerAgentId = input.reviewerAgentId ?? null;
+        if (reviewerAgentId) {
+          if (!isInCompany(agents.get(reviewerAgentId), input.companyId)) throw new Error(`Agent not found: ${reviewerAgentId}`);
+          if (reviewerAgentId === input.assigneeAgentId) throw new Error("reviewerAgentId must differ from assigneeAgentId");
+        }
         const originKind = normalizePluginOriginKind(
           input.surfaceVisibility === "plugin_operation" && !input.originKind
             ? pluginOperationIssueOriginKind(manifest.id)
@@ -1717,6 +1722,18 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           requestDepth: input.requestDepth ?? 0,
           billingCode: input.billingCode ?? null,
           assigneeAdapterOverrides: input.assigneeAdapterOverrides ?? null,
+          executionPolicy: reviewerAgentId
+            ? {
+              mode: "normal",
+              commentRequired: true,
+              stages: [{
+                id: randomUUID(),
+                type: "review",
+                approvalsNeeded: 1,
+                participants: [{ id: randomUUID(), type: "agent", agentId: reviewerAgentId, userId: null }],
+              }],
+            }
+            : null,
           executionWorkspaceId: input.executionWorkspaceId ?? null,
           executionWorkspacePreference: input.executionWorkspacePreference ?? null,
           executionWorkspaceSettings: input.executionWorkspaceSettings ?? null,

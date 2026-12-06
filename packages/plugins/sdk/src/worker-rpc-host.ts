@@ -908,6 +908,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             priority: input.priority,
             assigneeAgentId: input.assigneeAgentId,
             assigneeUserId: input.assigneeUserId,
+            reviewerAgentId: input.reviewerAgentId,
             requestDepth: input.requestDepth,
             billingCode: input.billingCode,
             assigneeAdapterOverrides: input.assigneeAdapterOverrides,

@@ -40,6 +40,8 @@ Authentication (`authMode`):
 | `labels` | `["paperclip"]` |
 | `project` | `{ "number": 3, "columns": ["Ready"] }` |
 | `stateMapping` | `Ready → active`, `In review → review`, `open → backlog` (defaults: open = active, closed = terminal) |
+| `routing.deliveryAgent` | name, URL key, or ID of the agent that receives tasks no rule routes; empty: legacy `routing.defaultAgentId`, else the agent named `Developer` |
+| `routing.reviewerAgent` | optional; name, URL key, or ID of the reviewer (for example `Manager`). It becomes the issue's review stage and does not execute the task |
 | `routing.triageAgentId` | required; receives issues that match no rule |
 | `routing.rules` | `label bug → <developer id>`, `project_column QA → <qa id>` |
 | `routing.agentLabelPrefix` | `agent:` (default) |
