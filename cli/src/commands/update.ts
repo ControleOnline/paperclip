@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
-import { assertManagedShimWritable, writeManagedShim, buildNextManifest, flipCurrentAtomic, isManagedExecutable, pruneInstallPayloads, readInstallManifest, resolveInstallStorePaths, withInstallStoreLock, writeInstallManifestAtomic, type InstallChannel, type InstallManifest, type InstallRecord, type InstallStorePaths } from "../install-store.js";
+import { assertManagedShimWritable, writeManagedShim, buildNextManifest, flipCurrentAtomic, isManagedExecutable, pruneInstallPayloads, readInstallManifest, resolveInstallStorePaths, RETAINED_PREVIOUS_PAYLOADS, withInstallStoreLock, writeInstallManifestAtomic, type InstallChannel, type InstallManifest, type InstallRecord, type InstallStorePaths } from "../install-store.js";
 import { dbBackupCommand } from "./db-backup.js";
 import { assertSupportedNodeVersion, installGitPayload, installNpmPayload, PUBLIC_NPM_REGISTRY, resolveGitHubRef, resolvePublishedVersion, type CommandRunner } from "./install.js";
 import { resolvePaperclipInstanceId, resolvePaperclipInstanceRoot } from "../config/home.js";
@@ -16,7 +16,8 @@ import { packageVersion } from "../version.js";
 
 const execFileAsync = promisify(execFile);
 export type InstallMode = "managed" | "global-npm" | "npx" | "source" | "unknown";
-export type UpdateOptions = { canary?: boolean; latest?: boolean; version?: string; rollback?: boolean; check?: boolean; dryRun?: boolean; json?: boolean; yes?: boolean; backup?: boolean };
+export type UpdateOptions = { canary?: boolean; latest?: boolean; version?: string; rollback?: boolean; check?: boolean; dryRun?: boolean; json?: boolean; yes?: boolean; backup?: boolean; repo?: string; ref?: string };
+export type UpdateResult = Record<string, unknown>;
 type Dependencies = { executablePath: string; runCommand: CommandRunner; backup: () => Promise<void>; confirm: (message: string) => Promise<boolean>; now: () => Date; paths: InstallStorePaths; restartActiveService: (expectedVersion: string) => Promise<boolean>; hasInstanceData: () => boolean };
 
 const DATABASE_UNREACHABLE_CODES = new Set(["ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT"]);
@@ -132,7 +133,7 @@ export function rollbackManagedInstall(paths = resolveInstallStorePaths()): Inst
   if (!target) throw new Error("No previous managed payload is available for rollback.");
   if (!fs.existsSync(target.payloadPath)) throw new Error(`Previous payload is missing: ${target.payloadPath}`);
   const current: InstallRecord = { source: manifest.source, version: manifest.version, channel: manifest.channel, payloadPath: manifest.payloadPath, repo: manifest.repo, ref: manifest.ref, sha: manifest.sha, installedAt: manifest.installedAt };
-  const next: InstallManifest = { schemaVersion: manifest.schemaVersion, ...target, previous: [current, ...manifest.previous.slice(1)].slice(0, 2) };
+  const next: InstallManifest = { schemaVersion: manifest.schemaVersion, ...target, previous: [current, ...manifest.previous.slice(1)].slice(0, RETAINED_PREVIOUS_PAYLOADS) };
   const oldTarget = fs.readlinkSync(paths.currentPath);
   flipCurrentAtomic(target.payloadPath, paths);
   try { writeInstallManifestAtomic(next, paths); } catch (error) { flipCurrentAtomic(path.resolve(paths.cliRoot, oldTarget), paths); throw error; }
@@ -144,7 +145,26 @@ async function defaultConfirm(message: string): Promise<boolean> {
   const answer = await p.confirm({ message, initialValue: false });
   return !p.isCancel(answer) && answer === true;
 }
-function emit(options: UpdateOptions, value: Record<string, unknown>, message: string): void { if (options.json) console.log(JSON.stringify(value, null, 2)); else console.log(message); }
+function emit(options: UpdateOptions, value: UpdateResult, message: string): UpdateResult { if (options.json) console.log(JSON.stringify(value, null, 2)); else console.log(message); return value; }
+
+/**
+ * The git source to follow. `--repo/--ref` re-point a managed install at a
+ * branch (for example a sha-pinned install that should now track a fork
+ * branch); otherwise the manifest's own repo/ref is used.
+ */
+export function resolveGitUpdateTarget(manifest: InstallManifest | null, options: Pick<UpdateOptions, "repo" | "ref">): { repo: string; ref: string; currentSha: string | null } | null {
+  if (options.repo || options.ref) {
+    if (!options.ref) throw new Error("--repo requires --ref.");
+    const repo = (options.repo ?? manifest?.repo ?? "").trim();
+    const ref = options.ref.trim();
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new Error(`--repo must be an owner/name GitHub repository, received '${repo}'.`);
+    if (!ref || ref.startsWith("-") || /[\0\r\n]/.test(ref)) throw new Error(`Invalid GitHub ref '${options.ref}'.`);
+    return { repo, ref, currentSha: manifest?.source === "git" ? manifest.sha ?? null : null };
+  }
+  if (manifest?.source !== "git") return null;
+  if (!manifest.repo || !manifest.ref || !manifest.sha) throw new Error("Managed git install metadata is incomplete.");
+  return { repo: manifest.repo, ref: manifest.ref, currentSha: manifest.sha };
+}
 
 async function rollbackAfterServiceValidationFailure(
   paths: InstallStorePaths,
@@ -164,7 +184,7 @@ async function rollbackAfterServiceValidationFailure(
   throw new Error(`${payloadLabel} failed service validation and was rolled back to ${rolledBack.version}.`, { cause: validationError });
 }
 
-export async function updateCommand(options: UpdateOptions, overrides: Partial<Dependencies> = {}): Promise<void> {
+export async function updateCommand(options: UpdateOptions, overrides: Partial<Dependencies> = {}): Promise<UpdateResult | void> {
   const paths = overrides.paths ?? resolveInstallStorePaths();
   const executablePath = overrides.executablePath ?? process.argv[1] ?? "";
   const runCommand = overrides.runCommand ?? execFileAsync;
@@ -182,22 +202,30 @@ export async function updateCommand(options: UpdateOptions, overrides: Partial<D
   if (mode === "source" || mode === "unknown") { emit(options, { mode, action: "manual" }, "This appears to be a source checkout. Update it with `git pull` followed by `pnpm install`; Paperclip will not mutate the repository."); return; }
   if (!options.check && !options.dryRun) assertSupportedNodeVersion();
   const request = resolveUpdateRequest(mode === "managed" ? manifest : null, options);
-  if (mode === "managed" && manifest?.source === "git") {
-    if (!manifest.repo || !manifest.ref || !manifest.sha) throw new Error("Managed git install metadata is incomplete.");
-    if (/^[0-9a-f]{7,40}$/i.test(manifest.ref)) { emit(options, { mode, source: "git", pinned: true, sha: manifest.sha }, `Git install is pinned at ${manifest.sha.slice(0, 12)}.`); return; }
-    const targetSha = await resolveGitHubRef(manifest.repo, manifest.ref, runCommand);
-    if (targetSha === manifest.sha) { emit(options, { mode, source: "git", changed: false, sha: targetSha, ref: manifest.ref }, `${manifest.repo}@${manifest.ref} is already at ${targetSha.slice(0, 12)}.`); return; }
-    if (options.check || options.dryRun) { emit(options, { mode, source: "git", changed: true, currentSha: manifest.sha, targetSha, ref: manifest.ref, dryRun: Boolean(options.dryRun) }, `Git update available: ${manifest.sha.slice(0, 12)} → ${targetSha.slice(0, 12)}.`); if (options.check) process.exitCode = 10; return; }
+  const gitTarget = mode === "managed" ? resolveGitUpdateTarget(manifest, options) : null;
+  if (mode === "managed" && manifest && gitTarget) {
+    const { repo, ref, currentSha } = gitTarget;
+    const shortCurrent = currentSha?.slice(0, 12) ?? manifest.version;
+    if (/^[0-9a-f]{7,40}$/i.test(ref)) return emit(options, { mode, source: "git", pinned: true, sha: currentSha }, `Git install is pinned at ${shortCurrent}. Pass --ref <branch> to track a branch.`);
+    const targetSha = await resolveGitHubRef(repo, ref, runCommand);
+    if (targetSha === currentSha && manifest.ref === ref && manifest.repo === repo) return emit(options, { mode, source: "git", changed: false, sha: targetSha, ref }, `${repo}@${ref} is already at ${targetSha.slice(0, 12)}.`);
+    if (options.check || options.dryRun) { emit(options, { mode, source: "git", changed: targetSha !== currentSha, currentSha, targetSha, ref, dryRun: Boolean(options.dryRun) }, `Git update available: ${shortCurrent} → ${targetSha.slice(0, 12)}.`); if (options.check && targetSha !== currentSha) process.exitCode = 10; return; }
+    if (targetSha === currentSha) {
+      // Same commit, new tracking ref (e.g. a sha-pinned install now following a branch).
+      const next: InstallManifest = { ...manifest, repo, ref };
+      await withInstallStoreLock(async () => writeInstallManifestAtomic(next, paths), paths);
+      return emit(options, { mode, source: "git", changed: false, sha: targetSha, ref, retracked: true }, `${repo}@${ref} is already at ${targetSha.slice(0, 12)}; now tracking ${ref}.`);
+    }
     if (options.yes !== true) {
-      const confirmed = await (overrides.confirm ?? defaultConfirm)(`Update from ${manifest.repo}@${manifest.ref} and execute build scripts from commit ${targetSha.slice(0, 12)}?`);
+      const confirmed = await (overrides.confirm ?? defaultConfirm)(`Update from ${repo}@${ref} and execute build scripts from commit ${targetSha.slice(0, 12)}?`);
       if (!confirmed) throw new Error("Git update cancelled. Re-run with --yes to confirm executing build scripts from the updated commit.");
     }
     if (options.backup !== false) await runPreUpdateBackup(options, overrides.backup ?? (() => dbBackupCommand({})), overrides.hasInstanceData);
     const installed = await withInstallStoreLock(async () => {
       assertManagedShimWritable(paths);
-      const payload = await installGitPayload(manifest.repo!, targetSha, runCommand, paths);
+      const payload = await installGitPayload(repo, targetSha, runCommand, paths);
       writeManagedShim(paths);
-      const record: InstallRecord = { source: "git", version: payload.version, channel: "pinned", repo: manifest.repo, ref: manifest.ref, sha: targetSha, payloadPath: payload.payloadPath, installedAt: (overrides.now?.() ?? new Date()).toISOString() };
+      const record: InstallRecord = { source: "git", version: payload.version, channel: "pinned", repo, ref, sha: targetSha, payloadPath: payload.payloadPath, installedAt: (overrides.now?.() ?? new Date()).toISOString() };
       const next = buildNextManifest(record, manifest); const oldTarget = fs.readlinkSync(paths.currentPath); flipCurrentAtomic(payload.payloadPath, paths);
       try { writeInstallManifestAtomic(next, paths); } catch (error) { flipCurrentAtomic(path.resolve(paths.cliRoot, oldTarget), paths); throw error; }
       pruneInstallPayloads(next, paths); return payload;
@@ -213,8 +241,7 @@ export async function updateCommand(options: UpdateOptions, overrides: Partial<D
         "Updated git payload",
       );
     }
-    emit(options, { mode, source: "git", changed: true, currentSha: manifest.sha, targetSha, reused: installed.reused, restarted }, pc.yellow(`Updated unreleased git payload ${manifest.sha.slice(0, 12)} → ${targetSha.slice(0, 12)} from ${manifest.repo}@${manifest.ref}${restarted ? " and restarted the active service" : ""}.`));
-    return;
+    return emit(options, { mode, source: "git", changed: true, currentSha, targetSha, version: installed.version, reused: installed.reused, restarted }, pc.yellow(`Updated unreleased git payload ${shortCurrent} → ${targetSha.slice(0, 12)} from ${repo}@${ref}${restarted ? " and restarted the active service" : ""}.`));
   }
   const targetVersion = await resolvePublishedVersion(request.spec, runCommand);
   const currentVersion = manifest?.version ?? (mode === "global-npm" ? packageVersion : undefined);

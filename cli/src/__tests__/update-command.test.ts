@@ -138,6 +138,32 @@ describe("update command", () => {
     expect(fs.realpathSync(paths.currentPath)).toBe(fs.realpathSync(newPayload));
   });
 
+  it("re-points a SHA-pinned git install at a branch with --repo/--ref", async () => {
+    const paths = resolveInstallStorePaths(); initializeInstallStore(paths);
+    const oldSha = "4".repeat(40); const newSha = "5".repeat(40);
+    const oldPayload = payloadPathFor(paths, "git", oldSha.slice(0, 12));
+    const executable = createPayload(oldPayload, "0.3.1");
+    const newPayload = payloadPathFor(paths, "git", newSha.slice(0, 12));
+    createPayload(newPayload, "0.3.1");
+    fs.writeFileSync(path.join(newPayload, "node_modules", "paperclipai", "package.json"), JSON.stringify({ version: "0.3.1" }));
+    flipCurrentAtomic(oldPayload, paths);
+    writeInstallManifestAtomic({ schemaVersion: 1, source: "git", version: "0.3.1", channel: "pinned", repo: "ControleOnline/paperclip", ref: oldSha, sha: oldSha, payloadPath: oldPayload, installedAt: "2026-07-22T00:00:00.000Z", previous: [] }, paths);
+    writeManagedShim(paths);
+    const runCommand = vi.fn(async (file: string, args: readonly string[]) => {
+      if (file === "curl") {
+        expect(args.join(" ")).toContain("/repos/ControleOnline/paperclip/commits/controleonline");
+        return { stdout: JSON.stringify({ sha: newSha }), stderr: "" };
+      }
+      return { stdout: "0.3.1\n", stderr: "" };
+    });
+    const restartActiveService = vi.fn(async () => true);
+    const result = await updateCommand({ yes: true, repo: "ControleOnline/paperclip", ref: "controleonline" }, { paths, executablePath: executable, runCommand, backup: async () => undefined, restartActiveService, hasInstanceData: () => true });
+    expect(result).toMatchObject({ changed: true, targetSha: newSha, restarted: true });
+    const manifest = readInstallManifest(paths);
+    expect(manifest).toMatchObject({ sha: newSha, ref: "controleonline", repo: "ControleOnline/paperclip" });
+    expect(manifest?.previous.map((entry) => entry.sha)).toEqual([oldSha]);
+  });
+
   it("reports SHA git installs as pinned without resolving again", async () => {
     const paths = resolveInstallStorePaths(); initializeInstallStore(paths);
     const sha = "3".repeat(40); const payload = payloadPathFor(paths, "git", sha.slice(0, 12)); const executable = createPayload(payload, "0.3.1");

@@ -19,6 +19,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "../lib/utils";
 import { useSignOut } from "@/hooks/useSignOut";
+import { InstanceMaintenanceSettings } from "@/components/InstanceMaintenanceSettings";
 
 const FEEDBACK_TERMS_URL = import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() || "https://paperclip.ing/tos";
 
@@ -87,10 +88,12 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const showCensorUsernameInLogs = !hiddenSettings.has("instance.general.censorUsernameInLogs");
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
+  const showAutoUpdate = !hiddenSettings.has("instance.general.autoUpdate");
   const showSignOut = !hiddenSettings.has("instance.general.signOut");
   const visibleTopics = [
     ...(showCensorUsernameInLogs ? ["log display"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
+    ...(showAutoUpdate ? ["automatic updates"] : []),
     ...(showFeedbackDataSharing ? ["data sharing"] : []),
   ];
   const topicSummary = visibleTopics.length > 2
@@ -279,6 +282,14 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
           </div>
         </div>
       </section>
+      )}
+
+      {showAutoUpdate && (
+        <InstanceMaintenanceSettings
+          settings={generalQuery.data?.autoUpdate}
+          disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
+          onSave={(autoUpdate) => updateGeneralMutation.mutate({ autoUpdate })}
+        />
       )}
 
       {showFeedbackDataSharing && (

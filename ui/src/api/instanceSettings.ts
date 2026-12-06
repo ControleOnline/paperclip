@@ -1,6 +1,8 @@
 import type {
   InstanceExperimentalSettingsWithManaged,
+  AutoUpdateCheckRecord,
   InstanceGeneralSettings,
+  InstanceMaintenanceStatus,
   InstanceSettings,
   PatchInstanceSettings,
   PatchInstanceGeneralSettings,
@@ -21,4 +23,8 @@ export const instanceSettingsApi = {
     api.get<InstanceExperimentalSettingsWithManaged>("/instance/settings/experimental"),
   updateExperimental: (patch: PatchInstanceExperimentalSettings) =>
     api.patch<InstanceExperimentalSettingsWithManaged>("/instance/settings/experimental", patch),
+  getMaintenance: () =>
+    api.get<InstanceMaintenanceStatus>("/instance/maintenance"),
+  checkAutoUpdate: () =>
+    api.post<AutoUpdateCheckRecord>("/instance/maintenance/auto-update/check", {}),
 };

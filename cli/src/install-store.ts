@@ -3,6 +3,11 @@ import path from "node:path";
 import { resolvePaperclipHomeDir } from "./config/home.js";
 
 export const INSTALL_MANIFEST_VERSION = 1;
+/**
+ * Payloads kept besides the active one. One is enough for an instant
+ * rollback and keeps low-disk hosts at two payloads (current + previous).
+ */
+export const RETAINED_PREVIOUS_PAYLOADS = 1;
 export const MANAGED_SHIM_MARKER = "paperclipai managed install shim v1";
 export const MANAGED_STORE_MARKER = "paperclipai managed install store v1\n";
 export const PATH_BLOCK_START = "# >>> paperclipai managed PATH >>>";
@@ -316,7 +321,7 @@ export function buildNextManifest(
         all.findIndex((other) => path.resolve(other.payloadPath) === path.resolve(candidate.payloadPath)) ===
         index,
     )
-    .slice(0, 2);
+    .slice(0, RETAINED_PREVIOUS_PAYLOADS);
 
   return { schemaVersion: INSTALL_MANIFEST_VERSION, ...record, previous };
 }
