@@ -62,7 +62,7 @@ describe("auto-update runner", () => {
     );
     expect(fs.existsSync(paths.request)).toBe(false);
     expect(runRestartCommand).toHaveBeenCalledWith("sudo -n systemctl restart paperclip");
-    expect(waitForHealth).toHaveBeenCalledWith("0.3.2", 120_000);
+    expect(waitForHealth).toHaveBeenCalledWith("0.3.2", 300_000);
     expect(record).toMatchObject({ status: "succeeded", restarted: true, requestId: "req-1", phase: "done" });
     expect(readAutoUpdateRuns(paths)).toHaveLength(1);
   });
@@ -115,7 +115,7 @@ describe("auto-update runner", () => {
       { paths, update, runRestartCommand, waitForHealth, restartManagedServiceIfActive: async () => false },
     );
     expect(runRestartCommand).toHaveBeenCalledTimes(2);
-    expect(waitForHealth).toHaveBeenLastCalledWith("0.3.1", 120_000);
+    expect(waitForHealth).toHaveBeenLastCalledWith("0.3.1", 300_000);
     expect(record?.status).toBe("rolled_back");
   });
 
