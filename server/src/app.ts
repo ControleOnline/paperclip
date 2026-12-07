@@ -228,6 +228,7 @@ import {
   resolveBundledPluginInstalls,
   resolveManagedBundledPluginKeys,
 } from "./services/bundled-plugins.js";
+import { findForkPluginBundleRoot, syncForkPlugins } from "./services/fork-plugin-sync.js";
 import { createBundledPluginPackageResolver } from "./services/bundled-plugin-package.js";
 import { readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
 import {
@@ -1457,7 +1458,12 @@ export async function createApp(
   // that must not outrun plugin availability — managed sandbox environments
   // (`applyManagedEnvironments`) run before the heartbeat resumes queued
   // runs — can sequence on it. It never rejects.
-  const bundledPluginManifestsReady = ensureBundledPlugins(
+  // ControleOnline fork (#34): bring the fork plugins installed from a local
+  // path to the build shipped with this payload before anything loads them.
+  const forkPluginsSynced = pluginRegistry.listInstalled()
+    .then((installed) => { syncForkPlugins({ bundleRoot: findForkPluginBundleRoot(), installed, logger }); })
+    .catch((err) => { logger.warn({ err }, "fork plugin sync skipped"); });
+  const bundledPluginManifestsReady = forkPluginsSynced.then(() => ensureBundledPlugins(
     bundledPluginInstalls,
     { registry: pluginRegistry, loader, lifecycle, logger },
     // Managed mode reinstalls soft-uninstalled bundles (the control plane
@@ -1465,7 +1471,7 @@ export async function createApp(
     // Disabled plugins never start automatically. Added distribution permissions
     // still enter upgrade_pending so enabling them requires an operator decision.
     { reinstallUninstalled: managedAutoInstallKeys !== null, preservePackagePath: managedAutoInstallKeys !== null },
-  );
+  ));
   app.locals.bundledPluginManifestsReady = trackIdleWork(bundledPluginManifestsReady);
   const bundledPluginsStartup = bundledPluginManifestsReady
     .then(() => loader.loadAll())

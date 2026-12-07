@@ -10,7 +10,7 @@ const PAPERCLIP_STATUS_ENUM = ["todo", "in_progress", "in_review", "done", "bloc
 const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
   apiVersion: 1,
-  version: "0.1.0",
+  version: "0.2.0",
   displayName: "GitHub Issues",
   description: "Imports GitHub issues as Paperclip issues, routes them to agents by label or project column, and writes results back under a policy.",
   author: "Paperclip contributors",

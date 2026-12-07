@@ -44,6 +44,32 @@ jobs:
           npx -y "paperclipai@${CLI_VERSION}" install --ref "${GITHUB_SHA}" --repo "${GITHUB_REPOSITORY}" --yes 2>&1 | tr '\r' '\n' | grep -viE 'npm warn|deprecat' | tail -80
           ls -la "$HOME/.paperclip/cli/installs/git/"
 
+      # #34: ship the fork plugins (installed from a local path on the servers)
+      # built from the same commit; the server swaps them in at startup.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: src
+
+      - name: Build the fork plugins into the payload
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/pchome/.paperclip/cli/installs/git"
+          dir=$(find "$root" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | head -1)
+          cd src
+          corepack enable
+          pnpm install --frozen-lockfile --filter @paperclipai/plugin-jira... --filter @paperclipai/plugin-github-issues...
+          mkdir -p "$dir/fork-plugins"
+          for p in plugin-jira plugin-github-issues; do
+            pnpm --filter "@paperclipai/$p" build
+            mkdir -p "$dir/fork-plugins/$p"
+            cp -r "packages/plugins/$p/package.json" "packages/plugins/$p/dist" "$dir/fork-plugins/$p/"
+            [ -f "packages/plugins/$p/README.md" ] && cp "packages/plugins/$p/README.md" "$dir/fork-plugins/$p/"
+          done
+          ls -R "$dir/fork-plugins" | head -20
+
       - name: Package
         id: pack
         run: |
