@@ -11829,6 +11829,23 @@ export function issueService(db: Db) {
       if (issueData.status) {
         assertTransition(existing.status, issueData.status);
       }
+      // ControleOnline fork (#17): an agent moving a further issue into
+      // in_progress obeys its maxActiveIssues limit, exactly like checkout.
+      const limitedAssignee = (issueData.assigneeAgentId !== undefined ? issueData.assigneeAgentId : existing.assigneeAgentId) ?? null;
+      if (
+        data.actorAgentId && limitedAssignee &&
+        (issueData.status ?? existing.status) === "in_progress" &&
+        (existing.status !== "in_progress" || existing.assigneeAgentId !== limitedAssignee)
+      ) {
+        const activeIssueLimit = await findActiveIssueLimitConflict(dbOrTx, limitedAssignee, existing.id);
+        if (activeIssueLimit) {
+          throw conflict("Issue update conflict", {
+            issueId: existing.id,
+            reason: "agent_active_issue_limit",
+            ...activeIssueLimit,
+          });
+        }
+      }
 
       const patch: Partial<typeof issues.$inferInsert> = {
         ...issueData,
