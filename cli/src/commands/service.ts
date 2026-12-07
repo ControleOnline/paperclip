@@ -9,7 +9,7 @@ import { ensureServiceShim } from "../onboard-service.js";
 import { buildLocalHealthUrl } from "../utils/health-url.js";
 
 type CommonOptions = { instance?: string; json?: boolean };
-type HealthResult = { ok: boolean; serverVersion: string | null; error?: string };
+export type HealthResult = { ok: boolean; serverVersion: string | null; error?: string };
 
 function output(value: unknown, json: boolean | undefined): void {
   if (json) console.log(JSON.stringify(value, null, 2));
@@ -40,12 +40,23 @@ async function probeHealth(instanceId: string): Promise<HealthResult> {
   }
 }
 
+/**
+ * Whether a health answer is the expected service. An authenticated, public
+ * instance does not tell anonymous callers its version (ControleOnline #19):
+ * a healthy answer without a version counts as healthy; a different version
+ * does not.
+ */
+export function healthMatchesExpectedVersion(result: HealthResult, expectedVersion: string | null): boolean {
+  if (!result.ok) return false;
+  return !expectedVersion || result.serverVersion === null || result.serverVersion === expectedVersion;
+}
+
 export async function waitForHealth(instanceId: string, expectedVersion: string | null, timeoutMs = 60_000): Promise<HealthResult> {
   const deadline = Date.now() + timeoutMs;
   let last: HealthResult = { ok: false, serverVersion: null };
   while (Date.now() < deadline) {
     last = await probeHealth(instanceId);
-    if (last.ok && (!expectedVersion || last.serverVersion === expectedVersion)) return last;
+    if (healthMatchesExpectedVersion(last, expectedVersion)) return last;
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   throw new Error(`Paperclip service did not become healthy${expectedVersion ? ` at version ${expectedVersion}` : ""}: ${last.error ?? `reported ${last.serverVersion ?? "no version"}`}`);

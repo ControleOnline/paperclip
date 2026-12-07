@@ -253,3 +253,14 @@ describe("definition executable extraction", () => {
     expect(extractExecutableFromLaunchdPlist(plist)).toBe(hostile);
   });
 });
+
+describe("healthMatchesExpectedVersion (ControleOnline #19)", () => {
+  it("accepts a healthy answer that hides its version, and refuses another version or an unhealthy one", async () => {
+    const { healthMatchesExpectedVersion } = await import("../commands/service.js");
+    expect(healthMatchesExpectedVersion({ ok: true, serverVersion: null }, "0.3.1")).toBe(true);
+    expect(healthMatchesExpectedVersion({ ok: true, serverVersion: "0.3.1" }, "0.3.1")).toBe(true);
+    expect(healthMatchesExpectedVersion({ ok: true, serverVersion: "0.3.0" }, "0.3.1")).toBe(false);
+    expect(healthMatchesExpectedVersion({ ok: false, serverVersion: null }, "0.3.1")).toBe(false);
+    expect(healthMatchesExpectedVersion({ ok: true, serverVersion: "x" }, null)).toBe(true);
+  });
+});

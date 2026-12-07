@@ -88,7 +88,8 @@ export async function runAutoUpdate(options: AutoUpdateRunOptions, overrides: Pa
   const now = overrides.now ?? (() => new Date());
   const sleep = overrides.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const drainTimeoutMs = positiveNumber(options.drainTimeoutMinutes, 120) * 60_000;
-  const healthTimeoutMs = positiveNumber(options.healthTimeoutSeconds, 120) * 1000;
+  // Small hosts (2 GB) take a few minutes to start the server and its plugins.
+  const healthTimeoutMs = positiveNumber(options.healthTimeoutSeconds, 300) * 1000;
 
   const request: AutoUpdateRequest | null = readAutoUpdateRequest(paths);
   if (!request && !options.force) {
@@ -266,7 +267,7 @@ export function registerAutoUpdateCommands(program: Command): void {
     .option("-i, --instance <id>", "Local instance id (default: default)")
     .option("--restart-command <command>", "Command that restarts a system-level Paperclip service (e.g. sudo -n systemctl restart paperclip)")
     .option("--drain-timeout-minutes <minutes>", "How long to wait for active runs before skipping the restart", "120")
-    .option("--health-timeout-seconds <seconds>", "How long /api/health may take after the restart", "120")
+    .option("--health-timeout-seconds <seconds>", "How long /api/health may take after the restart", "300")
     .option("--force", "Run even without a pending request (uses --repo/--branch)", false)
     .option("--repo <owner/name>", "Repository for --force", AUTO_UPDATE_DEFAULT_REPO)
     .option("--branch <branch>", "Branch for --force", AUTO_UPDATE_DEFAULT_BRANCH)
