@@ -313,6 +313,7 @@ import {
   legacyControllerBootId,
   watchLegacyControllerLease,
 } from "./legacy-controller-lease.js";
+import { settleOrphanedLegacyStop } from "./legacy-orphan-stop.js";
 import { retryChatControlAdmission } from "./chat-control-admission-retry.js";
 
 
@@ -4466,6 +4467,9 @@ export function heartbeatService(
           agentId: run.agentId, status: run.status, providerResourceDisposition: "destroy",
           ...(options.trigger ? { trigger: options.trigger } : {}) });
       }
+      // An orphaned legacy Stop never gets its proof from an owner; settle it here.
+      await settleOrphanedLegacyStop(db, run, id => !liveRunExecutions.has(id) && !adapterExecutionControls.has(id)
+        && !processRunCancellationSettlements.has(id) && !failedProcessRunCancellations.has(id));
     }
     return blocker ?? agentExecutionStopBlocker(db, agentIds);
   }
