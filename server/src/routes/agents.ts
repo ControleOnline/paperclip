@@ -6,6 +6,8 @@ import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { latestFailedRunsByAgent } from "@paperclipai/shared";
 import { agentConfigurationSpec } from "@paperclipai/shared";
+import type { AgentProviderLimit } from "@paperclipai/shared";
+import { agentProviderLimits } from "../services/agent-provider-limit.js";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
@@ -1339,9 +1341,10 @@ export function agentRoutes(
     agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
     options?: { restricted?: boolean },
   ) {
-    const [chainOfCommand, accessState] = await Promise.all([
+    const [chainOfCommand, accessState, providerLimits] = await Promise.all([
       svc.getChainOfCommand(agent.id),
       buildAgentAccessState(agent),
+      agentProviderLimits(db, agent.companyId, [agent]),
     ]);
 
     const baseAgent = redactAgentRowForResponse(
@@ -1350,6 +1353,7 @@ export function agentRoutes(
 
     return {
       ...baseAgent,
+      providerLimit: presentProviderLimit(providerLimits.get(agent.id) ?? null, { restricted: options?.restricted === true }),
       chainOfCommand,
       access: accessState,
     };
@@ -2963,6 +2967,13 @@ export function agentRoutes(
     };
   }
 
+  // Viewers without configuration access see the countdown, not model names
+  // or the provider's error text.
+  function presentProviderLimit(limit: AgentProviderLimit | null, options: { restricted: boolean }) {
+    if (!limit || !options.restricted) return limit;
+    return { ...limit, activeModel: null, primaryModel: null, reason: null };
+  }
+
   function redactForRestrictedAgentView(agent: Awaited<ReturnType<typeof svc.getById>>) {
     if (!agent) return null;
     return {
@@ -4037,11 +4048,16 @@ export function agentRoutes(
     }
     const result = await filterAgentsForActor(req, await svc.list(companyId));
     const canReadConfigs = await actorCanReadConfigurationsForCompany(req, companyId);
+    const providerLimits = await agentProviderLimits(db, companyId, result);
+    const withProviderLimit = <T extends object>(agent: T, id: string) => ({
+      ...agent,
+      providerLimit: presentProviderLimit(providerLimits.get(id) ?? null, { restricted: !canReadConfigs }),
+    });
     if (canReadConfigs) {
-      res.json(result.map((agent) => redactAgentRowForResponse(agent)));
+      res.json(result.map((agent) => withProviderLimit(redactAgentRowForResponse(agent), agent.id)));
       return;
     }
-    res.json(result.map((agent) => redactForRestrictedAgentView(agent)));
+    res.json(result.map((agent) => withProviderLimit(redactForRestrictedAgentView(agent)!, agent.id)));
   });
 
   router.get("/instance/scheduler-heartbeats", async (req, res) => {

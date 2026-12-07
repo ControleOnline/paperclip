@@ -44,7 +44,7 @@ export function readModelFallbackPolicy(agent: Pick<Agent, "runtimeConfig">): Mo
   return parsed.data;
 }
 
-function readState(agent: Pick<Agent, "runtimeConfig">): ModelFallbackState | null {
+export function readModelFallbackState(agent: Pick<Agent, "runtimeConfig">): ModelFallbackState | null {
   const raw = (agent.runtimeConfig as Record<string, unknown> | null)?.modelFallbackState;
   if (!raw || typeof raw !== "object") return null;
   const state = raw as Partial<ModelFallbackState>;
@@ -80,7 +80,7 @@ function configurationFor(option: ModelFallbackOption, primary: ModelFallbackSta
   return { adapterType, adapterConfig };
 }
 
-function describe(configuration: { adapterType: string; adapterConfig: Record<string, unknown> }) {
+export function describeModelConfiguration(configuration: { adapterType: string; adapterConfig: Record<string, unknown> }) {
   const model = typeof configuration.adapterConfig.model === "string" ? configuration.adapterConfig.model : "default model";
   return `${configuration.adapterType}/${model}`;
 }
@@ -110,7 +110,7 @@ export async function applyModelFallbackAfterFailure(db: Db, input: {
   const { agent } = input;
   const policy = readModelFallbackPolicy(agent);
   if (!policy || !shouldSwitchModelAfterFailure(input)) return null;
-  const state = readState(agent);
+  const state = readModelFallbackState(agent);
   const nextIndex = (state?.activeIndex ?? -1) + 1;
   if (nextIndex >= policy.options.length) return null;
   const primary = state?.primary ?? {
@@ -128,11 +128,11 @@ export async function applyModelFallbackAfterFailure(db: Db, input: {
     restoreAt: new Date(now.getTime() + restoreAfterMinutes * 60_000).toISOString(),
     reason,
   };
-  const from = describe({
+  const from = describeModelConfiguration({
     adapterType: agent.adapterType,
     adapterConfig: (agent.adapterConfig as Record<string, unknown> | null) ?? {},
   });
-  const label = describe(next);
+  const label = describeModelConfiguration(next);
   await saveConfiguration(db, agent, {
     ...next,
     runtimeConfig: { ...((agent.runtimeConfig as Record<string, unknown> | null) ?? {}), modelFallbackState: nextState },
@@ -157,12 +157,12 @@ export async function applyModelFallbackAfterFailure(db: Db, input: {
  * once the restore time passed. Returns true when it changed the agent.
  */
 export async function restorePrimaryModelIfDue(db: Db, agent: Agent, now = new Date()): Promise<boolean> {
-  const state = readState(agent);
+  const state = readModelFallbackState(agent);
   if (!state || Date.parse(state.restoreAt) > now.getTime()) return false;
   const runtimeConfig = { ...((agent.runtimeConfig as Record<string, unknown> | null) ?? {}) };
   delete runtimeConfig.modelFallbackState;
   await saveConfiguration(db, agent, { ...state.primary, runtimeConfig });
-  const to = describe(state.primary);
+  const to = describeModelConfiguration(state.primary);
   await logActivity(db, {
     companyId: agent.companyId,
     actorType: "system",
@@ -179,6 +179,6 @@ export async function restorePrimaryModelIfDue(db: Db, agent: Agent, now = new D
 
 /** Whether the agent moved to another model after the given time. */
 export function modelSwitchedSince(agent: Pick<Agent, "runtimeConfig">, at: Date): boolean {
-  const state = readState(agent);
+  const state = readModelFallbackState(agent);
   return Boolean(state && Date.parse(state.switchedAt) >= at.getTime());
 }
