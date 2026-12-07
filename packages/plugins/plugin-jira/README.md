@@ -46,6 +46,8 @@ Main fields:
 | `siteUrl` | `https://your-site.atlassian.net` |
 | `jql` | `project = ABC AND status = 10007 AND assignee = <accountId>` |
 | `stateMapping` | `10007 → active`, `Review → active`, `Testing → review`, `Done → terminal` |
+| `routing.deliveryAgent` | agent picked in the settings panel (name, URL key, or ID also work) that receives tasks no rule routes; empty: legacy `routing.defaultAgentId`, else the agent named `Developer` |
+| `routing.reviewerAgent` | optional; agent picked in the settings panel (for example `Manager`). It becomes the issue's review stage and does not execute the task |
 | `routing.triageAgentId` | required; receives tasks that match no rule |
 | `routing.rules` | `state_lane 10007 → <developer agent id>`, `label needs-qa → <qa agent id>` |
 | `projectId`, `goalId` | Paperclip target |
@@ -69,6 +71,12 @@ Comment commands in Jira (any user who can comment on the task): `/paperclip ass
 
 Actions: `sync-now`, `pause-link`, `resume-link`, `resolve-conflict` (`keep_external`, `dismiss`, `unlink`).
 Data: `health`, `links`, `issue-link`.
+
+### Delivery and reviewer agents
+
+Saving the settings applies `routing.deliveryAgent` and `routing.reviewerAgent` to imported issues that are open and not started (`backlog` or `todo`, no run).
+An issue moves to the delivery agent only while it still has the agent that the default route or the triage fallback gave it. Rule-routed and hand-assigned issues keep their assignee.
+To respect one active issue per agent, the connector wakes at most one moved issue per agent, and only when that agent has no issue in progress.
 
 ## Known limits
 

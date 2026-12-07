@@ -82,6 +82,9 @@ export function validateInstanceConfig(
   // hold a Paperclip secret UUID rather than a raw value. The format is a UI
   // hint only — UUID validation happens in the secrets handler at resolve time.
   ajv.addFormat("secret-ref", { validate: () => true });
+  // agent-ref marks a field the settings form renders as a select of the
+  // company's agents. The plugin resolves the value (ID, URL key, or name).
+  ajv.addFormat("agent-ref", { validate: () => true });
   const validate = ajv.compile(schema);
   const valid = validate(secretRefsAsIds(configJson, schema));
 

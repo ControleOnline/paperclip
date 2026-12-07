@@ -5,7 +5,7 @@ import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemSt
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
-import { hash, parseCommand, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { hash, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderPacket, renderTitle } from "./task-packet.js";
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
@@ -30,6 +30,15 @@ interface RawEntry {
 const CLOSED = new Set(["done", "cancelled"]);
 const REOPENABLE = new Set(["done", "cancelled", "in_review"]);
 const WAKEABLE = new Set(["todo", "in_progress"]);
+const NOT_STARTED = new Set(["backlog", "todo"]);
+const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
+
+function reviewerIds(issue: Issue): string[] {
+  return (issue.executionPolicy?.stages ?? [])
+    .filter((stage) => stage.type === "review")
+    .flatMap((stage) => stage.participants.map((p) => p.agentId ?? ""))
+    .filter(Boolean);
+}
 const STATE_NAMESPACE = "github-issues";
 
 function errorOf(error: unknown): { category: GitHubError["category"]; message: string } {
@@ -311,6 +320,70 @@ export class SyncEngine {
     return task.state.category === "active" && this.deps.config.runMode === "symphony_compatible" ? "todo" : "backlog";
   }
 
+  /**
+   * Applies the panel's delivery and reviewer agents to imported issues that
+   * are open and not started. An issue moves to the delivery agent only while
+   * it still sits with the agent the default route or the triage fallback gave
+   * it, so rule-routed and hand-assigned issues stay put. It is idempotent: the
+   * host replays configChanged on every worker start. To respect one active
+   * issue per agent, it wakes at most one moved issue per agent, and only when
+   * that agent has no issue in progress.
+   */
+  async applyAssignmentConfig(): Promise<{ reassigned: number; reviewersSet: number; woken: number }> {
+    const agents = await this.agentList();
+    const delivery = resolveDeliveryAgent(this.deps.config, agents);
+    const moved = new Map<string, Array<{ link: TaskLink; issue: Issue }>>();
+    let reassigned = 0;
+    let reviewersSet = 0;
+    for (const link of await this.links.list()) {
+      if (link.status === "unlinked") continue;
+      const issue = await this.issue(link.issueId);
+      if (!issue || !NOT_STARTED.has(issue.status) || issue.checkoutRunId || issue.executionRunId) continue;
+      const patch: Parameters<PluginContext["issues"]["update"]>[1] = {};
+      let assignee = issue.assigneeAgentId ?? null;
+      if (delivery && assignee !== delivery && DEFAULT_ROUTES.has(link.routing.ruleKind) && assignee === link.routing.agentId) {
+        patch.assigneeAgentId = delivery;
+        assignee = delivery;
+      }
+      const current = reviewerIds(issue);
+      const reviewer = resolveReviewer(this.deps.config, agents, assignee);
+      for (const warning of reviewer.warnings) if (!this.health.warnings.includes(warning)) this.health.warnings.push(warning);
+      if (reviewer.agentId && (current.length !== 1 || current[0] !== reviewer.agentId)) patch.reviewerAgentId = reviewer.agentId;
+      else if (!reviewer.agentId && assignee && current.includes(assignee)) patch.reviewerAgentId = null;
+      if (Object.keys(patch).length === 0) continue;
+      const updated = await this.updateIssue(issue.id, patch);
+      if (patch.assigneeAgentId) {
+        reassigned += 1;
+        link.routing = { ...link.routing, ruleKind: "default_route", agentId: patch.assigneeAgentId };
+        const name = agents.find((a) => a.id === patch.assigneeAgentId)?.name ?? patch.assigneeAgentId;
+        await this.comment(issue.id, `Reassigned to ${name}: it is the delivery agent in the connector settings.`);
+        const list = moved.get(patch.assigneeAgentId) ?? [];
+        list.push({ link, issue: updated });
+        moved.set(patch.assigneeAgentId, list);
+      }
+      if (patch.reviewerAgentId !== undefined) reviewersSet += 1;
+      await this.links.save(link);
+    }
+    let woken = 0;
+    for (const [agentId, entries] of moved) {
+      const active = await this.deps.ctx.issues.list({ companyId: this.deps.companyId, assigneeAgentId: agentId, status: "in_progress", limit: 1 });
+      if (active.length > 0) continue;
+      const first = entries.find((e) => e.issue.status === "todo");
+      if (!first) continue;
+      await this.wake(first.link, first.issue, "connector_reassigned");
+      await this.links.save(first.link);
+      woken += 1;
+    }
+    return { reassigned, reviewersSet, woken };
+  }
+
+  /** The configured reviewer for a task the given agent executes, if any. */
+  private async reviewerFor(assigneeAgentId: string | null): Promise<string | undefined> {
+    const reviewer = resolveReviewer(this.deps.config, await this.agentList(), assigneeAgentId);
+    for (const warning of reviewer.warnings) if (!this.health.warnings.includes(warning)) this.health.warnings.push(warning);
+    return reviewer.agentId ?? undefined;
+  }
+
   async importTask(task: ExternalTask): Promise<ApplyOutcome> {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (!route.agentId) throw new GitHubError("config_invalid", `no routing target for ${task.externalKey}; configure routing.triageAgentId`);
@@ -326,6 +399,7 @@ export class SyncEngine {
       status: this.initialStatus(task),
       priority: toPaperclipPriority(task.priority),
       assigneeAgentId: route.agentId,
+      reviewerAgentId: await this.reviewerFor(route.agentId),
       originKind: this.originKind,
       originId: this.originId(task.externalId),
     });
@@ -600,6 +674,7 @@ export class SyncEngine {
       status: "todo",
       priority: toPaperclipPriority(task.priority),
       assigneeAgentId: issue.assigneeAgentId ?? link.routing.agentId,
+      reviewerAgentId: await this.reviewerFor(issue.assigneeAgentId ?? link.routing.agentId),
       originKind: this.originKind,
       originId,
     });

@@ -2011,6 +2011,7 @@ export interface WorkerToHostMethods {
       priority?: string;
       assigneeAgentId?: string;
       assigneeUserId?: string | null;
+      reviewerAgentId?: string | null;
       requestDepth?: number;
       billingCode?: string | null;
       assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;

@@ -534,6 +534,27 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
   const approvals = new Map<string, Approval>();
   const issueDocuments = new Map<string, IssueDocument>();
   const agents = new Map<string, Agent>();
+
+  function assertReviewer(reviewerAgentId: string | null, assigneeAgentId: string | null, companyId: string): void {
+    if (!reviewerAgentId) return;
+    if (!isInCompany(agents.get(reviewerAgentId), companyId)) throw new Error(`Agent not found: ${reviewerAgentId}`);
+    if (reviewerAgentId === assigneeAgentId) throw new Error("reviewerAgentId must differ from assigneeAgentId");
+  }
+
+  /** Mirrors the host: one review stage for the reviewer, other policy settings kept. */
+  function withReviewer(policy: Issue["executionPolicy"] | null, reviewerAgentId: string | null): Issue["executionPolicy"] | null {
+    const stages = (policy?.stages ?? []).filter((stage) => stage.type !== "review");
+    if (reviewerAgentId) {
+      stages.push({
+        id: randomUUID(),
+        type: "review",
+        approvalsNeeded: 1,
+        participants: [{ id: randomUUID(), type: "agent", agentId: reviewerAgentId, userId: null }],
+      });
+    }
+    if (!policy && stages.length === 0) return null;
+    return { mode: policy?.mode ?? "normal", commentRequired: true, ...(policy ?? {}), stages };
+  }
   const goals = new Map<string, Goal>();
   const accessMembers = new Map<string, PluginAccessMember>();
   const principalGrants = new Map<string, PrincipalPermissionGrant[]>();
@@ -1680,6 +1701,8 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       async create(input) {
         requireCapability(manifest, capabilitySet, "issues.create");
         const now = new Date();
+        const reviewerAgentId = input.reviewerAgentId ?? null;
+        assertReviewer(reviewerAgentId, input.assigneeAgentId ?? null, input.companyId);
         const originKind = normalizePluginOriginKind(
           input.surfaceVisibility === "plugin_operation" && !input.originKind
             ? pluginOperationIssueOriginKind(manifest.id)
@@ -1717,6 +1740,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           requestDepth: input.requestDepth ?? 0,
           billingCode: input.billingCode ?? null,
           assigneeAdapterOverrides: input.assigneeAdapterOverrides ?? null,
+          executionPolicy: withReviewer(null, reviewerAgentId),
           executionWorkspaceId: input.executionWorkspaceId ?? null,
           executionWorkspacePreference: input.executionWorkspacePreference ?? null,
           executionWorkspaceSettings: input.executionWorkspaceSettings ?? null,
@@ -1735,13 +1759,17 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         requireCapability(manifest, capabilitySet, "issues.update");
         const record = issues.get(issueId);
         if (!isInCompany(record, companyId)) throw new Error(`Issue not found: ${issueId}`);
-        const { blockedByIssueIds: nextBlockedByIssueIds, ...issuePatch } = patch;
+        const { blockedByIssueIds: nextBlockedByIssueIds, reviewerAgentId, ...issuePatch } = patch;
         if (issuePatch.originKind !== undefined) {
           issuePatch.originKind = normalizePluginOriginKind(issuePatch.originKind);
+        }
+        if (reviewerAgentId !== undefined) {
+          assertReviewer(reviewerAgentId, issuePatch.assigneeAgentId ?? record.assigneeAgentId ?? null, companyId);
         }
         const updated: Issue = {
           ...record,
           ...issuePatch,
+          ...(reviewerAgentId !== undefined ? { executionPolicy: withReviewer(record.executionPolicy ?? null, reviewerAgentId) } : {}),
           updatedAt: new Date(),
         };
         issues.set(issueId, updated);

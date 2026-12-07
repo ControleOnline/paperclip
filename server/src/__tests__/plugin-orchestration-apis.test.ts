@@ -314,6 +314,53 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
     ).rejects.toThrow("Plugin may only use originKind values under plugin:paperclip.missions");
   });
 
+  it("turns a plugin reviewer into the issue's review stage and keeps the assignee as executor", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const reviewerId = randomUUID();
+    await db.insert(agents).values({
+      id: reviewerId,
+      companyId,
+      name: "Manager",
+      role: "ceo",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: { command: "true" },
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());
+
+    const issue = await services.issues.create({
+      companyId,
+      title: "Imported task",
+      assigneeAgentId: agentId,
+      reviewerAgentId: reviewerId,
+    });
+    const [stored] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(stored?.assigneeAgentId).toBe(agentId);
+    const policy = stored?.executionPolicy as { stages: Array<{ type: string; participants: Array<{ type: string; agentId: string }> }> };
+    expect(policy.stages).toEqual([
+      expect.objectContaining({ type: "review", participants: [expect.objectContaining({ type: "agent", agentId: reviewerId })] }),
+    ]);
+
+    await expect(services.issues.create({ companyId, title: "Self review", assigneeAgentId: agentId, reviewerAgentId: agentId }))
+      .rejects.toThrow("reviewerAgentId must differ from assigneeAgentId");
+    await expect(services.issues.create({ companyId, title: "Foreign reviewer", assigneeAgentId: agentId, reviewerAgentId: randomUUID() }))
+      .rejects.toThrow();
+
+    // Update replaces the review stage, keeps the assignee check, and null removes it.
+    const plain = await services.issues.create({ companyId, title: "Imported earlier", assigneeAgentId: reviewerId });
+    await services.issues.update({ issueId: plain.id, companyId, patch: { assigneeAgentId: agentId, reviewerAgentId: reviewerId } });
+    const [moved] = await db.select().from(issues).where(eq(issues.id, plain.id));
+    expect(moved?.assigneeAgentId).toBe(agentId);
+    expect((moved?.executionPolicy as typeof policy).stages.map((s) => s.participants[0]?.agentId)).toEqual([reviewerId]);
+    await expect(services.issues.update({ issueId: plain.id, companyId, patch: { reviewerAgentId: agentId } }))
+      .rejects.toThrow("reviewerAgentId must differ from assigneeAgentId");
+    await services.issues.update({ issueId: plain.id, companyId, patch: { reviewerAgentId: null } });
+    const [cleared] = await db.select().from(issues).where(eq(issues.id, plain.id));
+    expect(cleared?.executionPolicy ?? null).toBeNull();
+  });
+
   it("creates plugin operation issues with the generic operation origin", async () => {
     const { companyId } = await seedCompanyAndAgent();
     const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());

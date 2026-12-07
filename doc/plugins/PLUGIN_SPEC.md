@@ -1379,6 +1379,7 @@ The auto-generated form supports:
 - nested objects rendered as fieldsets
 - arrays rendered as repeatable field groups with add/remove controls
 - secret ref fields: any schema property annotated with `"format": "secret-ref"` renders as a secret picker that stores the shared `{ type: "secret_ref", secretId, version? }` object shape and resolves through the Paperclip secret provider system rather than a plain text input
+- agent ref fields: a string property annotated with `"format": "agent-ref"` renders as a select of the selected company's agents (terminated agents hidden) and stores the agent ID; a stored name or URL key shows as the matching agent
 - validation messages derived from schema constraints (`required`, `minLength`, `pattern`, `minimum`, etc.)
 - a "Test Connection" action if the plugin declares a `validateConfig` RPC method — the host calls it and displays the result inline
 

@@ -1617,6 +1617,13 @@ export interface PluginIssuesClient {
     priority?: Issue["priority"];
     assigneeAgentId?: string;
     assigneeUserId?: string | null;
+    /**
+     * Agent that reviews the work. The host adds a single review stage with
+     * this agent to the issue's execution policy, so the assignee executes and
+     * the reviewer only reviews. Must belong to the company and differ from
+     * the assignee.
+     */
+    reviewerAgentId?: string | null;
     requestDepth?: number;
     billingCode?: string | null;
     assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
@@ -1652,6 +1659,12 @@ export interface PluginIssuesClient {
       blockedByIssueIds?: string[];
       labelIds?: string[];
       executionWorkspaceSettings?: Record<string, unknown> | null;
+      /**
+       * Replace the review stages of the issue's execution policy with one
+       * review stage for this agent; `null` removes the review stages. Other
+       * policy settings stay. Same checks as on create.
+       */
+      reviewerAgentId?: string | null;
     },
     companyId: string,
     actor?: PluginIssueMutationActor,

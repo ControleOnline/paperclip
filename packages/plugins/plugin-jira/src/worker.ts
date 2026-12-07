@@ -121,6 +121,10 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
   }
 
   return definePlugin({
+    // Every handler reads the config of the company it acts on, so one worker
+    // serves every configured company.
+    multiCompanyConfig: true,
+
     async setup(ctx) {
       host = ctx;
 
@@ -232,6 +236,20 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
           engine.health.webhookVerified = verified;
           return engine.applyHint(hint.issueId);
         });
+      }
+    },
+
+    async onConfigChanged(_config, context) {
+      const ctx = host;
+      const companyId = context?.companyId ?? null;
+      if (!ctx || !companyId) return;
+      // Saving the delivery or reviewer agent applies it to imported issues
+      // that have not started yet.
+      try {
+        const result = await withEngine(ctx, companyId, (engine) => engine.applyAssignmentConfig());
+        if (result) ctx.logger.info("jira assignment config applied", { companyId, ...result });
+      } catch (error) {
+        ctx.logger.warn("jira assignment config not applied", { companyId, error: error instanceof Error ? error.message : String(error) });
       }
     },
 
