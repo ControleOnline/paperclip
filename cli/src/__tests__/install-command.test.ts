@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -118,6 +119,7 @@ describe("managed install commands", () => {
   const createGitCheckoutRunCommand = (sha: string) =>
     vi.fn(async (file: string, args: string[], _options?: Parameters<CommandRunner>[2]) => {
       if (file === "curl" && !args.includes("--output")) return { stdout: JSON.stringify({ sha }), stderr: "" };
+      if (file === "curl" && String(args.at(-1)).includes("/releases/download/")) throw new Error("404 Not Found");
       if (file === "curl") { fs.writeFileSync(args[args.indexOf("--output") + 1], "archive"); return { stdout: "", stderr: "" }; }
       if (file === "tar") {
         const checkout = args[args.indexOf("-C") + 1];
@@ -160,6 +162,56 @@ describe("managed install commands", () => {
       if (file === process.execPath) return { stdout: "0.3.1\n", stderr: "" };
       throw new Error(`Unexpected command: ${file} ${args.join(" ")}`);
     });
+
+  it("installs a fork's published, checksum-verified payload instead of building on the host", async () => {
+    const sha = "d".repeat(40);
+    const identifier = sha.slice(0, 12);
+    const archiveBytes = Buffer.from("prebuilt payload archive");
+    const checksum = createHash("sha256").update(archiveBytes).digest("hex");
+    const runCommand = vi.fn(async (file: string, args: string[], _options?: Parameters<CommandRunner>[2]) => {
+      if (file === "curl" && !args.includes("--output")) return { stdout: JSON.stringify({ sha }), stderr: "" };
+      if (file === "curl") {
+        const url = String(args.at(-1));
+        expect(url).toContain(`/ControleOnline/paperclip/releases/download/payload-${identifier}/`);
+        const output = args[args.indexOf("--output") + 1]!;
+        fs.writeFileSync(output, url.endsWith(".sha256") ? `${checksum}  paperclip-payload-${identifier}.tar.gz\n` : archiveBytes);
+        return { stdout: "", stderr: "" };
+      }
+      if (file === "tar") {
+        const packageRoot = path.join(args[args.indexOf("-C") + 1]!, identifier, "node_modules", "paperclipai");
+        fs.mkdirSync(path.join(packageRoot, "dist"), { recursive: true });
+        fs.writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({ version: "0.3.2" }));
+        fs.writeFileSync(path.join(packageRoot, "dist", "index.js"), "#!/usr/bin/env node\n");
+        return { stdout: "", stderr: "" };
+      }
+      if (file === process.execPath) return { stdout: "0.3.2\n", stderr: "" };
+      throw new Error(`Unexpected command: ${file} ${args.join(" ")}`);
+    });
+    const paths = resolveInstallStorePaths();
+    initializeInstallStore(paths);
+    const payloadPath = payloadPathFor(paths, "git", identifier);
+    await expect(installGitPayload("ControleOnline/paperclip", sha, runCommand, paths))
+      .resolves.toEqual({ payloadPath, reused: false, version: "0.3.2" });
+    expect(fs.existsSync(path.join(payloadPath, "node_modules", "paperclipai", "package.json"))).toBe(true);
+    expect(runCommand.mock.calls.some(([command]) => command === "corepack")).toBe(false);
+    expect(fs.readdirSync(path.dirname(payloadPath)).filter((entry) => entry.startsWith("."))).toEqual([]);
+  });
+
+  it("refuses a published payload whose checksum does not match", async () => {
+    const sha = "e".repeat(40);
+    const runCommand = vi.fn(async (file: string, args: string[]) => {
+      if (file === "curl") {
+        const output = args[args.indexOf("--output") + 1]!;
+        fs.writeFileSync(output, String(args.at(-1)).endsWith(".sha256") ? `${"0".repeat(64)}  x\n` : "tampered");
+        return { stdout: "", stderr: "" };
+      }
+      throw new Error(`Unexpected command: ${file}`);
+    });
+    const paths = resolveInstallStorePaths();
+    initializeInstallStore(paths);
+    await expect(installGitPayload("ControleOnline/paperclip", sha, runCommand, paths)).rejects.toThrow(/sha256 check/);
+    expect(fs.existsSync(payloadPathFor(paths, "git", sha.slice(0, 12)))).toBe(false);
+  });
 
   it("installs a GitHub branch through codeload and reuses the resolved SHA", async () => {
     const sha = "c".repeat(40);
