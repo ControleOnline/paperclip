@@ -219,6 +219,7 @@ import {
   buildInitialIssueMonitorFields,
   normalizeIssueExecutionPolicy,
 } from "./issue-execution-policy.js";
+import { resolveDefaultExecutionPolicy } from "./default-execution-policy.js";
 import { assertQualityReviewPolicyMutation, assertQualityReviewPolicyReuse, assertRequiredQualityReviewComplete, requiredQualityReview } from "./required-quality-review.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { redactCurrentUserText } from "../log-redaction.js";
@@ -10626,6 +10627,12 @@ export function issueService(db: Db) {
       // A prompt prefix is not a task identity: distinct requests can share it.
       const deduplicateByTitle = allowDuplicate === false && !titleNeedsGeneration;
       issueData.title = resolvedTitle;
+      // ControleOnline fork (#37): a task without its own execution policy gets
+      // the default of its project, or else of its company.
+      if (issueData.executionPolicy == null) {
+        const defaultPolicy = await resolveDefaultExecutionPolicy(dbOrTx, companyId, issueData.projectId ?? null);
+        if (defaultPolicy) issueData.executionPolicy = defaultPolicy as unknown as Record<string, unknown>;
+      }
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental()
       ).enableIsolatedWorkspaces;

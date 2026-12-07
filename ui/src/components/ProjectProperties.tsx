@@ -11,6 +11,8 @@ import { ProjectRepositories } from "./ProjectRepositories";
 import { cn, formatDate } from "../lib/utils";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { projectsApi } from "../api/projects";
+import { agentsApi } from "../api/agents";
+import { defaultReviewerAgentId, withDefaultReviewer } from "../lib/default-execution-policy";
 import { secretsApi } from "../api/secrets";
 import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -47,6 +49,7 @@ export type ProjectConfigFieldKey =
   | "status"
   | "visibility"
   | "decision_owner"
+  | "default_reviewer"
   | "goals"
   | "env"
   | "execution_workspace_enabled"
@@ -272,6 +275,12 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
   const showStorageAvailability = Boolean(projectStoragePluginId || providerConfiguration?.providers.length);
   const storagePluginUnavailable = Boolean(projectStoragePluginId
     && !providerConfiguration?.providers.some(provider => provider.id === projectStoragePluginId));
+  // ControleOnline fork (#37): the reviewer every new task of this project gets.
+  const { data: companyAgents = [] } = useQuery({
+    queryKey: queryKeys.agents.list(selectedCompanyId ?? ""),
+    queryFn: () => agentsApi.list(selectedCompanyId!),
+    enabled: Boolean(selectedCompanyId) && Boolean(onUpdate || onFieldUpdate),
+  });
   const projectEnvironments = useQuery({
     queryKey: queryKeys.projects.environments(project.companyId),
     queryFn: () => projectsApi.environmentOptions(project.companyId),
@@ -531,6 +540,31 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
             </NativeSelect>
             <p className="text-(length:--text-micro) text-muted-foreground">
               A Needs You card on this project's work that names no person goes to this user's For you list.
+            </p>
+          </div>
+        </PropertyRow>
+        <PropertyRow label={<FieldLabel label="Default reviewer" state={fieldState("default_reviewer")} />} alignStart>
+          <div className="space-y-1">
+            <NativeSelect
+              aria-label="Default reviewer"
+              data-testid="project-default-reviewer"
+              value={defaultReviewerAgentId(project.defaultExecutionPolicy ?? null) ?? ""}
+              disabled={!onUpdate && !onFieldUpdate}
+              onChange={(event) =>
+                commitField("default_reviewer", {
+                  defaultExecutionPolicy: withDefaultReviewer(project.defaultExecutionPolicy ?? null, event.target.value === "" ? null : event.target.value),
+                })
+              }
+            >
+              <option value="">Company default</option>
+              {companyAgents
+                .filter((agent) => agent.status !== "terminated")
+                .map((agent) => (
+                  <option key={agent.id} value={agent.id}>{agent.name}</option>
+                ))}
+            </NativeSelect>
+            <p className="text-(length:--text-micro) text-muted-foreground">
+              New tasks of this project without their own review stage get this agent as reviewer. Saving also applies it to open tasks that have not started.
             </p>
           </div>
         </PropertyRow>

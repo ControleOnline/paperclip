@@ -70,6 +70,7 @@ import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import type { StorageService } from "../storage/types.js";
 import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { applyDefaultExecutionPolicyToNotStartedIssues, prepareDefaultExecutionPolicy } from "../services/default-execution-policy.js";
 import { COMPANY_IMPORT_ROUTE_PATH } from "./company-import-paths.js";
 
 // A company import can arrive one of two ways on the import + preview routes:
@@ -1325,11 +1326,20 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       transitionsArchivedToActive ||
       transitionsPausedToActiveWithArchivePausedAgents;
 
+    // ControleOnline fork (#37): the company default execution policy (board only;
+    // agents use the branding schema, which has no such field).
+    const defaultPolicyChanged = body.defaultExecutionPolicy !== undefined;
+    if (defaultPolicyChanged) {
+      body = { ...body, defaultExecutionPolicy: await prepareDefaultExecutionPolicy(db, companyId, body.defaultExecutionPolicy) };
+    }
     const company = await svc.update(companyId, body, actor);
     if (!company) {
       res.status(404).json({ error: "Company not found" });
       return;
     }
+    const defaultPolicyAppliedCount = defaultPolicyChanged
+      ? await applyDefaultExecutionPolicyToNotStartedIssues(db, { companyId })
+      : undefined;
     if (!lifecycleEventEmittedByService) {
       await logActivity(db, {
         companyId,
@@ -1341,10 +1351,10 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         action: "company.updated",
         entityType: "company",
         entityId: companyId,
-        details: body,
+        details: defaultPolicyAppliedCount !== undefined ? { ...body, defaultExecutionPolicyAppliedToIssues: defaultPolicyAppliedCount } : body,
       });
     }
-    res.json(company);
+    res.json(defaultPolicyAppliedCount !== undefined ? { ...company, defaultExecutionPolicyAppliedToIssues: defaultPolicyAppliedCount } : company);
   });
 
   router.patch("/:companyId/branding", async (req, res) => {
