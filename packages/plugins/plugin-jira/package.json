@@ -1,6 +1,6 @@
 {
   "name": "@paperclipai/plugin-jira",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Jira Cloud task source connector for Paperclip following the External Task Protocol",
   "license": "MIT",
   "repository": {
