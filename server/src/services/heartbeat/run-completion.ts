@@ -1,5 +1,7 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
-import { applyModelFallbackAfterFailure, restorePrimaryModelIfDue } from "../model-fallback.js";
+import { applyModelFallbackAfterFailure, readModelFallbackPolicy, restorePrimaryModelIfDue } from "../model-fallback.js";
+import { classifyProviderLimitFailure, type ProviderLimitFailure } from "../provider-limit-failure.js";
+import { CONVERSATION_CONTINUATION_POLICY } from "../conversation-continuation.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
@@ -509,13 +511,28 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             );
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(latestRun?.errorCode);
+    // ControleOnline fork: a provider allowance limit (quota, rate limit) is a
+    // wait. Record it as provider_quota with the time the allowance returns so
+    // the agent stays idle and its task is retried then, on any adapter.
+    const providerLimit = outcome === "failed" && !recordedResponsibleUserDenialCode
+      ? classifyProviderLimitFailure({
+          errorMessage: adapterResult.errorMessage ?? null,
+          errorCode: adapterResult.errorCode ?? null,
+          errorFamily: adapterResult.errorFamily ?? null,
+          retryNotBefore: adapterResult.retryNotBefore ?? null,
+          now: new Date(),
+          fallbackWaitMs: (readModelFallbackPolicy(agent)?.restoreAfterMinutes ?? 0) * 60_000 || null,
+        })
+      : null;
+    const runErrorFamily = providerLimit ? "provider_quota" : adapterResult.errorFamily ?? null;
+    const runRetryNotBefore = adapterResult.retryNotBefore ?? providerLimit?.retryAt.toISOString() ?? null;
     const runErrorCode =
       outcome === "timed_out"
         ? "timeout"
         : outcome === "cancelled"
           ? (latestRun?.errorCode ?? "cancelled")
           : outcome === "failed"
-            ? (adapterResult.errorCode ??
+            ? (providerLimit ? "provider_quota" : adapterResult.errorCode ??
               recordedResponsibleUserDenialCode ??
               "adapter_failed")
             : null;
@@ -681,10 +698,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               : {}),
             ...(outcome === "cancelled" ? controllerLeaseLossResultJson(signal) : {}),
             ...(failureCause ? { failureCause } : {}),
+            // A provider allowance limit stops the turn; the next turn of the
+            // same conversation lets the agent decide what remains, so no
+            // manual reconciliation is needed to resume the task.
+            ...(providerLimit ? { conversationContinuation: CONVERSATION_CONTINUATION_POLICY } : {}),
             configFreshness: configFreshnessResultMetadata,
           },
-          errorFamily: adapterResult.errorFamily ?? null,
-          retryNotBefore: adapterResult.retryNotBefore ?? null,
+          errorFamily: runErrorFamily,
+          retryNotBefore: runRetryNotBefore,
         }),
         errorCode: runErrorCode,
         errorMessage: runErrorMessage,
@@ -1115,7 +1136,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       await persistSessionState(finalizedRun);
     }
     await settleAgent();
-    await applyModelFallback(finalizedRun ?? null, outcome, runErrorMessage, runErrorCode, issueId);
+    await applyModelFallback(finalizedRun ?? null, outcome, runErrorMessage, runErrorCode, issueId, providerLimit);
   }
 
   /**
@@ -1129,6 +1150,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     errorMessage: string | null | undefined,
     errorCode: string | null | undefined,
     issueId: string | null | undefined,
+    providerLimit: ProviderLimitFailure | null = null,
   ) {
     if (!finalizedRun) return;
     try {
@@ -1154,11 +1176,42 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           });
         }
         if (switched) return;
+        if (providerLimit && issueId) {
+          await wakeAfterProviderLimit(finalizedRun, current, issueId, providerLimit);
+          return;
+        }
       }
       await restorePrimaryModelIfDue(db, current);
     } catch (err) {
       logger.warn({ err, runId: finalizedRun.id }, "model fallback evaluation failed");
     }
+  }
+
+  /**
+   * ControleOnline fork: after a provider allowance limit, wake the task again
+   * unless a retry was already scheduled. The provider limit wait holds that
+   * wake until the allowance returns, so the task resumes without an operator.
+   */
+  async function wakeAfterProviderLimit(run: Run, agent: Agent, issueId: string, limit: ProviderLimitFailure) {
+    const [retry] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.retryOfRunId, run.id))).limit(1);
+    if (retry) return;
+    await enqueueWakeup(agent.id, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "provider_limit_retry",
+      payload: { issueId, previousRunId: run.id, retryAt: limit.retryAt.toISOString() },
+      idempotencyKey: `provider_limit:${run.id}`,
+      requestedByActorType: "system",
+      contextSnapshot: { issueId, taskKey: issueId, wakeReason: "provider_limit_retry" },
+    });
+    await appendRunEvent(run, {
+      eventType: "lifecycle",
+      stream: "system",
+      level: "warn",
+      message: `Provider ${limit.kind === "quota" ? "quota" : "rate limit"} reached; the task resumes after ${limit.retryAt.toISOString()}`,
+      payload: { retryAt: limit.retryAt.toISOString(), reported: limit.reported, kind: limit.kind },
+    });
   }
 
   /**
