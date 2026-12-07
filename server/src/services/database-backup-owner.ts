@@ -1,4 +1,6 @@
 import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import type { BackupRunRecord } from "@paperclipai/shared";
 import { formatDatabaseBackupResult, runDatabaseBackup, type BackupRetentionPolicy } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import type { InstanceDatabaseBackupRunResult, InstanceDatabaseBackupTrigger } from "../routes/instance-database-backups.js";
@@ -16,7 +18,16 @@ export function createDatabaseBackupOwner(options: {
   backupDir: string;
   getRetention: () => Promise<BackupRetentionPolicy>;
   logger: BackupLogger;
+  /** Receives one record per backup run (success or failure) for the maintenance history. */
+  recordRun?: (record: BackupRunRecord) => void;
 }) {
+  const record = (entry: BackupRunRecord) => {
+    try {
+      options.recordRun?.(entry);
+    } catch (err) {
+      options.logger.error({ err }, "Failed to record database backup history");
+    }
+  };
   let databaseBackupInFlight = false;
   return async (
     trigger: InstanceDatabaseBackupTrigger,
@@ -73,9 +84,31 @@ export function createDatabaseBackupOwner(options: {
         },
         `${label} database backup complete: ${formatDatabaseBackupResult(result)}`,
       );
+      record({
+        id: randomUUID(),
+        trigger,
+        status: "succeeded",
+        startedAt: response.startedAt,
+        finishedAt: response.finishedAt,
+        backupFile: result.backupFile,
+        sizeBytes: result.sizeBytes,
+        prunedCount: result.prunedCount,
+        message: null,
+      });
       return response;
     } catch (err) {
       options.logger.error({ err, backupDir: options.backupDir, trigger }, `${label} database backup failed`);
+      record({
+        id: randomUUID(),
+        trigger,
+        status: "failed",
+        startedAt: startedAt.toISOString(),
+        finishedAt: new Date().toISOString(),
+        backupFile: null,
+        sizeBytes: null,
+        prunedCount: null,
+        message: err instanceof Error ? err.message : String(err),
+      });
       throw err;
     } finally {
       databaseBackupInFlight = false;

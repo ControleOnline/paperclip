@@ -51,6 +51,7 @@ import { installCommand } from "./commands/install.js";
 import { uninstallCommand } from "./commands/uninstall.js";
 import { updateCommand } from "./commands/update.js";
 import { registerServiceCommands } from "./commands/service.js";
+import { registerAutoUpdateCommands } from "./commands/auto-update.js";
 import { registerConnectionIntentCommands } from "./commands/client/connections.js";
 import {
   assertTestDriveDatabaseIsolation,
@@ -99,7 +100,9 @@ program
   .option("--json", "Print machine-readable output")
   .option("-y, --yes", "Confirm an explicit downgrade")
   .option("--no-backup", "Skip the pre-update database backup")
-  .action(updateCommand);
+  .option("--repo <owner/name>", "GitHub repository for a managed git install (with --ref)")
+  .option("--ref <branch>", "Track this branch for a managed git install")
+  .action(async (opts) => { await updateCommand(opts); });
 
 program.hook("preAction", async (_thisCommand, actionCommand) => {
   if (actionCommand.parent?.name() === "runtime") return; // Public runtime setup never reads instance config or credentials.
@@ -210,6 +213,7 @@ const run = program
 
 registerRunCommands(run);
 registerServiceCommands(program);
+registerAutoUpdateCommands(program);
 
 const heartbeat = program.command("heartbeat").description("Heartbeat utilities");
 

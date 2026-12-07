@@ -89,7 +89,7 @@ describe("managed install store", () => {
     expect(fs.readdirSync(paths.cliRoot).filter((entry) => entry.startsWith(".current-"))).toEqual([]);
   });
 
-  it("retains current plus two previous payloads and prunes older entries", () => {
+  it("retains the current payload plus one previous and prunes older entries", () => {
     const payloads = ["1", "2", "3", "4"].map((version) => payloadPathFor(paths, "npm", version));
     for (const payload of payloads) fs.mkdirSync(payload, { recursive: true });
     const previousManifest: InstallManifest = {
@@ -99,10 +99,11 @@ describe("managed install store", () => {
     };
     const next = buildNextManifest(record(payloads[3], "4"), previousManifest);
 
-    expect(next.previous.map((entry) => entry.version)).toEqual(["3", "2"]);
-    expect(pruneInstallPayloads(next, paths)).toEqual([payloads[0]]);
+    expect(next.previous.map((entry) => entry.version)).toEqual(["3"]);
+    expect(pruneInstallPayloads(next, paths).sort()).toEqual([payloads[0], payloads[1]].sort());
     expect(fs.existsSync(payloads[0])).toBe(false);
-    expect(payloads.slice(1).every((payload) => fs.existsSync(payload))).toBe(true);
+    expect(fs.existsSync(payloads[1])).toBe(false);
+    expect(payloads.slice(2).every((payload) => fs.existsSync(payload))).toBe(true);
   });
 
   it("writes a stable shim with the validated runtime and custom store path", () => {

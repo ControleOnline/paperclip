@@ -77,6 +77,9 @@ import { isIdleTaskDrainActive, readTaskDrain, beginIdleTrackedWork, trackIdleWo
 import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/idle-local-work.js";
 import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
+import { createAutoUpdateService } from "./services/auto-update.js";
+import { resolvePaperclipHomeDir } from "./home-paths.js";
+import { resolveMaintenancePaths, upsertHistoryRecord } from "@paperclipai/shared/auto-update-files";
 import { cloudWarmStandbyServerOptions } from "./middleware/cloud-warm-standby.js";
 import { createCloudWarmStandby } from "./services/cloud-warm-standby.js";
 import { chatCompletionDeliveryService } from "./services/chat-completion-delivery.js";
@@ -115,7 +118,7 @@ import { stdin, stdout } from "node:process";
 import { pathToFileURL } from "node:url";
 import type { Request as ExpressRequest, RequestHandler } from "express";
 import { warnIfUnsupportedNodeVersion } from "@paperclipai/shared/node-version";
-import { and, eq } from "drizzle-orm";
+import { and, count, eq } from "drizzle-orm";
 import {
   createDb,
   ensurePostgresDatabase,
@@ -130,6 +133,7 @@ import {
   companies,
   companyMemberships,
   instanceUserRoles,
+  heartbeatRuns,
   closeLivenessDb,
   closeCheckpointDb,
   closeFileStorageDb,
@@ -967,11 +971,40 @@ async function startServerWithDatabaseTeardown(
   ];
   const idleDatabaseBackupEnabled = config.databaseBackupEnabled
     && process.env.PAPERCLIP_DB_BACKUP_IDLE_CHECKPOINT_ENABLED === "1";
+  // Native auto-update + maintenance history (self-hosted only). The server
+  // schedules and requests; the supervisor-owned runner installs and restarts.
+  const maintenancePaths = resolveMaintenancePaths();
+  const autoUpdateService = isCloudManagedInstance()
+    ? null
+    : createAutoUpdateService({
+        paths: maintenancePaths,
+        paperclipHome: resolvePaperclipHomeDir(),
+        getSettings: async () => (await backupSettingsSvc.getGeneral()).autoUpdate,
+        countActiveRuns: async () => {
+          const [row] = await db
+            .select({ value: count() })
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.status, "running"));
+          return Number(row?.value ?? 0);
+        },
+        backups: {
+          enabled: config.databaseBackupEnabled,
+          intervalMinutes: config.databaseBackupEnabled ? config.databaseBackupIntervalMinutes : null,
+        },
+        githubToken: process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim() || null,
+        logger: {
+          info: (details, message) => logger.info(details, message),
+          warn: (details, message) => logger.warn(details, message),
+        },
+      });
   const runServerDatabaseBackup = createDatabaseBackupOwner({
     connectionString: activeDatabaseConnectionString,
     backupDir: config.databaseBackupDir,
     getRetention: async () => (await backupSettingsSvc.getGeneral()).backupRetention,
     logger,
+    recordRun: autoUpdateService
+      ? (record) => upsertHistoryRecord(maintenancePaths.backupRuns, record, (entry) => entry.id)
+      : undefined,
   });
   const pluginWorkerManager = createPluginWorkerManager();
   const heartbeat = config.heartbeatSchedulerEnabled
@@ -1016,6 +1049,7 @@ async function startServerWithDatabaseTeardown(
         return result;
       },
     },
+    autoUpdateService: autoUpdateService ?? undefined,
     databaseBackupHealth: config.databaseBackupEnabled
       ? {
           enabled: config.databaseBackupEnabled,
@@ -2139,6 +2173,10 @@ async function startServerWithDatabaseTeardown(
     }).ready));
   }
   
+  if (autoUpdateService && !isWarmStandby()) {
+    autoUpdateService.start();
+  }
+
   // Wait for external adapters to finish loading before accepting requests.
   // Without this, adapter type validation (assertKnownAdapterType) would
   // reject valid external adapter types during the startup loading window.

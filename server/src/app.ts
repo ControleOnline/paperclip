@@ -190,6 +190,8 @@ import {
   instanceDatabaseBackupRoutes,
   type InstanceDatabaseBackupService,
 } from "./routes/instance-database-backups.js";
+import { instanceMaintenanceRoutes } from "./routes/instance-maintenance.js";
+import type { AutoUpdateService } from "./services/auto-update.js";
 import { llmRoutes } from "./routes/llms.js";
 import { authRoutes } from "./routes/auth.js";
 import { resolvePostHogProxyMount } from "./routes/posthog-proxy.js";
@@ -485,6 +487,7 @@ export async function createApp(
       }): Promise<unknown>;
     };
     databaseBackupService?: InstanceDatabaseBackupService;
+    autoUpdateService?: AutoUpdateService;
     prepareIdleDatabaseBackup?: () => Promise<boolean>;
     idleDeadlineOwners?: IdleDeadlineOwners;
     /** Filled with the chat service's Retry callback for background budget-resume delivery. */
@@ -940,6 +943,9 @@ export async function createApp(
   api.use(ephemeralEnrollmentRoutes(db));
   if (opts.databaseBackupService) {
     api.use(instanceDatabaseBackupRoutes(opts.databaseBackupService));
+  }
+  if (opts.autoUpdateService) {
+    api.use(instanceMaintenanceRoutes(db, opts.autoUpdateService));
   }
   if (serverMetrics) api.use(instanceServerMetricsRoutes(serverMetrics));
   const pluginRegistry = pluginRegistryService(db);
