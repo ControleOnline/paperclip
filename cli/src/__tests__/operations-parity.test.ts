@@ -101,6 +101,7 @@ describe("operations parity commands", () => {
     await run(["project-workspace", "create", PROJECT_ID, "--payload-json", "{}"]);
     await run(["project-workspace", "update", PROJECT_ID, PROJECT_WORKSPACE_ID, "--payload-json", "{}"]);
     await run(["project-workspace", "runtime-command", PROJECT_ID, PROJECT_WORKSPACE_ID, "run", "--payload-json", "{}"]);
+    await run(["project-workspace", "branch-sync", PROJECT_ID, PROJECT_WORKSPACE_ID]);
     await run(["project-workspace", "delete", PROJECT_ID, PROJECT_WORKSPACE_ID]);
 
     expect(fetchMock.mock.calls.map((call) => [call[1]?.method ?? "GET", call[0]])).toEqual([
@@ -126,6 +127,7 @@ describe("operations parity commands", () => {
       ["POST", `http://localhost:3100/api/projects/${PROJECT_ID}/workspaces`],
       ["PATCH", `http://localhost:3100/api/projects/${PROJECT_ID}/workspaces/${PROJECT_WORKSPACE_ID}`],
       ["POST", `http://localhost:3100/api/projects/${PROJECT_ID}/workspaces/${PROJECT_WORKSPACE_ID}/runtime-commands/run`],
+      ["POST", `http://localhost:3100/api/projects/${PROJECT_ID}/workspaces/${PROJECT_WORKSPACE_ID}/branch-sync`],
       ["DELETE", `http://localhost:3100/api/projects/${PROJECT_ID}/workspaces/${PROJECT_WORKSPACE_ID}`],
     ]);
   });

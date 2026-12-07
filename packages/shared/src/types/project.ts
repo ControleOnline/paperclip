@@ -14,6 +14,41 @@ export interface ProjectGitAuthorization {
 
 export type ProjectWorkspaceSourceType = "local_path" | "git_repo" | "remote_managed" | "non_git_path";
 export type ProjectWorkspaceVisibility = "default" | "advanced";
+
+/**
+ * Outcome of the last attempt to keep a project workspace checkout on its configured branch.
+ * `synced` moved the checkout forward, `up_to_date` found nothing to pull. The other states
+ * leave the checkout untouched so local work is never lost.
+ */
+export type ProjectWorkspaceBranchSyncStatus =
+  | "synced"
+  | "up_to_date"
+  | "local_changes"
+  | "ahead"
+  | "diverged"
+  | "branch_mismatch"
+  | "error";
+
+export interface ProjectWorkspaceBranchSyncState {
+  status: ProjectWorkspaceBranchSyncStatus;
+  /** Commit checked out after the attempt. */
+  headCommit: string | null;
+  /** Commit of the configured remote branch seen by the last fetch. */
+  remoteCommit: string | null;
+  message: string | null;
+  lastAttemptAt: string;
+  /** Last time the checkout was confirmed on the remote branch head. */
+  lastSyncedAt: string | null;
+}
+
+export interface ProjectWorkspaceBranchSync {
+  enabled: boolean;
+  /** Remote branch to follow, for example `master`. */
+  branch: string;
+  /** Minimum minutes between syncs. 0 syncs before every run. */
+  intervalMinutes: number;
+  state: ProjectWorkspaceBranchSyncState | null;
+}
 export type ProjectVisibility = "open" | "private";
 export type ProjectAccessSubjectType = "user" | "agent";
 
@@ -62,6 +97,8 @@ export interface ProjectWorkspace {
   sharedWorkspaceKey: string | null;
   metadata: Record<string, unknown> | null;
   runtimeConfig: ProjectWorkspaceRuntimeConfig | null;
+  /** Branch the local checkout follows before runs; absent when not configured. */
+  branchSync?: ProjectWorkspaceBranchSync | null;
   isPrimary: boolean;
   runtimeServices?: WorkspaceRuntimeService[];
   createdAt: Date;

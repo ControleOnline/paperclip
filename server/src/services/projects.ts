@@ -42,6 +42,7 @@ import { conflict, unprocessable } from "../errors.js";
 import { listCurrentRuntimeServicesForProjectWorkspaces } from "./workspace-runtime-read-model.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
 import { mergeProjectWorkspaceRuntimeConfig, readProjectWorkspaceRuntimeConfig } from "./project-workspace-runtime-config.js";
+import { mergeProjectWorkspaceBranchSync, readProjectWorkspaceBranchSync } from "./project-workspace-branch-sync.js";
 import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { recordProjectLifecycleEvent, recordResourceCreationEvent } from "./resource-lifecycle-events.js";
 import { hasUnsettledProjectCharges } from "../modules/execution-admission/index.js";
@@ -83,9 +84,30 @@ type CreateWorkspaceInput = {
   sharedWorkspaceKey?: string | null;
   metadata?: Record<string, unknown> | null;
   runtimeConfig?: Partial<ProjectWorkspaceRuntimeConfig> | null;
+  branchSync?: { enabled: boolean; branch: string; intervalMinutes?: number } | null;
   isPrimary?: boolean;
 };
 type UpdateWorkspaceInput = Partial<CreateWorkspaceInput>;
+
+/**
+ * Build the stored metadata from a workspace payload. Typed settings (`runtimeConfig`,
+ * `branchSync`) are merged into the metadata the caller sent, or into the stored metadata
+ * when the caller sent none. A replaced metadata object keeps the stored branch sync unless
+ * the payload configures it, so a metadata edit never drops the sync setting or its state.
+ */
+function buildWorkspaceMetadata(
+  stored: Record<string, unknown> | null,
+  data: Pick<CreateWorkspaceInput, "metadata" | "runtimeConfig" | "branchSync">,
+): Record<string, unknown> | null {
+  let metadata = data.metadata !== undefined ? (data.metadata ?? null) : stored;
+  if (data.metadata !== undefined && data.branchSync === undefined && stored?.branchSync !== undefined
+      && !(metadata && "branchSync" in metadata)) {
+    metadata = { ...(metadata ?? {}), branchSync: stored.branchSync };
+  }
+  if (data.runtimeConfig !== undefined) metadata = mergeProjectWorkspaceRuntimeConfig(metadata, data.runtimeConfig ?? null);
+  if (data.branchSync !== undefined) metadata = mergeProjectWorkspaceBranchSync(metadata, data.branchSync ?? null);
+  return metadata;
+}
 
 export async function ensureProjectAccessMember(
   dbOrTx: any,
@@ -266,6 +288,7 @@ function toWorkspace(
     sharedWorkspaceKey: row.sharedWorkspaceKey ?? null,
     metadata: (row.metadata as Record<string, unknown> | null) ?? null,
     runtimeConfig: readProjectWorkspaceRuntimeConfig((row.metadata as Record<string, unknown> | null) ?? null),
+    branchSync: readProjectWorkspaceBranchSync((row.metadata as Record<string, unknown> | null) ?? null),
     isPrimary: row.isPrimary,
     runtimeServices,
     createdAt: row.createdAt,
@@ -1217,13 +1240,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
             remoteProvider: readNonEmptyString(data.remoteProvider),
             remoteWorkspaceRef,
             sharedWorkspaceKey: readNonEmptyString(data.sharedWorkspaceKey),
-            metadata:
-              data.runtimeConfig !== undefined
-                ? mergeProjectWorkspaceRuntimeConfig(
-                    (data.metadata as Record<string, unknown> | null | undefined) ?? null,
-                    data.runtimeConfig ?? null,
-                  )
-                : (data.metadata as Record<string, unknown> | null | undefined) ?? null,
+            metadata: buildWorkspaceMetadata(null, data),
             isPrimary: shouldBePrimary,
           })
           .returning()
@@ -1298,16 +1315,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       if (data.remoteProvider !== undefined) patch.remoteProvider = readNonEmptyString(data.remoteProvider);
       if (data.remoteWorkspaceRef !== undefined) patch.remoteWorkspaceRef = nextRemoteWorkspaceRef;
       if (data.sharedWorkspaceKey !== undefined) patch.sharedWorkspaceKey = readNonEmptyString(data.sharedWorkspaceKey);
-      if (data.metadata !== undefined || data.runtimeConfig !== undefined) {
-        patch.metadata =
-          data.runtimeConfig !== undefined
-            ? mergeProjectWorkspaceRuntimeConfig(
-                data.metadata !== undefined
-                  ? (data.metadata as Record<string, unknown> | null | undefined)
-                  : ((existing.metadata as Record<string, unknown> | null | undefined) ?? null),
-                data.runtimeConfig ?? null,
-              )
-            : data.metadata;
+      if (data.metadata !== undefined || data.runtimeConfig !== undefined || data.branchSync !== undefined) {
+        patch.metadata = buildWorkspaceMetadata((existing.metadata as Record<string, unknown> | null) ?? null, data);
       }
 
       if (["repoUrl", "repoRef", "defaultRef", "sourceType", "remoteProvider", "remoteWorkspaceRef"].some(key =>
