@@ -5,6 +5,7 @@ import type {
   WorkspaceRuntimeService,
 } from "./workspace-runtime.js";
 import type { AgentEnvConfig } from "./secrets.js";
+import type { IssueExecutionPolicy } from "./issue.js";
 
 export interface ProjectGitAuthorization {
   grantId: string | null;
@@ -195,6 +196,8 @@ export interface Project {
   pauseReason: PauseReason | null;
   pausedAt: Date | null;
   executionWorkspacePolicy: ProjectExecutionWorkspacePolicy | null;
+  /** ControleOnline fork (#37): execution policy new tasks get when they bring none; null falls back to the company. */
+  defaultExecutionPolicy?: IssueExecutionPolicy | null;
   workspaceProvider?: ProjectWorkspaceProviderConfiguration;
   codebase: ProjectCodebase;
   workspaces: ProjectWorkspace[];

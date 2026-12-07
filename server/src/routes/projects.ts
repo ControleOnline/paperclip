@@ -39,6 +39,7 @@ import { conflict, forbidden, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { applyDefaultExecutionPolicyToNotStartedIssues, prepareDefaultExecutionPolicy } from "../services/default-execution-policy.js";
 import { ensureProjectAccessMember } from "../services/projects.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
@@ -546,6 +547,12 @@ export function projectRoutes(db: Db) {
     }
     const configurationWarnings = body.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
+    // ControleOnline fork (#37): only the board sets the default execution policy.
+    const defaultPolicyChanged = body.defaultExecutionPolicy !== undefined;
+    if (defaultPolicyChanged) {
+      assertBoard(req);
+      body.defaultExecutionPolicy = await prepareDefaultExecutionPolicy(db, existing.companyId, body.defaultExecutionPolicy);
+    }
     const project = await svc.update(id, body);
     if (!project) {
       res.status(404).json({ error: "Project not found" });
@@ -558,6 +565,10 @@ export function projectRoutes(db: Db) {
         project.env,
       );
     }
+
+    const defaultPolicyAppliedCount = defaultPolicyChanged
+      ? await applyDefaultExecutionPolicyToNotStartedIssues(db, { companyId: project.companyId, projectId: project.id })
+      : undefined;
 
     const actor = getActorInfo(req);
     await logActivity(db, {
@@ -574,10 +585,15 @@ export function projectRoutes(db: Db) {
           body.env && typeof body.env === "object" && !Array.isArray(body.env)
             ? Object.keys(body.env as Record<string, unknown>).sort()
             : undefined,
+        ...(defaultPolicyAppliedCount !== undefined ? { defaultExecutionPolicyAppliedToIssues: defaultPolicyAppliedCount } : {}),
       },
     });
 
-    res.json({ ...project, ...(configurationWarnings.length ? { configurationWarnings } : {}) });
+    res.json({
+      ...project,
+      ...(configurationWarnings.length ? { configurationWarnings } : {}),
+      ...(defaultPolicyAppliedCount !== undefined ? { defaultExecutionPolicyAppliedToIssues: defaultPolicyAppliedCount } : {}),
+    });
   });
 
   router.get("/projects/:id/access-members", async (req, res) => {

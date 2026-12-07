@@ -15,6 +15,8 @@ import { resolveCompanyArchiveDeparture } from "../lib/company-selection";
 import { cloudPortfolioManageUrl } from "../lib/cloudLinks";
 import { navigateTopLevel } from "@/lib/browserNavigation";
 import { companiesApi } from "../api/companies";
+import { agentsApi } from "../api/agents";
+import { defaultReviewerAgentId, withDefaultReviewer } from "../lib/default-execution-policy";
 import { accessApi } from "../api/access";
 import { assetsApi } from "../api/assets";
 import { describeError } from "@/api/errors";
@@ -118,6 +120,23 @@ export function CompanySettings() {
   // keeps the picker on the new owner instead of flashing back to the old one.
   async function saveDefaultDecisionOwner(defaultDecisionOwnerUserId: string | null) {
     const company = await companiesApi.update(selectedCompanyId!, { defaultDecisionOwnerUserId });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    return company;
+  }
+
+  // ControleOnline fork (#37): the reviewer every new task gets by default.
+  const agentsQuery = useQuery({
+    queryKey: queryKeys.agents.list(selectedCompanyId ?? ""),
+    queryFn: () => agentsApi.list(selectedCompanyId!),
+    enabled: !!selectedCompanyId,
+  });
+  const agentOptions = (agentsQuery.data ?? [])
+    .filter((agent) => agent.status !== "terminated")
+    .map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>);
+  async function saveDefaultReviewer(agentId: string | null) {
+    const company = await companiesApi.update(selectedCompanyId!, {
+      defaultExecutionPolicy: withDefaultReviewer(selectedCompany?.defaultExecutionPolicy ?? null, agentId),
+    });
     await queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
     return company;
   }
@@ -432,6 +451,17 @@ export function CompanySettings() {
           membersLoading={membersQuery.isLoading}
           fallbackError="Couldn't save the budget owner."
           save={saveBudgetOwner}
+        />
+        <DecisionOwnerField
+          label="Default reviewer agent"
+          hint="Every new task without its own review stage gets this agent as reviewer, whatever creates it. Saving also applies it to open tasks that have not started. A project can set its own."
+          testId="company-settings-default-reviewer"
+          unsetLabel="No default reviewer"
+          savedUserId={defaultReviewerAgentId(selectedCompany.defaultExecutionPolicy ?? null)}
+          memberOptions={agentOptions}
+          membersLoading={agentsQuery.isLoading}
+          fallbackError="Couldn't save the default reviewer."
+          save={saveDefaultReviewer}
         />
       </div>
 

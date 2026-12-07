@@ -44,6 +44,8 @@ export interface Company {
   budgetOwnerUserId: string | null;
   requireBoardApprovalForNewAgents: boolean;
   interactionResolverGovernance: InteractionResolverGovernance;
+  /** ControleOnline fork (#37): execution policy new tasks get when they bring none and their project has none. */
+  defaultExecutionPolicy?: import("./issue.js").IssueExecutionPolicy | null;
   feedbackDataSharingEnabled: boolean;
   feedbackDataSharingConsentAt: Date | null;
   feedbackDataSharingConsentByUserId: string | null;
