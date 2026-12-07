@@ -403,6 +403,7 @@ export {
   updateProjectWorkspaceSchema,
   projectExecutionWorkspacePolicySchema,
   projectWorkspaceRuntimeConfigSchema,
+  projectWorkspaceBranchSyncSchema,
   type CreateProject,
   type UpdateProject,
   type AddProjectAccessMember,

@@ -10,6 +10,7 @@ import { Separator } from "@/components/ui/separator";
 import { Tabs } from "@/components/ui/tabs";
 import { ChoosePathButton } from "../components/PathInstructionsModal";
 import { MissingPluginTabPlaceholder } from "../components/MissingPluginTabPlaceholder";
+import { ProjectWorkspaceBranchSyncCard } from "../components/ProjectWorkspaceBranchSyncCard";
 import { projectsApi } from "../api/projects";
 import { PageTabBar } from "../components/PageTabBar";
 import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
@@ -712,6 +713,13 @@ export function ProjectWorkspaceDetail() {
             <DetailRow label="Default ref">{workspace.defaultRef ?? "None"}</DetailRow>
             <DetailRow label="Updated">{new Date(workspace.updatedAt).toLocaleString()}</DetailRow>
           </Card>
+
+          <ProjectWorkspaceBranchSyncCard
+            projectId={project.id}
+            workspace={workspace}
+            companyId={lookupCompanyId}
+            onChanged={invalidateProject}
+          />
 
           <Card className="block p-5">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">

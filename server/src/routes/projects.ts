@@ -56,6 +56,8 @@ import { assertCanManageProjectWorkspaceRuntimeServices } from "./workspace-runt
 import { getTelemetryClient } from "../telemetry.js";
 import { appendWithCap } from "../adapters/utils.js";
 import { secretService } from "../services/secrets.js";
+import { syncProjectWorkspaceBranch } from "../services/project-workspace-branch-sync.js";
+import { createGitRemoteAuthProvider } from "../services/git-credentials.js";
 
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 const SHARED_WORKSPACE_STOP_AND_RESTART_ACTIONS = new Set(["stop", "restart"]);
@@ -758,6 +760,54 @@ export function projectRoutes(db: Db) {
       res.json(workspace);
     },
   );
+
+  router.post("/projects/:id/workspaces/:workspaceId/branch-sync", async (req, res) => {
+    const id = req.params.id as string;
+    const workspaceId = req.params.workspaceId as string;
+    const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    if (!existing) return;
+    if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    if (!(await assertProjectWorkspaceWriteAllowed(req, res, existing))) return;
+    const workspace = (await svc.listWorkspaces(id)).find((entry) => entry.id === workspaceId) ?? null;
+    if (!workspace) {
+      res.status(404).json({ error: "Project workspace not found" });
+      return;
+    }
+    if (!workspace.branchSync) {
+      res.status(422).json({ error: "Branch sync is not configured for this workspace" });
+      return;
+    }
+    if (!workspace.cwd) {
+      res.status(422).json({ error: "Branch sync needs a local checkout path" });
+      return;
+    }
+    const state = await syncProjectWorkspaceBranch(db, workspace, {
+      resolveGitAuth: createGitRemoteAuthProvider(db, existing.companyId, {
+        responsibleUserId: req.actor.type === "board" ? req.actor.userId ?? null : null,
+        agentId: req.actor.type === "agent" ? req.actor.agentId ?? null : null,
+      }),
+    });
+
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      action: "project.workspace_branch_synced",
+      entityType: "project",
+      entityId: id,
+      details: {
+        workspaceId,
+        branch: workspace.branchSync.branch,
+        status: state?.status ?? null,
+        headCommit: state?.headCommit ?? null,
+      },
+    });
+
+    const refreshed = (await svc.listWorkspaces(id)).find((entry) => entry.id === workspaceId) ?? workspace;
+    res.json(refreshed);
+  });
 
   async function handleProjectWorkspaceRuntimeCommand(req: Request, res: Response) {
     const id = req.params.id as string;

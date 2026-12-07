@@ -100,6 +100,22 @@ export function registerWorkspaceCommands(program: Command): void {
         }
       }),
   );
+  addCommonClientOptions(
+    projectWorkspace
+      .command("branch-sync")
+      .description("Fetch and fast-forward a project workspace to its configured branch now")
+      .argument("<projectId>", "Project ID")
+      .argument("<workspaceId>", "Workspace ID")
+      .action(async (projectId: string, workspaceId: string, opts: BaseClientOptions) => {
+        try {
+          const ctx = resolveCommandContext(opts);
+          const result = await ctx.api.post(apiPath`/api/projects/${projectId}/workspaces/${workspaceId}/branch-sync`, {});
+          printOutput(result, { json: ctx.json });
+        } catch (err) {
+          handleCommandError(err);
+        }
+      }),
+  );
   addProjectRuntimeAction(projectWorkspace, "runtime-service", "Control a project workspace runtime service", "runtime-services");
   addProjectRuntimeAction(projectWorkspace, "runtime-command", "Run a project workspace runtime command", "runtime-commands");
 }

@@ -46,6 +46,19 @@ export const projectWorkspaceRuntimeConfigSchema = z.object({
   serviceStates: z.record(z.string(), z.enum(["running", "stopped", "manual"])).optional().nullable(),
 }).strict();
 
+/** Branch names git accepts for a fetch refspec; rejects option-like and ref-escaping input. */
+const gitBranchNameSchema = z.string().trim().min(1).max(200).refine(
+  (value) => !value.startsWith("-") && !value.startsWith("/") && !value.endsWith("/") && !value.endsWith(".lock")
+    && !value.includes("..") && !value.includes("@{") && !/[\s~^:?*[\\]/.test(value),
+  { message: "Branch must be a valid git branch name." },
+);
+
+export const projectWorkspaceBranchSyncSchema = z.object({
+  enabled: z.boolean(),
+  branch: gitBranchNameSchema,
+  intervalMinutes: z.number().int().min(0).max(1440).optional(),
+}).strict();
+
 const projectWorkspaceSourceTypeSchema = z.enum(["local_path", "git_repo", "remote_managed", "non_git_path"]);
 const projectWorkspaceVisibilitySchema = z.enum(["default", "advanced"]);
 
@@ -64,6 +77,7 @@ const projectWorkspaceFields = {
   sharedWorkspaceKey: z.string().optional().nullable(),
   metadata: z.record(z.string(), z.unknown()).optional().nullable(),
   runtimeConfig: projectWorkspaceRuntimeConfigSchema.optional().nullable(),
+  branchSync: projectWorkspaceBranchSyncSchema.optional().nullable(),
 };
 
 function validateProjectWorkspace(value: Record<string, unknown>, ctx: z.RefinementCtx) {

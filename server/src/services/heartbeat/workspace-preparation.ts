@@ -49,6 +49,7 @@ import { createHostDuplexObservabilityRecorder } from "../duplex-observability-r
 import { incrementToolRuntimeMetricCounter } from "../tool-runtime-metrics.js";
 import { logger } from "../../middleware/logger.js";
 import { createGitRemoteAuthProvider } from "../git-credentials.js";
+import { syncCompanyProjectWorkspaceBranches } from "../project-workspace-branch-sync.js";
 import { readNativeWorkspaceSyncReference, readNativeWorkspaceSyncLocalCwd } from "../native-runtime/index.js";
 import { parseObject } from "../../adapters/utils.js";
 import { materializeNativeChatTaskRoot } from "../native-runtime/native-chat-workspace.js";
@@ -261,6 +262,15 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     appendRunEvent,
   } = input.services;
   const pluginTaskWorkspace = selectedEnvironmentForConfig?.driver === "plugin" && agent.adapterType === "paperclip_runner";
+  // Shared checkouts that follow a branch (for example a governance repository) are
+  // refreshed when an agent is about to work. The outcome is recorded on each workspace.
+  if (!controllerOnly) {
+    await syncCompanyProjectWorkspaceBranches(db, agent.companyId, {
+      resolveGitAuth: createGitRemoteAuthProvider(db, agent.companyId, {
+        issueId, heartbeatRunId: run.id, agentId: agent.id, responsibleUserId,
+      }),
+    });
+  }
   const restartRecovery = runOptions.nativeRestartRecovery;
   const portablePreparationLeaseId = runOptions.portablePreparationLeaseId ??
     (restartRecovery?.kind === "bootstrap_incomplete" ? restartRecovery.portablePreparationLeaseId : undefined);

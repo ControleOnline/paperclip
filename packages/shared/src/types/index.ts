@@ -417,6 +417,9 @@ export type {
   ProjectManagedByPlugin,
   ProjectVisibility,
   ProjectWorkspace,
+  ProjectWorkspaceBranchSync,
+  ProjectWorkspaceBranchSyncState,
+  ProjectWorkspaceBranchSyncStatus,
   ProjectWorkspaceProviderConfiguration,
 } from "./project.js";
 export type {

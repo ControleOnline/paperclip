@@ -80,6 +80,11 @@ export const projectsApi = {
       projectPath(projectId, companyId, `/workspaces/${encodeURIComponent(workspaceId)}/runtime-commands/${action}`),
       sanitizeWorkspaceRuntimeControlTarget(target),
     ),
+  syncWorkspaceBranch: (projectId: string, workspaceId: string, companyId?: string) =>
+    api.post<ProjectWorkspace>(
+      projectPath(projectId, companyId, `/workspaces/${encodeURIComponent(workspaceId)}/branch-sync`),
+      {},
+    ),
   removeWorkspace: (projectId: string, workspaceId: string, companyId?: string) =>
     api.delete<ProjectWorkspace>(projectPath(projectId, companyId, `/workspaces/${encodeURIComponent(workspaceId)}`)),
   remove: (id: string, companyId?: string) => api.delete<Project>(projectPath(id, companyId)),
