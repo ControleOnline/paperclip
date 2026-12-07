@@ -246,6 +246,8 @@ import {
   type EmbeddedPostgresSupervisor,
   type SupervisedEmbeddedPostgres,
 } from "./embedded-postgres-supervisor.js";
+import { recoverAgentsFromProviderLimitErrors } from "./services/provider-limit-recovery.js";
+const PROVIDER_LIMIT_RECOVERY_INTERVAL_MS = 5 * 60_000;
 
 type BetterAuthSessionUser = {
   id: string;
@@ -1475,6 +1477,21 @@ async function startServerWithDatabaseTeardown(
     }));
   });
   server.on("close", () => { void taskDrainExpiryWork.stop(); });
+  // ControleOnline fork (#43): agents a provider quota or rate limit left in
+  // `error` go back to idle once the limit passed, and their queue resumes.
+  if (heartbeat && config.heartbeatSchedulerEnabled) {
+    const providerLimitHeartbeat = heartbeat;
+    const providerLimitRecovery = setInterval(() => {
+      if (heartbeatSchedulerStopped || isWarmStandby()) return;
+      trackHeartbeatSchedulerWork(recoverAgentsFromProviderLimitErrors(db as any).then(async (recovered) => {
+        if (recovered.length === 0) return;
+        logger.info({ agents: recovered }, "agents recovered from provider limit errors");
+        await providerLimitHeartbeat.resumeQueuedRuns();
+      }).catch((err: unknown) => logger.warn({ err }, "provider limit recovery sweep failed")));
+    }, PROVIDER_LIMIT_RECOVERY_INTERVAL_MS);
+    providerLimitRecovery.unref?.();
+    server.on("close", () => clearInterval(providerLimitRecovery));
+  }
   const runEvidenceMigrationWork = registerRunEvidenceMigrationWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(), { storageProvider: config.storageProvider });
   if (runEvidenceMigrationWork) trackHeartbeatSchedulerWork(runEvidenceMigrationWork.ready);

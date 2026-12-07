@@ -14,6 +14,7 @@ import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { activeIssueLimitAllows, listActiveIssueIdsForAgent, readMaxActiveIssues } from "./active-issue-limit.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
+import { releaseIdleRoutineExecutionSlots } from "./routine-execution-slot.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
@@ -1488,6 +1489,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     async function bindClaimedIssueExecution(tx: Db, ownsIssue: boolean, claimedRun: typeof heartbeatRuns.$inferSelect | null | undefined) {
       if (!claimedRun || !issueId || !ownsIssue) return;
       await notifyStatusCardIssueChange(tx, run.companyId);
+      // ControleOnline fork (#43): free the routine slot from tasks whose run is not executing.
+      const releasedSlots = await releaseIdleRoutineExecutionSlots(tx, { companyId: run.companyId, issueId,
+        claimingRunId: claimedRun.id, isLive: (id) => liveRunExecutions.has(id), isTerminal: isHeartbeatRunTerminalStatus });
+      for (const slot of releasedSlots) {
+        logger.info({ runId: claimedRun.id, issueId, releasedFromIssueId: slot.issueId, heldByRunId: slot.heldByRunId, reason: slot.reason },
+          "released the routine execution slot from a task whose run is not executing");
+      }
       await tx.update(issues).set({
         executionRunId: claimedRun.id,
         executionAgentNameKey: normalizeAgentNameKey(agent.name),
@@ -2677,7 +2685,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             continue;
           }
           if (!isDeferrableClaimRejection(err)) throw err;
-          logger.warn(
+          // ControleOnline fork (#43): warn on the first rejection only; repeats go to debug.
+          (((claimBackoffs.get(queuedRun.id)?.attempts ?? 0) === 0) ? logger.warn : logger.debug).call(logger,
             { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
             "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
           );
