@@ -9,12 +9,46 @@ interface AccessibleResource {
 
 type Ctx = Pick<PluginContext, "secrets" | "state">;
 
-async function resolveSecret(ctx: Ctx, companyId: string, ref: NonNullable<JiraConnectorConfig["apiToken"]>, configPath: string): Promise<string> {
-  try {
-    return await ctx.secrets.resolve(ref, { companyId, configPath });
-  } catch (error) {
-    throw new JiraError("provider_auth", `Paperclip could not resolve the ${configPath} secret: ${error instanceof Error ? error.message : String(error)}`);
+const SECRET_TTL_MS = 5 * 60_000;
+
+/**
+ * Resolved secrets, reused for a few minutes. The host rate-limits secret
+ * resolution, and a burst of issue events (a reconcile, a bulk status change)
+ * would otherwise resolve the same secret once per issue (#61).
+ */
+export class SecretCache {
+  private readonly entries = new Map<string, { value: Promise<string>; expiresAt: number }>();
+
+  constructor(private readonly now: () => number = Date.now, private readonly ttlMs = SECRET_TTL_MS) {}
+
+  resolve(companyId: string, key: string, load: () => Promise<string>): Promise<string> {
+    const cacheKey = `${companyId}|${key}`;
+    const hit = this.entries.get(cacheKey);
+    if (hit && hit.expiresAt > this.now()) return hit.value;
+    const entry = { value: load(), expiresAt: this.now() + this.ttlMs };
+    this.entries.set(cacheKey, entry);
+    entry.value.catch(() => {
+      if (this.entries.get(cacheKey) === entry) this.entries.delete(cacheKey);
+    });
+    return entry.value;
   }
+
+  /** Drops a company's secrets, e.g. after Jira rejected the token. */
+  forget(companyId: string): void {
+    for (const key of [...this.entries.keys()]) if (key.startsWith(`${companyId}|`)) this.entries.delete(key);
+  }
+}
+
+async function resolveSecret(ctx: Ctx, companyId: string, ref: NonNullable<JiraConnectorConfig["apiToken"]>, configPath: string, cache?: SecretCache): Promise<string> {
+  const load = async () => {
+    try {
+      return await ctx.secrets.resolve(ref, { companyId, configPath });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new JiraError(/rate limit/i.test(message) ? "provider_rate_limited" : "provider_auth", `Paperclip could not resolve the ${configPath} secret: ${message}`);
+    }
+  };
+  return cache ? cache.resolve(companyId, `${configPath}:${JSON.stringify(ref)}`, load) : load();
 }
 
 export async function discoverCloudId(fetchImpl: FetchLike, accessToken: string, siteHost: string): Promise<string> {
@@ -45,18 +79,18 @@ export async function discoverCloudId(fetchImpl: FetchLike, accessToken: string,
   return match.id;
 }
 
-export async function createJiraClient(ctx: Ctx, companyId: string, config: JiraConnectorConfig, fetchImpl: FetchLike): Promise<JiraClient> {
+export async function createJiraClient(ctx: Ctx, companyId: string, config: JiraConnectorConfig, fetchImpl: FetchLike, cache?: SecretCache): Promise<JiraClient> {
   const extraFields = [
     ...(config.acceptanceCriteriaField ? [config.acceptanceCriteriaField] : []),
     ...config.routingRules.flatMap((r) => (r.kind === "custom_field" && r.field ? [r.field] : [])),
   ];
   if (config.authMode === "basic") {
     if (!config.apiToken) throw new JiraError("config_invalid", "apiToken is not configured");
-    const token = await resolveSecret(ctx, companyId, config.apiToken, "apiToken");
+    const token = await resolveSecret(ctx, companyId, config.apiToken, "apiToken", cache);
     return new JiraClient(basicEndpoint(config.siteUrl, config.email, token), fetchImpl, extraFields);
   }
   if (!config.oauthAccessToken) throw new JiraError("config_invalid", "oauthAccessToken is not configured");
-  const token = await resolveSecret(ctx, companyId, config.oauthAccessToken, "oauthAccessToken");
+  const token = await resolveSecret(ctx, companyId, config.oauthAccessToken, "oauthAccessToken", cache);
   const stateKey = { scopeKind: "company" as const, scopeId: companyId, namespace: "jira", stateKey: `cloud-id:${config.siteHost}` };
   let cloudId = config.cloudId;
   if (!cloudId) {
