@@ -70,15 +70,12 @@ describe("agent-ref fields", () => {
   }
 
   async function openSelect() {
-    const trigger = container.querySelector<HTMLElement>('[role="combobox"]');
+    const trigger = container.querySelector<HTMLButtonElement>('[data-testid="config-ref-agent"]');
     expect(trigger).not.toBeNull();
-    await act(async () => {
-      trigger!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
-      trigger!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
+    await act(async () => trigger!.click());
   }
 
-  const options = () => Array.from(document.querySelectorAll('[role="option"]'));
+  const options = () => Array.from(document.querySelectorAll("[data-mobile-entity-picker-list] button"));
 
   it("lists the company's agents, without terminated ones, and stores the picked agent ID", async () => {
     const onChange = vi.fn();
@@ -95,7 +92,7 @@ describe("agent-ref fields", () => {
 
   it("shows a legacy name value as the matching agent", async () => {
     const root = await render({ deliveryAgent: "Developer" });
-    expect(container.querySelector('[role="combobox"]')?.textContent).toContain("Developer");
+    expect(container.querySelector('[data-testid="config-ref-agent"]')?.textContent).toContain("Developer");
     await act(async () => root.unmount());
   });
 });

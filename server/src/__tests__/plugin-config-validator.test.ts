@@ -110,3 +110,37 @@ describe("validateInstanceConfig agent-ref fields", () => {
     expect(validateInstanceConfig({ routing: { deliveryAgent: 5 } }, agentSchema).valid).toBe(false);
   });
 });
+
+describe("validateInstanceConfig — x-paperclip UI keywords", () => {
+  const annotated = {
+    type: "object",
+    "x-paperclip-sections": [{ id: "connection", title: "Connection" }],
+    "x-paperclip-summary": ["{owner}"],
+    properties: {
+      authMode: { type: "string", enum: ["token", "connection"], "x-paperclip-section": "connection" },
+      connectionId: {
+        type: "string",
+        "x-paperclip-widget": "connection-picker",
+        "x-paperclip-show-when": { field: "authMode", equals: "connection" },
+      },
+      "x-custom-header": { type: "string" },
+      routing: {
+        type: "object",
+        "x-paperclip-flat": true,
+        properties: {
+          defaultAgentId: { type: "string", "x-paperclip-deprecated": { replacedBy: "deliveryAgent" } },
+          rules: {
+            type: "array",
+            "x-paperclip-item-title": "{kind}",
+            items: { type: "object", "x-paperclip-layout": "row", properties: { kind: { type: "string" } } },
+          },
+        },
+      },
+    },
+  } as unknown as JsonSchema;
+
+  it("accepts the annotations in strict mode and still validates the values", () => {
+    expect(validateInstanceConfig({ authMode: "token", routing: { rules: [{ kind: "label" }] } }, annotated)).toEqual({ valid: true });
+    expect(validateInstanceConfig({ authMode: "other" }, annotated).valid).toBe(false);
+  });
+});

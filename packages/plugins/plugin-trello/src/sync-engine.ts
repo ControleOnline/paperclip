@@ -329,7 +329,7 @@ export class SyncEngine {
 
   async importCard(card: ExternalCard): Promise<ApplyOutcome> {
     const route = resolveRoute(card, this.deps.config, await this.agentList());
-    if (!route.agentId) throw new TrelloError("config_invalid", `no routing target for ${card.cardKey}; configure routing.triageAgentId`);
+    if (!route.agentId) throw new TrelloError("config_invalid", `no routing target for ${card.cardKey}; configure routing.deliveryAgent`);
     const comments = await this.cardComments(card);
     const existing = await this.findExistingIssue(card);
     const issue = existing ?? await this.deps.ctx.issues.create({

@@ -25,7 +25,8 @@ describe("manifest and config", () => {
     const parsed = parseConfig({ enabled: true, owner: "acme", repositories: ["app", "acme/api", "evil/x", "a/b/c"], routing: {} });
     expect(parsed.config.repositories).toEqual(["acme/app", "acme/api"]);
     expect(parsed.errors.join(" ")).toContain("token");
-    expect(parsed.errors.join(" ")).toContain("triageAgentId");
+    // The delivery agent (default: Developer) is enough; the legacy triage agent is optional.
+    expect(parsed.errors.join(" ")).not.toContain("triageAgentId");
     const ghes = parseConfig({ apiBaseUrl: "https://git.example.com/api/v3" });
     expect(ghes.config.webBaseUrl).toBe("https://git.example.com");
     expect(parseConfig({ enabled: true, owner: "acme", authMode: "connection", routing: { triageAgentId: "a" } }).errors.join(" ")).toContain("connectionId");
