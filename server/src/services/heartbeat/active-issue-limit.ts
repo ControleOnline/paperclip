@@ -1,5 +1,5 @@
 import { agents, issues, type Db } from "@paperclipai/db";
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { asNumber, parseObject } from "../../adapters/utils.js";
 
 export function readMaxActiveIssues(runtimeConfig: unknown): number | null {
@@ -10,8 +10,17 @@ export function readMaxActiveIssues(runtimeConfig: unknown): number | null {
   return Number.isFinite(parsed) && parsed >= 1 ? parsed : null;
 }
 
+/**
+ * An issue is active while it is in_progress AND the agent still has a run for it
+ * (queued, running or waiting to retry). An in_progress issue with no run left is
+ * waiting (on delegated work, a routine fire or a person) and must not hold the
+ * agent's other queued work forever (#60).
+ */
 export async function listActiveIssueIdsForAgent(db: Db, agentId: string, exceptIssueId?: string): Promise<Set<string>> {
-  const conditions = [eq(issues.assigneeAgentId, agentId), eq(issues.status, "in_progress")];
+  const conditions = [eq(issues.assigneeAgentId, agentId), eq(issues.status, "in_progress"),
+    sql`exists (select 1 from heartbeat_runs pending where pending.company_id = ${issues.companyId}
+      and pending.agent_id = ${agentId} and pending.status in ('queued', 'running', 'scheduled_retry')
+      and pending.context_snapshot->>'issueId' = ${issues.id}::text)`];
   if (exceptIssueId) conditions.push(ne(issues.id, exceptIssueId));
   const rows = await db.select({ id: issues.id }).from(issues).where(and(...conditions));
   return new Set(rows.map((row) => row.id));

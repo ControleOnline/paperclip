@@ -118,17 +118,15 @@ describeEmbeddedPostgres("heartbeat maxActiveIssues (ControleOnline #17)", () =>
     await expect(service.update(otherIssueId, { status: "in_progress", actorAgentId: agentId }))
       .rejects.toMatchObject({ status: 409 });
 
-    // The current run ends with its task still active: no other task starts.
+    // The current run ends with its task still in_progress but no run left for it
+    // (it waits on delegated work, for example). That task must not hold the
+    // agent's other queued work forever (#60): the next task starts.
     releaseRuns();
     await expect.poll(async () => (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, running!.id), eq(heartbeatRuns.status, "succeeded")))).length, { timeout: 30_000, interval: 100 }).toBe(1);
     runsReleased = new Promise<void>((resolve) => { releaseRuns = resolve; });
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
-    // Only follow-up work on the active task may run (for example a disposition repair); other tasks stay queued.
-    const startedIssues = (await started()).map((row) => String((row.issueId as Record<string, unknown>).issueId));
-    expect(startedIssues.filter((id) => id !== activeIssueId)).toEqual([]);
-    const inProgress = await db.select({ id: issues.id }).from(issues)
-      .where(and(eq(issues.assigneeAgentId, agentId), eq(issues.status, "in_progress")));
-    expect(inProgress.map((row) => row.id)).toEqual([activeIssueId]);
+    await heartbeat.resumeQueuedRuns();
+    await expect.poll(async () => (await started()).map((row) => String((row.issueId as Record<string, unknown>).issueId))
+      .filter((id) => id !== activeIssueId).length, { timeout: 30_000, interval: 200 }).toBe(1);
   }, 120_000);
 });
