@@ -14,7 +14,7 @@ import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { activeIssueLimitAllows, listActiveIssueIdsForAgent, readMaxActiveIssues } from "./active-issue-limit.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
-import { releaseIdleRoutineExecutionSlots } from "./routine-execution-slot.js";
+import { readRoutineSlotHolderKey, recoverRoutineSlotConflict, releaseIdleRoutineExecutionSlots, ROUTINE_SLOT_HELD_CODE } from "./routine-execution-slot.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
@@ -392,6 +392,9 @@ const QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS = 24;
 const QUEUED_RUN_CLAIM_BACKOFF_BASE_MS = 5_000;
 const QUEUED_RUN_CLAIM_BACKOFF_MAX_MS = 60_000;
 const QUEUED_PERSON_RUN_CLAIM_BACKOFF_MS = 2_000;
+// ControleOnline fork (#43): a claim refused because the routine's slot is
+// held backs off exponentially, even on recovery passes that retry refusals.
+const ROUTINE_SLOT_CLAIM_BACKOFF_MAX_MS = 5 * 60_000;
 function dailyLimitConversationRefusal(cap: { reason: string; observed: number; limit: number }) {
   // No receipt is written, so the person's message stays owed in the outbox
   // until the limit resets (agent-conversations.ts conversationDeliveryHold).
@@ -1510,7 +1513,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // example a failed run that waits for its scheduled resume. Roll back
         // this claim and keep the run queued until that slot is released.
         if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
-          throw conflict("Another execution for this routine is already in progress");
+          throw conflict("Another execution for this routine is already in progress", { code: ROUTINE_SLOT_HELD_CODE, issueId });
         }
         throw error;
       });
@@ -2490,11 +2493,65 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   const claimBackoffs = new Map<string, { agentId: string; issueId: string | null; attempts: number; until: number;
-    taskStamp: string | null }>();
+    taskStamp: string | null; routineSlot?: { issueId: string; holderKey: string } }>();
 
   function claimBackedOff(runId: string, now: Date, taskStamp: string | null) {
     const backoff = claimBackoffs.get(runId);
     return Boolean(backoff && backoff.until > now.getTime() && backoff.taskStamp === taskStamp);
+  }
+
+  // A recovery pass retries refused claims, but not one waiting on a held
+  // routine slot (#43): it waits for its backoff, or until the slot's holders change.
+  async function routineSlotBackedOff(run: QueuedRunCandidate, now: Date) {
+    const backoff = claimBackoffs.get(run.id);
+    if (!backoff?.routineSlot || backoff.until <= now.getTime()) return false;
+    const holderKey = await readRoutineSlotHolderKey(db, run.companyId, backoff.routineSlot.issueId).catch(() => null);
+    if (holderKey === backoff.routineSlot.holderKey) return true;
+    backoff.until = 0;
+    return false;
+  }
+
+  function backOffRoutineSlotClaim(run: QueuedRunCandidate, taskStamp: string | null, issueId: string, holderKey: string) {
+    const attempts = (claimBackoffs.get(run.id)?.attempts ?? 0) + 1;
+    const delayMs = Math.min(QUEUED_RUN_CLAIM_BACKOFF_BASE_MS * 2 ** (attempts - 1), ROUTINE_SLOT_CLAIM_BACKOFF_MAX_MS);
+    claimBackoffs.set(run.id, { agentId: run.agentId, issueId: readNonEmptyString(parseObject(run.contextSnapshot).issueId),
+      attempts, until: Date.now() + delayMs, taskStamp, routineSlot: { issueId, holderKey } });
+  }
+
+  function isRoutineSlotConflict(err: HttpError): boolean {
+    return err.status === 409 && (err.details as { code?: unknown } | undefined)?.code === ROUTINE_SLOT_HELD_CODE;
+  }
+
+  /**
+   * ControleOnline fork (#43): settle a claim refused by a held routine slot.
+   * Returns true when the run is cancelled (its routine is archived or gone).
+   */
+  async function settleRoutineSlotConflict(run: typeof heartbeatRuns.$inferSelect, candidate: QueuedRunCandidate,
+    err: HttpError, taskStamp: string | null,
+    rejected: Array<{ run: typeof heartbeatRuns.$inferSelect; err: HttpError }>): Promise<boolean> {
+    const issueId = readNonEmptyString((err.details as { issueId?: unknown } | undefined)?.issueId)
+      ?? readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+    if (!issueId) return false;
+    const recovery = await recoverRoutineSlotConflict(db, { companyId: run.companyId, issueId, claimingRunId: run.id,
+      isLive: (id) => liveRunExecutions.has(id), isTerminal: isHeartbeatRunTerminalStatus })
+      .catch((recoveryErr: unknown) => {
+        logger.warn({ err: recoveryErr, runId: run.id }, "could not recover the routine execution slot; the claim backs off");
+        return { action: "wait" as const, holderKey: "" };
+      });
+    if (recovery.action === "cancel") {
+      rejected.push({ run, err: conflict(recovery.reason) });
+      return true;
+    }
+    if (recovery.action === "released") {
+      for (const slot of recovery.released) {
+        logger.info({ runId: run.id, issueId, releasedFromIssueId: slot.issueId, heldByRunId: slot.heldByRunId, reason: slot.reason },
+          "released an orphaned routine execution slot after a refused claim");
+      }
+      claimBackoffs.delete(run.id);
+      return false;
+    }
+    backOffRoutineSlotClaim(candidate, taskStamp, issueId, recovery.holderKey);
+    return false;
   }
 
   function backOffClaim(run: QueuedRunCandidate, personRun: boolean, taskStamp: string | null) {
@@ -2661,7 +2718,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       for (let candidate = dispatcher.next(); candidate; candidate = dispatcher.next()) {
         if (claimedRuns.length >= availableSlots || slots.full || isRunAdmissionClosed() || signal.aborted) break;
         const taskStamp = queuedRunTaskStamp(candidate, issueById);
-        if (triedRunIds.has(candidate.id) || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
+        if (triedRunIds.has(candidate.id) || await routineSlotBackedOff(candidate, new Date())
+          || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
         const candidateIssueId = readNonEmptyString(parseObject(candidate.contextSnapshot).issueId);
         if (!activeIssueLimitAllows(maxActiveIssues, activeIssueIds, candidateIssueId)) continue;
         if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
@@ -2689,6 +2747,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             continue;
           }
           if (!isDeferrableClaimRejection(err)) throw err;
+          if (isRoutineSlotConflict(err)) {
+            const firstRefusal = (claimBackoffs.get(queuedRun.id)?.attempts ?? 0) === 0;
+            (firstRefusal ? logger.warn : logger.debug).call(logger,
+              { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
+              "queued heartbeat run claim was refused: the routine execution slot is held");
+            await settleRoutineSlotConflict(queuedRun, candidate, err, taskStamp, rejectedClaims);
+            continue;
+          }
           // ControleOnline fork (#43): warn on the first rejection only; repeats go to debug.
           (((claimBackoffs.get(queuedRun.id)?.attempts ?? 0) === 0) ? logger.warn : logger.debug).call(logger,
             { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },

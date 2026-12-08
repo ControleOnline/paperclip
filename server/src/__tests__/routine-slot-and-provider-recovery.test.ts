@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb, heartbeatRuns, issues, routines } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => ({ track: vi.fn() }) }));
 
-import { releaseIdleRoutineExecutionSlots } from "../services/heartbeat/routine-execution-slot.ts";
+import { readRoutineSlotHolderKey, recoverRoutineSlotConflict, releaseIdleRoutineExecutionSlots } from "../services/heartbeat/routine-execution-slot.ts";
 import { recoverAgentsFromProviderLimitErrors } from "../services/provider-limit-recovery.ts";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -28,6 +28,7 @@ describeEmbeddedPostgres("routine execution slot and provider limit recovery (Co
     await db.delete(heartbeatRuns);
     await db.delete(activityLog);
     await db.delete(issues);
+    await db.delete(routines);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -95,6 +96,38 @@ describeEmbeddedPostgres("routine execution slot and provider limit recovery (Co
     const queuedLive = await run("queued");
     await db.update(issues).set({ executionRunId: queuedLive }).where(eq(issues.id, endedHolder));
     expect(await release(claiming, randomUUID(), [queuedLive])).toEqual([]);
+  });
+
+  it("cancels for an archived routine, releases an orphaned slot, and otherwise waits on the holders (#43)", async () => {
+    await seed();
+    const [routine] = await db.insert(routines).values({ companyId, title: "Tutorial", status: "active" }).returning();
+    const routineIssueFor = async (status: string) => {
+      const id = randomUUID();
+      await db.insert(issues).values({ id, companyId, title: status, status, assigneeAgentId: agentId,
+        originKind: "routine_execution", originId: routine!.id, originFingerprint: "fp" });
+      return id;
+    };
+    const recover = (issueId: string) => recoverRoutineSlotConflict(db, {
+      companyId, issueId, claimingRunId: randomUUID(), isLive: () => false, isTerminal: (status) => TERMINAL.has(status ?? ""),
+    });
+    const holder = await routineIssueFor("in_progress");
+    const holderRun = await run("running", { startedAt: new Date() });
+    await db.update(issues).set({ executionRunId: holderRun }).where(eq(issues.id, holder));
+    const claiming = await routineIssueFor("todo");
+
+    const waiting = await recover(claiming);
+    expect(waiting).toEqual({ action: "wait", holderKey: `${holder}:${holderRun}:running` });
+    expect(await readRoutineSlotHolderKey(db, companyId, claiming)).toBe(waiting.action === "wait" ? waiting.holderKey : "");
+
+    const neverStarted = await run("queued");
+    await db.update(issues).set({ executionRunId: neverStarted }).where(eq(issues.id, holder));
+    expect(await recover(claiming)).toEqual({ action: "released",
+      released: [{ issueId: holder, heldByRunId: neverStarted, reason: "run_never_started" }] });
+    expect(await readRoutineSlotHolderKey(db, companyId, claiming)).toBe("");
+
+    await db.update(issues).set({ executionRunId: holderRun }).where(eq(issues.id, holder));
+    await db.update(routines).set({ status: "archived" }).where(eq(routines.id, routine!.id));
+    expect(await recover(claiming)).toEqual({ action: "cancel", reason: "its routine is archived" });
   });
 
   it("returns an agent left in error by a quota to idle once the limit passed, and leaves other errors", async () => {
