@@ -47,6 +47,23 @@ describe("write-back policy", () => {
     expect((await env.issues())[0]!.status).toBe("in_review");
   });
 
+  it("never transitions a task out of a protected status, read live right before the transition (#62)", async () => {
+    const { env, issue } = await imported({ syncMode: "bidirectional", writeBack: {
+      protectedStatuses: ["Testing", STATUSES.review.id],
+      transitions: [{ paperclipStatus: "in_progress", transition: "21" }, { paperclipStatus: "in_review", transition: "31" }],
+    } });
+    // Approved in Jira after the last sync: the cache still shows the old status.
+    env.fake.setStatus("10001", STATUSES.review);
+    await env.updateIssue(issue.id, { status: "in_progress" });
+    await env.updateIssue(issue.id, { status: "in_review" });
+    expect(env.fake.transitionsApplied).toEqual([]);
+
+    // A status outside the list is still projected.
+    env.fake.setStatus("10001", STATUSES.selected);
+    await env.updateIssue(issue.id, { status: "in_progress" });
+    expect(env.fake.transitionsApplied).toEqual([{ issueId: "10001", transitionId: "21" }]);
+  });
+
   it("keeps Jira closure to Jira users unless allowPaperclipClosure is on", async () => {
     const { env, issue } = await imported({ syncMode: "bidirectional" });
     await env.updateIssue(issue.id, { status: "done" });

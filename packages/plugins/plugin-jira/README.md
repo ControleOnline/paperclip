@@ -60,6 +60,7 @@ Main fields:
 | `reopenOnExternalComment` | `true` by default: a new human comment reopens an issue that is `in_review` or `done` (to `todo`) and wakes the assignee |
 | `writeBack.transitions` | `in_review → Testing`, `done → 41` (transition id, transition name, or target status) |
 | `writeBack.allowPaperclipClosure` | `false` by default: `done` posts a comment only |
+| `writeBack.protectedStatuses` | Jira statuses (name or ID) never transitioned out of, checked against the live status right before each transition; the skip is logged. Empty by default |
 | `paperclipBaseUrl` | needed for backlinks |
 | `webhookSecret` | optional; verifies `X-Hub-Signature` |
 

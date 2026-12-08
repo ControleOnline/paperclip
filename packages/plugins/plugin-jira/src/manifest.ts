@@ -155,6 +155,12 @@ const manifest: PaperclipPluginManifestV1 = {
           postResultComment: { type: "boolean", default: true },
           projectStatus: { type: "boolean", default: true },
           allowPaperclipClosure: { type: "boolean", default: false },
+          protectedStatuses: {
+            type: "array",
+            title: "Protected statuses",
+            items: { type: "string" },
+            description: "Jira statuses (name or ID) the connector never moves a task out of, such as approved ones. Checked against the task's current Jira status right before each transition; a protected task is left as is and the skip is logged.",
+          },
           transitions: {
             type: "array",
             title: "Paperclip status to Jira transition",
