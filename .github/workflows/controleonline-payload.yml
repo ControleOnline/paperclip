@@ -60,9 +60,9 @@ jobs:
           dir=$(find "$root" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | head -1)
           cd src
           corepack enable
-          pnpm install --frozen-lockfile --filter @paperclipai/plugin-jira... --filter @paperclipai/plugin-github-issues...
+          pnpm install --frozen-lockfile --filter @paperclipai/plugin-jira... --filter @paperclipai/plugin-github-issues... --filter @paperclipai/plugin-trello...
           mkdir -p "$dir/fork-plugins"
-          for p in plugin-jira plugin-github-issues; do
+          for p in plugin-jira plugin-github-issues plugin-trello; do
             pnpm --filter "@paperclipai/$p" build
             mkdir -p "$dir/fork-plugins/$p"
             cp -r "packages/plugins/$p/package.json" "packages/plugins/$p/dist" "$dir/fork-plugins/$p/"
