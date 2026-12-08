@@ -24,6 +24,8 @@ const MAX_WAIT_MS = 24 * 60 * 60_000;
 
 const QUOTA_RE =
   /exceeded your current quota|exhausted your (?:daily )?quota|quota (?:has been )?(?:exceeded|exhausted)|daily quota|RESOURCE_EXHAUSTED|insufficient[_\s](?:quota|credits?|balance)|out of credits|credit balance is too low|usage limit|free[\s_-]?tier|payment required|\b402\b/i;
+/** A daily allowance. Google adds a seconds-long retry hint even to these (#15). */
+const DAILY_QUOTA_RE = /daily quota|per[s-]?day|rpd/i;
 const RATE_LIMIT_RE =
   /\b429\b|rate[\s_-]?limit(?:ed)?|too many requests|requests? per (?:minute|min|day)|tokens? per (?:minute|min)|\b(?:rpm|tpm|rpd)\b/i;
 
@@ -69,7 +71,8 @@ export function classifyProviderLimitFailure(input: {
   fallbackWaitMs?: number | null;
 }): ProviderLimitFailure | null {
   const message = input.errorMessage ?? "";
-  const quota = QUOTA_RE.test(message) || input.errorCode === "provider_quota" || input.errorFamily === "provider_quota";
+  const daily = DAILY_QUOTA_RE.test(message);
+  const quota = daily || QUOTA_RE.test(message) || input.errorCode === "provider_quota" || input.errorFamily === "provider_quota";
   const rateLimited = RATE_LIMIT_RE.test(message);
   if (!quota && !rateLimited) return null;
   const now = input.now.getTime();
@@ -79,7 +82,9 @@ export function classifyProviderLimitFailure(input: {
   const stated = input.retryNotBefore ? Date.parse(input.retryNotBefore) : Number.NaN;
   // The adapter's own reset time is authoritative.
   if (Number.isFinite(stated) && stated > now) return { kind, retryAt: new Date(stated), reported: true };
-  const delay = parseProviderRetryDelayMs(message);
+  const statedDelay = parseProviderRetryDelayMs(message);
+  // A daily quota does not come back in seconds: such a hint is not its reset.
+  const delay = daily && statedDelay !== null && statedDelay <= 5 * 60_000 ? null : statedDelay;
   if (delay !== null) return { kind: delay <= 5 * 60_000 ? "rate_limit" : kind, retryAt: cap(now + delay), reported: true };
   const clock = parseProviderQuotaClockReset(message, input.now);
   if (clock && clock.getTime() > now) return { kind, retryAt: cap(clock.getTime()), reported: true };
