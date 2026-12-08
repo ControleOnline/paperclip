@@ -53,3 +53,25 @@ describe("issue link and status routing (#69)", () => {
     expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-dev");
   });
 });
+
+describe("external link backfill (#69)", () => {
+  it("links issues imported before the field, closed ones and link-less ones included, once", async () => {
+    const env = await createEnv();
+    env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "bug"] });
+    env.fake.addIssue({ number: 2, title: "Other", labels: ["paperclip", "bug"] });
+    await env.sync();
+    const imported = await env.issues();
+    const orphan = await env.harness.ctx.issues.create({
+      companyId: COMPANY, title: `[${REPO}#9] Old`, status: "done",
+      originKind: imported[0]!.originKind as never, originId: "github:github.com:999",
+    });
+    for (const issue of imported) await env.harness.ctx.issues.update(issue.id, { status: "done", externalUrl: null }, COMPANY);
+    await env.harness.ctx.state.delete({ scopeKind: "company", scopeId: COMPANY, namespace: "github-issues", stateKey: "external-url-backfill:v1:github.com" });
+    await env.sync();
+    const after = await env.issues();
+    expect(after.filter((i) => i.id !== orphan.id).map((i) => i.externalUrl).sort()).toEqual([
+      `https://github.com/${REPO}/issues/1`, `https://github.com/${REPO}/issues/2`,
+    ]);
+    expect(after.find((i) => i.id === orphan.id)!.externalUrl).toBe(`https://github.com/${REPO}/issues/9`);
+  });
+});

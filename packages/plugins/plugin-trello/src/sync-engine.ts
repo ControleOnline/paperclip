@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import { connectorInstanceId, type TrelloConnectorConfig } from "./config.js";
-import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
+import { HealthStore, LinkStore, STATE_NAMESPACE, recordError, transitionLink } from "./link-store.js";
 import { ListIndex, listMatches, normalizeCard, normalizeComment } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
 import { isAgentUnavailable, resolveDeliveryAgent, resolveReviewer, resolveRoute, type RoutableAgent, type RoutingDecision } from "./routing.js";
@@ -178,7 +178,62 @@ export class SyncEngine {
     return hash(JSON.stringify([card.title, card.description, attachments]));
   }
 
+  /**
+   * #69: every issue this connector ever imported links to its task in Trello,
+   * finished ones included. Runs once per company (a state flag), on the first
+   * sync after the field shipped, inside the sync's engine: one secret
+   * resolution and no Trello API calls. The link store gives the URL; an issue
+   * with no link left falls back to what the import recorded (origin or title).
+   * Only missing or stale links are written, so a rerun changes nothing.
+   */
+  async backfillExternalUrls(): Promise<number> {
+    const flag = { scopeKind: "company" as const, scopeId: this.deps.companyId, namespace: STATE_NAMESPACE, stateKey: `external-url-backfill:v1:trello` };
+    if (await this.deps.ctx.state.get(flag)) return 0;
+    const byIssue = new Map<string, string>();
+    for (let offset = 0, page = 0; page < 100; page += 1, offset += 1000) {
+      const links = await this.links.list(1000, offset);
+      if (links.length === 0) break;
+      for (const link of links) if (link.issueId && link.cardUrl) byIssue.set(link.issueId, link.cardUrl);
+    }
+    let updated = 0;
+    const seen = new Set<string>();
+    const apply = async (issue: Issue) => {
+      seen.add(issue.id);
+      const linked = byIssue.get(issue.id) ?? null;
+      const url = linked ?? (issue.externalUrl ? null : this.externalUrlFromOrigin(issue));
+      if (!url || issue.externalUrl === url) return;
+      await this.updateIssue(issue.id, { externalUrl: url });
+      updated += 1;
+    };
+    const PAGE = 500;
+    for (let offset = 0; ; offset += PAGE) {
+      const issues = await this.deps.ctx.issues.list({ companyId: this.deps.companyId, originKind: this.originKind, limit: PAGE, offset });
+      for (const issue of issues) await apply(issue);
+      if (issues.length < PAGE) break;
+    }
+    // Linked to an issue the connector did not create (matched on import).
+    for (const issueId of byIssue.keys()) {
+      if (seen.has(issueId)) continue;
+      const issue = await this.deps.ctx.issues.get(issueId, this.deps.companyId);
+      if (issue) await apply(issue);
+    }
+    await this.deps.ctx.state.set(flag, this.nowIso());
+    return updated;
+  }
+
+  private externalUrlFromOrigin(issue: Issue): string | null {
+    const prefix = "trello:";
+    const cardId = issue.originId?.startsWith(prefix) ? issue.originId.slice(prefix.length) : "";
+    return /^[A-Za-z0-9]+$/.test(cardId) ? `https://trello.com/c/${cardId}` : null;
+  }
+
   async poll(full: boolean): Promise<PollStats> {
+    try {
+      const backfilled = await this.backfillExternalUrls();
+      if (backfilled > 0) this.deps.ctx.logger.info("external links backfilled", { companyId: this.deps.companyId, issues: backfilled });
+    } catch (error) {
+      this.health.warnings.push(`external link backfill failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
     const stats: PollStats = { created: 0, updated: 0, reconciled: 0, errors: 0 };
     const startedAt = this.deps.now();
     const board = this.deps.config.board;

@@ -234,7 +234,62 @@ export class SyncEngine {
     return hash(JSON.stringify([task.title, task.description]));
   }
 
+  /**
+   * #69: every issue this connector ever imported links to its task in GitHub,
+   * finished ones included. Runs once per company (a state flag), on the first
+   * sync after the field shipped, inside the sync's engine: one secret
+   * resolution and no GitHub API calls. The link store gives the URL; an issue
+   * with no link left falls back to what the import recorded (origin or title).
+   * Only missing or stale links are written, so a rerun changes nothing.
+   */
+  async backfillExternalUrls(): Promise<number> {
+    const flag = { scopeKind: "company" as const, scopeId: this.deps.companyId, namespace: "github-issues", stateKey: `external-url-backfill:v1:${this.deps.config.host}` };
+    if (await this.deps.ctx.state.get(flag)) return 0;
+    const byIssue = new Map<string, string>();
+    for (let offset = 0, page = 0; page < 100; page += 1, offset += 1000) {
+      const links = await this.links.list(1000, offset);
+      if (links.length === 0) break;
+      for (const link of links) if (link.issueId && link.externalUrl) byIssue.set(link.issueId, link.externalUrl);
+    }
+    let updated = 0;
+    const seen = new Set<string>();
+    const apply = async (issue: Issue) => {
+      seen.add(issue.id);
+      const linked = byIssue.get(issue.id) ?? null;
+      const url = linked ?? (issue.externalUrl ? null : this.externalUrlFromOrigin(issue));
+      if (!url || issue.externalUrl === url) return;
+      await this.updateIssue(issue.id, { externalUrl: url });
+      updated += 1;
+    };
+    const PAGE = 500;
+    for (let offset = 0; ; offset += PAGE) {
+      const issues = await this.deps.ctx.issues.list({ companyId: this.deps.companyId, originKind: this.originKind, limit: PAGE, offset });
+      for (const issue of issues) await apply(issue);
+      if (issues.length < PAGE) break;
+    }
+    // Linked to an issue the connector did not create (matched on import).
+    for (const issueId of byIssue.keys()) {
+      if (seen.has(issueId)) continue;
+      const issue = await this.deps.ctx.issues.get(issueId, this.deps.companyId);
+      if (issue) await apply(issue);
+    }
+    await this.deps.ctx.state.set(flag, this.nowIso());
+    return updated;
+  }
+
+  private externalUrlFromOrigin(issue: Issue): string | null {
+    // The import titles the issue "[owner/repo#123] title".
+    const match = /^\[([^/\s\]]+)\/([^#\s\]]+)#(\d+)\]/.exec(issue.title ?? "");
+    return match ? `${this.deps.config.webBaseUrl.replace(/\/+$/, "")}/${match[1]}/${match[2]}/issues/${match[3]}` : null;
+  }
+
   async poll(full: boolean): Promise<{ created: number; updated: number; reconciled: number; errors: number }> {
+    try {
+      const backfilled = await this.backfillExternalUrls();
+      if (backfilled > 0) this.deps.ctx.logger.info("external links backfilled", { companyId: this.deps.companyId, issues: backfilled });
+    } catch (error) {
+      this.health.warnings.push(`external link backfill failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
     const stats = { created: 0, updated: 0, reconciled: 0, errors: 0 };
     const startedAt = this.deps.now();
     if (!inboundAllowed(this.deps.config)) {
