@@ -21,8 +21,6 @@ import {
 } from "@paperclipai/adapter-utils/execution-target";
 import {
   detectClaudeLoginRequired,
-  isClaudeProviderQuotaError,
-  isClaudeTransientUpstreamError,
   parseClaudeStreamJson,
 } from "./parse.js";
 import {
@@ -36,7 +34,7 @@ import { isBedrockModelId } from "./models.js";
 import { buildClaudeProbePermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
 import { prepareSandboxClaudeProbeRuntime } from "./claude-config.js";
 import { resolveClaudeModel, SANDBOX_INSTALL_COMMAND } from "../index.js";
-import { resolveClaudeExecutionEngineForRun, testClaudeAcpEnvironment } from "./acp.js";
+import { buildClaudeProbeLimitCheck, resolveClaudeExecutionEngineForRun, testClaudeAcpEnvironment } from "./acp.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./auth-check.js";
 import {
   buildAdapterTestTargetCheck,
@@ -63,6 +61,32 @@ function localExecutablesMatch(
   return trustedCommand === runtimeCommand;
 }
 
+const ACP_PROBE_INCONCLUSIVE = "claude_acp_login_probe_unavailable";
+const PROBE_LIMIT_RE = /_hello_probe_(usage_limited|transient_upstream)$/;
+
+/**
+ * ControleOnline fork (#75): when the ACP login probe could not conclude, run
+ * the CLI probe as a diagnostic. If it shows a usage (or transient upstream)
+ * limit, that check joins the ACP result, so verification waits for the limit
+ * instead of counting a failed test. Nothing else from the CLI run is kept.
+ */
+async function withCliLimitDiagnostic(
+  ctx: AdapterEnvironmentTestContext,
+  acp: AdapterEnvironmentTestResult,
+): Promise<AdapterEnvironmentTestResult> {
+  if (!acp.checks.some((check) => check.code === ACP_PROBE_INCONCLUSIVE)) return acp;
+  if (acp.checks.some((check) => PROBE_LIMIT_RE.test(check.code))) return acp;
+  let cli: AdapterEnvironmentTestResult;
+  try {
+    cli = await testEnvironment({ ...ctx, config: { ...parseObject(ctx.config), engine: "cli" } });
+  } catch {
+    return acp;
+  }
+  const limits = cli.checks.filter((check) => PROBE_LIMIT_RE.test(check.code));
+  if (limits.length === 0) return acp;
+  return { ...acp, checks: [...acp.checks, ...limits] };
+}
+
 export async function testEnvironment(
   ctx: AdapterEnvironmentTestContext,
 ): Promise<AdapterEnvironmentTestResult> {
@@ -83,7 +107,8 @@ export async function testEnvironment(
     };
   }
   if (engineSelection.engine === "acp") {
-    return testClaudeAcpEnvironment(ctx);
+    const acp = await testClaudeAcpEnvironment(ctx);
+    return withCliLimitDiagnostic(ctx, acp);
   }
 
   const checks: AdapterEnvironmentCheck[] = [];
@@ -485,37 +510,14 @@ export async function testEnvironment(
           // separately from generic transient upstream errors: auth works, the
           // subscription's usage window is just spent. Surface it as its own
           // warning instead of a hard probe failure.
-          const usageLimited = isClaudeProviderQuotaError({
-            parsed,
-            stdout: probe.stdout,
-            stderr: probe.stderr,
-          });
-          const transient = isClaudeTransientUpstreamError({
-            parsed,
-            stdout: probe.stdout,
-            stderr: probe.stderr,
-          });
           checks.push(
-            usageLimited
-              ? {
-                  code: "claude_hello_probe_usage_limited",
-                  level: "warn",
-                  message: "Claude hello probe hit the subscription usage limit.",
-                  hint: "Authentication works; the account's usage window is exhausted. Wait for the limit to reset and re-run Test.",
-                }
-              : transient
-                ? {
-                    code: "claude_hello_probe_transient_upstream",
-                    level: "warn",
-                    message: "Claude hello probe hit a transient upstream error (rate limit or overload).",
-                    hint: "This is usually temporary. Wait a moment and re-run Test.",
-                  }
-                : {
-                    code: "claude_hello_probe_failed",
-                    level: "error",
-                    message: "Claude hello probe failed.",
-                    hint: `Exit code ${probe.exitCode ?? "unknown"}. Run \`claude --print - --output-format stream-json --verbose\` manually in this directory and prompt \`Respond with hello\` to debug.`,
-                  },
+            buildClaudeProbeLimitCheck("claude", { parsed, stdout: probe.stdout, stderr: probe.stderr })
+              ?? {
+                code: "claude_hello_probe_failed",
+                level: "error",
+                message: "Claude hello probe failed.",
+                hint: `Exit code ${probe.exitCode ?? "unknown"}. Run \`claude --print - --output-format stream-json --verbose\` manually in this directory and prompt \`Respond with hello\` to debug.`,
+              },
           );
         }
       }

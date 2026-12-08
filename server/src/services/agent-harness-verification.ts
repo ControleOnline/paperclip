@@ -56,6 +56,13 @@ export function harnessVerificationDigest(input: {
 export const HARNESS_USAGE_LIMITED = "harness_usage_limited";
 export const HARNESS_USAGE_LIMIT_DEFAULT_RETRY_MS = 15 * 60_000;
 const USAGE_LIMIT_CHECK_RE = /_hello_probe_(usage_limited|quota_exhausted|transient_upstream)$/;
+/**
+ * ControleOnline fork (#75): a login probe that could not conclude (for
+ * example claude_local's ACP probe) with no other failure is a wait with
+ * backoff, not a failed attempt: it never exhausts verification.
+ */
+export const HARNESS_PROBE_UNAVAILABLE = "harness_probe_unavailable";
+const PROBE_UNAVAILABLE_CHECK_RE = /_login_probe_unavailable$/;
 
 function usageLimitRetryAfterMs(result: AdapterEnvironmentTestResult): number {
   const text = result.checks.filter(check => USAGE_LIMIT_CHECK_RE.test(check.code))
@@ -72,6 +79,8 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
     check.code === ADAPTER_AUTH_MISSING_CHECK_CODE || check.code === "COPILOT_AUTH_REQUIRED" || /_hello_probe_auth_required$/.test(check.code));
   const incomplete = !verified && (result.status === "warn" || result.checks.some(check => check.code.includes("hello_probe")));
   const usageLimited = !verified && result.checks.some(check => USAGE_LIMIT_CHECK_RE.test(check.code));
+  const probeUnavailable = !verified && result.status !== "fail" && result.checks.some(check => PROBE_UNAVAILABLE_CHECK_RE.test(check.code))
+    && !result.checks.some(check => check.level === "error" || (check.code.includes("hello_probe") && !USAGE_LIMIT_CHECK_RE.test(check.code)));
   if (result.status === "fail" || authenticationFailed || incomplete) {
     const has = (suffix: string) => result.checks.some(check => check.code.endsWith(suffix));
     const code = result.checks.some(check => check.code === PLUGIN_RUNNER_AI_CONNECTION_REQUIRED) ? PLUGIN_RUNNER_AI_CONNECTION_REQUIRED
@@ -79,6 +88,7 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
       : result.checks.some(check => check.level === "error" && check.retryable === true) ? "test_environment_unavailable"
       : authenticationFailed ? "harness_auth_failed"
       : usageLimited ? HARNESS_USAGE_LIMITED
+      : probeUnavailable ? HARNESS_PROBE_UNAVAILABLE
       : has("_hello_probe_model_unavailable") || has("_model_invalid") ? "harness_model_unavailable"
       : has("_command_unresolvable") ? "harness_command_unavailable"
       : has("_cwd_invalid") ? "harness_cwd_invalid"
@@ -86,7 +96,8 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
       : has("_hello_probe_unexpected_output") ? "harness_probe_unexpected_output"
       : "harness_test_failed";
     throw Object.assign(new Error("The harness test failed"), { code,
-      ...(code === HARNESS_USAGE_LIMITED ? { retryAfterMs: usageLimitRetryAfterMs(result) } : {}) });
+      ...(code === HARNESS_USAGE_LIMITED ? { retryAfterMs: usageLimitRetryAfterMs(result) }
+        : code === HARNESS_PROBE_UNAVAILABLE ? { retryAfterMs: HARNESS_USAGE_LIMIT_DEFAULT_RETRY_MS } : {}) });
   }
 }
 

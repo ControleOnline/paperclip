@@ -34,6 +34,23 @@ describe("saved harness verification", () => {
     limited.checks[0] = { ...limited.checks[0], message: "Quota exhausted. Please retry in 2h." };
     expect(() => assertHarnessTestPassed(limited)).toThrow(expect.objectContaining({ code: "harness_usage_limited", retryAfterMs: 2 * 60 * 60_000 }));
   });
+  it("waits for the usage limit the CLI diagnostic found after an inconclusive ACP probe (#75)", () => {
+    const acp = result("warn", ["claude_engine_selected", "claude_acp_login_probe_unavailable", "claude_hello_probe_usage_limited"]);
+    acp.checks[1] = { ...acp.checks[1], level: "warn" };
+    acp.checks[2] = { ...acp.checks[2], level: "warn", message: "Claude hello probe hit the subscription usage limit. Retry in 90 minutes." };
+    expect(() => assertHarnessTestPassed(acp)).toThrow(expect.objectContaining({ code: "harness_usage_limited", retryAfterMs: 90 * 60_000 }));
+    const own = result("warn", ["claude_acp_hello_probe_usage_limited"]);
+    expect(() => assertHarnessTestPassed(own)).toThrow(expect.objectContaining({ code: "harness_usage_limited" }));
+  });
+  it("waits with backoff when the login probe alone could not conclude (#75)", () => {
+    const inconclusive = result("warn", ["claude_engine_selected", "claude_acp_login_probe_unavailable"]);
+    inconclusive.checks[1] = { ...inconclusive.checks[1], level: "warn" };
+    expect(() => assertHarnessTestPassed(inconclusive))
+      .toThrow(expect.objectContaining({ code: "harness_probe_unavailable", retryAfterMs: 15 * 60_000 }));
+    const alsoFailed = result("fail", ["claude_acp_login_probe_unavailable", "claude_acp_cwd_invalid"]);
+    alsoFailed.checks[1] = { ...alsoFailed.checks[1], level: "error" };
+    expect(() => assertHarnessTestPassed(alsoFailed)).toThrow(expect.objectContaining({ code: "harness_cwd_invalid" }));
+  });
   it("classifies a plugin Runner-task target without a managed AI connection before retryable checks", () => {
     const refused = result("fail", ["ai_connection_required", "opencode_cwd_invalid"]);
     refused.checks[1] = { ...refused.checks[1], level: "error", retryable: true };
