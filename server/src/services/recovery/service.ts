@@ -187,6 +187,7 @@ import {
   isStrandedIssueRecoveryOriginKind,
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
+import { parseReviewVerdict } from "./review-verdict.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
@@ -3276,6 +3277,79 @@ export function recoveryService(
     };
   }
 
+  // A reviewer that wrote its verdict in a comment instead of changing the
+  // status has already decided. Apply that decision rather than asking again:
+  // hand the task back to the agent that delegated it, or close it when no
+  // such agent can take it.
+  async function applyOwnerReviewVerdict(issue: typeof issues.$inferSelect) {
+    const ownerAgentId = issue.assigneeAgentId;
+    if (!ownerAgentId || parseIssueExecutionState(issue.executionState)) return false;
+    const [latest] = await db
+      .select({ authorAgentId: issueComments.authorAgentId, body: issueComments.body })
+      .from(issueComments)
+      .where(and(
+        eq(issueComments.companyId, issue.companyId),
+        eq(issueComments.issueId, issue.id),
+        isNull(issueComments.deletedAt),
+        or(isNotNull(issueComments.authorAgentId), isNotNull(issueComments.authorUserId)),
+      ))
+      .orderBy(desc(issueComments.createdAt))
+      .limit(1);
+    if (latest?.authorAgentId !== ownerAgentId) return false;
+    const verdict = parseReviewVerdict(latest.body);
+    if (!verdict) return false;
+
+    const creator = issue.createdByAgentId && issue.createdByAgentId !== ownerAgentId
+      ? await getAgent(issue.createdByAgentId) : null;
+    const handBack = Boolean(creator && creator.companyId === issue.companyId && await isAgentInvokable(creator));
+    const updated = await issuesSvc.update(issue.id, handBack
+      ? { status: "in_review", assigneeAgentId: creator!.id, assigneeUserId: null }
+      : { status: "done" });
+    if (!updated) return false;
+    await resolveDispositionRepairActionAsCovered(issue, `review_verdict_applied:${verdict}`);
+    await issuesSvc.addComment(
+      issue.id,
+      handBack
+        ? `Paperclip read the review verdict (\`${verdict}\`) from the comment above and handed the task back to ${creator!.name} for the next step.`
+        : `Paperclip read the review verdict (\`${verdict}\`) from the comment above and marked the task done.`,
+      {},
+      { authorType: "system", presentation: compactRecoveryPresentation("Recovery: review verdict applied") },
+    );
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: "system",
+      actorId: "recovery",
+      agentId: null,
+      runId: null,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        identifier: issue.identifier,
+        status: updated.status,
+        previousStatus: issue.status,
+        assigneeAgentId: updated.assigneeAgentId,
+        reviewVerdict: verdict,
+        source: "recovery.review_verdict_disposition",
+      },
+    });
+    if (handBack) {
+      await deps.enqueueWakeup(creator!.id, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_assigned",
+        payload: withRecoveryContext({ issueId: issue.id, mutation: "review_verdict_disposition" }, "normal_model"),
+        requestedByActorType: "system",
+        requestedByActorId: null,
+        contextSnapshot: withRecoveryContext(
+          { issueId: issue.id, taskId: issue.id, wakeReason: "issue_assigned", source: "issue.review_verdict_disposition" },
+          "normal_model",
+        ),
+      });
+    }
+    return true;
+  }
+
   async function resolveDispositionRepairActionAsCovered(
     issue: RecoveryIssue,
     reason: string,
@@ -4123,6 +4197,7 @@ export function recoveryService(
       );
       return "covered";
     }
+    if (await applyOwnerReviewVerdict(current)) return "covered";
 
     const ownerAgentId = current.assigneeAgentId;
     const ownerAgent = ownerAgentId ? await getAgent(ownerAgentId) : null;

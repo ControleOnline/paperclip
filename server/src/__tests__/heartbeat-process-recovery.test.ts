@@ -9181,6 +9181,57 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(sourceAttemptSix).toHaveLength(0);
   });
 
+  it("applies a reviewer verdict written in a comment instead of escalating the exhausted repair (#58)", async () => {
+    const { companyId, agentId, runId, issueId } =
+      await seedStrandedIssueFixture({
+        status: "in_progress",
+        runStatus: "cancelled",
+        retryReason: "issue_continuation_needed",
+        runErrorCode: "issue_continuation_waiting_on_review",
+      });
+    const delegatorId = randomUUID();
+    await db.insert(agents).values(recoveryAgentRow(delegatorId, companyId, "Delegating CTO", "cto", "idle"));
+    await db.update(issues).set({ createdByAgentId: delegatorId }).where(eq(issues.id, issueId));
+    await db.insert(issueComments).values({
+      companyId,
+      issueId,
+      authorAgentId: agentId,
+      authorType: "agent",
+      body: "## Relatório\n\n| Campo | Conteúdo |\n| --- | --- |\n| Veredito | `aprovado` |\n| SHA | abc123 |",
+    });
+    const sourceIssue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
+    const state = await collectDispositionRepairSourceState(db, { issue: sourceIssue });
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: {
+          issueId,
+          taskId: issueId,
+          wakeReason: "issue_disposition_repair",
+          retryReason: "issue_disposition_repair",
+          dispositionRepairFingerprint: state.fingerprint,
+          dispositionRepairAttempt: 5,
+          dispositionRepairMaxAttempts: 5,
+        },
+      })
+      .where(eq(heartbeatRuns.id, runId));
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(result.escalated).toBe(0);
+
+    const [sourceAfter, delegatorWakes] = await Promise.all([
+      selectRecoveryIssueById(issueId),
+      db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.agentId, delegatorId),
+      )),
+    ]);
+    expect(sourceAfter).toMatchObject({ status: "in_review", assigneeAgentId: delegatorId });
+    expect(delegatorWakes).toHaveLength(1);
+    const notices = await selectRecoveryCommentsForIssue(issueId);
+    expect(notices.some(comment => comment.metadata?.recovery?.kind === "disposition_repair_escalated")).toBe(false);
+  });
+
   it("routes a non-invokable source owner to recovery without reassigning the source", async () => {
     const { companyId, agentId, issueId } = await seedStrandedIssueFixture({
       status: "in_progress",
