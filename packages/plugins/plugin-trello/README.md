@@ -9,11 +9,11 @@ What it does:
 - One board per company configuration. Trello lists act as statuses.
 - **Statuses that open a task** (`openStatuses`, default `Ready`): a card in one of these lists gets exactly one
   Paperclip issue (created as `todo`, routed, and its agent woken). A card that comes back to one of these lists
-  activates its issue again (reopens it when it was finished).
+  activates its issue again: a finished one (`done`, `cancelled`, `in_review`) is reopened, and a `backlog` one becomes `todo`, handed to the delivery agent while it still holds a default route.
 - **Statuses that reopen a task** (`reopenStatuses`, default `Deploy`): a card that enters one of these lists
   reopens its finished issue (`done` or `in_review`) for a new round. The latest Trello comment is
   copied as the reason. A list routing rule (for example `Deploy → DevOps agent`) hands the new round to that agent.
-  These lists never create tasks.
+  These lists never create tasks and leave active tasks alone.
 - Moves to any other list are reported on the issue and change nothing.
 - Card ↔ issue links are kept in plugin state (entity `trello-card-link`, link key: board + card id).
 - Copies the card into the issue: description (Markdown), labels, members, due date, attachments as links, and

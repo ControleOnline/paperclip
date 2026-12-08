@@ -89,3 +89,22 @@ export function resolveReviewer(config: TrelloConnectorConfig, agents: RoutableA
   if (agent.id === assigneeAgentId) return { agentId: null, warnings: [] };
   return { agentId: agent.id, warnings: [] };
 }
+
+/** The delivery agent (else the legacy default agent) when it is available. */
+export function resolveDeliveryAgent(config: TrelloConnectorConfig, agents: RoutableAgent[]): string | null {
+  const available = (agent: RoutableAgent | null | undefined): agent is RoutableAgent => Boolean(agent) && !UNAVAILABLE.has(agent!.status);
+  if (config.deliveryAgent) {
+    const agent = findAgentByName(agents, config.deliveryAgent);
+    if (available(agent)) return agent.id;
+  }
+  if (config.defaultAgentId) {
+    const agent = agents.find((a) => a.id === config.defaultAgentId);
+    if (available(agent)) return agent.id;
+  }
+  return null;
+}
+
+export function isAgentUnavailable(agents: RoutableAgent[], agentId: string | null | undefined): boolean {
+  const agent = agents.find((a) => a.id === agentId);
+  return !agent || UNAVAILABLE.has(agent.status);
+}

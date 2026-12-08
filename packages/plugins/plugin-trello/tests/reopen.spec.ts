@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { LISTS } from "./fake-trello.js";
-import { COMPANY, createEnv } from "./env.js";
+import { COMPANY, baseConfig, createEnv } from "./env.js";
 
 async function finished(overrides: Record<string, unknown> = {}) {
   const env = await createEnv(overrides);
@@ -58,6 +58,36 @@ describe("reopen lists", () => {
     env.fake.addCard({ id: "card-1", idShort: 1, name: "Task", list: LISTS.deploy });
     await env.sync();
     expect(await env.issues()).toHaveLength(0);
+  });
+
+  it("leaves an active task alone when its card enters a reopen list", async () => {
+    const env = await createEnv();
+    env.fake.addCard({ id: "card-1", idShort: 1, name: "Task", list: LISTS.ready });
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.harness.ctx.issues.update(issue.id, { status: "in_progress" }, COMPANY);
+    env.wake.mockClear();
+    env.fake.move("card-1", LISTS.deploy);
+    await env.sync();
+    expect((await env.issues())[0]!.status).toBe("in_progress");
+    expect(env.wake).not.toHaveBeenCalled();
+  });
+
+  it("activates a backlog task with the delivery agent when its card returns to an open list", async () => {
+    const env = await createEnv({ routing: { triageAgentId: "agent-triage", deliveryAgent: "Nobody" } });
+    env.fake.addCard({ id: "card-1", idShort: 1, name: "Task", list: LISTS.ready });
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    expect(issue.assigneeAgentId).toBe("agent-triage");
+    await env.harness.ctx.issues.update(issue.id, { status: "backlog" }, COMPANY);
+    env.fake.move("card-1", LISTS.backlog);
+    await env.sync();
+    env.harness.setConfig(baseConfig({ routing: { triageAgentId: "agent-triage", deliveryAgent: "Developer" } }));
+    env.fake.move("card-1", LISTS.ready);
+    await env.sync();
+    const activated = (await env.issues())[0]!;
+    expect(activated.status).toBe("todo");
+    expect(activated.assigneeAgentId).toBe("agent-dev");
   });
 
   it("only reports moves to other lists", async () => {

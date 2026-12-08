@@ -4,7 +4,7 @@ import { connectorInstanceId, type TrelloConnectorConfig } from "./config.js";
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { ListIndex, listMatches, normalizeCard, normalizeComment } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
-import { resolveReviewer, resolveRoute, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { isAgentUnavailable, resolveDeliveryAgent, resolveReviewer, resolveRoute, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderPacket, renderTitle } from "./task-packet.js";
 import { TrelloError, type TrelloClient } from "./trello-client.js";
 import type { CardLink, ConnectorHealth, ExternalCard, ExternalComment } from "./types.js";
@@ -28,7 +28,11 @@ export interface PollStats {
   errors: number;
 }
 
-const REOPENABLE = new Set(["done", "in_review"]);
+/** Reopened by an open list. */
+const REOPENABLE = new Set(["done", "cancelled", "in_review"]);
+/** Reopened by a reopen list. */
+const FINISHED = new Set(["done", "in_review"]);
+const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
 const WAKEABLE = new Set(["todo", "in_progress"]);
 const RULE_ROUTES = new Set(["label", "list", "member"]);
 const INACTIVE_LINKS = new Set(["paused", "unlinked"]);
@@ -418,17 +422,32 @@ export class SyncEngine {
       await this.comment(issue.id, `${move}.`);
       return issue;
     }
-    if (REOPENABLE.has(issue.status)) return this.reopen(link, issue, card, fresh, move);
+    if ((opens ? REOPENABLE : FINISHED).has(issue.status)) return this.reopen(link, issue, card, fresh, move);
+    // A reopen list only reopens finished work; anything else is idle.
+    if (!opens) return issue;
     if (issue.status === "backlog") {
-      const updated = await this.updateIssue(issue.id, { status: "todo" });
+      const updated = await this.updateIssue(issue.id, await this.activationPatch(link, issue));
       link.baseSnapshot.paperclipStatus = "todo";
       await this.comment(issue.id, `${move}. The issue is now ready to work.`);
       await this.wake(link, updated, "trello_card_opened");
       return updated;
     }
-    await this.comment(issue.id, `${move}. The issue is already ${issue.status}.`);
     await this.wake(link, issue, "trello_card_opened");
     return issue;
+  }
+
+  /** todo, and the delivery agent when the task still holds a default route (or its holder is gone). */
+  private async activationPatch(link: CardLink, issue: Issue): Promise<Parameters<PluginContext["issues"]["update"]>[1]> {
+    const patch: Parameters<PluginContext["issues"]["update"]>[1] = { status: "todo" };
+    if (!DEFAULT_ROUTES.has(link.routing.ruleKind) || issue.checkoutRunId || issue.executionRunId) return patch;
+    const agents = await this.agentList();
+    const delivery = resolveDeliveryAgent(this.deps.config, agents);
+    if (!delivery || issue.assigneeAgentId === delivery) return patch;
+    if (issue.assigneeAgentId !== link.routing.agentId && !isAgentUnavailable(agents, issue.assigneeAgentId)) return patch;
+    patch.assigneeAgentId = delivery;
+    patch.reviewerAgentId = await this.reviewerFor(delivery);
+    link.routing = { ruleKind: "default_route", agentId: delivery };
+    return patch;
   }
 
   /** The agent for the reopened round: a label, list, or member rule that matches the card now wins. */
