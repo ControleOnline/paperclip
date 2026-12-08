@@ -13,6 +13,9 @@ describe("model fallback trigger", () => {
     ["The model grok-5 does not exist or you do not have access to it", null, null],
     ["", "model_not_found", null],
     ["Claude usage limit reached", "provider_quota", "provider_quota"],
+    // #15: Google appends a seconds-long retry hint even to a daily quota.
+    ["Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 250, model: gemini-flash-latest (quotaId: GenerateRequestsPerDayPerProjectPerModel-FreeTier). Please retry in 23.6s.", null, "transient_upstream"],
+    ["You have exhausted your daily quota on this model. Please retry in 41s.", null, null],
   ])("switches on %j (code %s)", (errorMessage, errorCode, errorFamily) => {
     expect(shouldSwitchModelAfterFailure({ errorMessage, errorCode, errorFamily })).toBe(true);
   });

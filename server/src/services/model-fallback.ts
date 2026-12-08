@@ -29,6 +29,8 @@ export interface ModelFallbackState {
 
 const DEFAULT_RESTORE_AFTER_MINUTES = 60;
 
+/** A daily allowance: waiting seconds does not help, even when the provider says "retry in 23s" (#15). */
+export const DAILY_LIMIT_RE = /daily quota|per[s-]?day|rpd/i;
 const PER_MINUTE_LIMIT_RE =
   /per[\s-]?minute|\b(?:rpm|tpm)\b|requests? per min|tokens? per min|retry in \d+(?:\.\d+)?\s*s(?:ec(?:onds?)?)?\b|reset after \d+(?:\.\d+)?s\b/i;
 const LONG_LIMIT_RE =
@@ -64,6 +66,7 @@ export function shouldSwitchModelAfterFailure(input: {
 }): boolean {
   const message = input.errorMessage ?? "";
   if (input.errorCode === "model_not_found" || MODEL_UNAVAILABLE_RE.test(message)) return true;
+  if (DAILY_LIMIT_RE.test(message)) return true;
   if (PER_MINUTE_LIMIT_RE.test(message)) return false;
   if (LONG_LIMIT_RE.test(message)) return true;
   return input.errorFamily === "provider_quota" || input.errorCode === "provider_quota";

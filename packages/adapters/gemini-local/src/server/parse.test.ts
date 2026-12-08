@@ -257,6 +257,10 @@ describe("classifyGeminiLimit", () => {
     expect(run("[API Error: You have exhausted your daily quota on this model.]")).toBe("quota");
     expect(run("Quota exceeded for quota metric 'Generate Content API requests per day'")).toBe("quota");
   });
+  it("keeps a daily quota a long limit when Google adds a short retry hint (#15)", () => {
+    expect(run("Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 250, model: gemini-flash-latest (quotaId: GenerateRequestsPerDayPerProjectPerModel-FreeTier). Please retry in 23.6s.")).toBe("quota");
+    expect(run("You have exhausted your daily quota on this model. Please retry in 41s.")).toBe("quota");
+  });
   it("treats a per-minute limit as a rate limit", () => {
     expect(run("429 Too Many Requests: Quota exceeded for metric tokens per minute")).toBe("rate_limit");
     expect(run("RESOURCE_EXHAUSTED: rate limit")).toBe("rate_limit");

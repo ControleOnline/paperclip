@@ -316,6 +316,8 @@ export function detectGeminiQuotaExhausted(input: {
 
 const GEMINI_LONG_QUOTA_RE =
   /(?:daily quota|per[\s-]?day|exhausted your (?:daily )?quota|quota[^.\n]{0,40}exceeded|insufficient[_\s](?:quota|credits?|balance)|billing details|payment required|\b402\b)/i;
+/** A daily allowance. Google adds a seconds-long retry hint even to these (#15). */
+const GEMINI_DAILY_QUOTA_RE = /daily quota|per[s-]?day|rpd/i;
 const GEMINI_PER_MINUTE_RE =
   /(?:per[\s-]?minute|\b(?:rpm|tpm)\b|requests? per min|tokens? per min|reset after \d+(?:\.\d+)?s\b|retry in \d+(?:\.\d+)?\s*s)/i;
 
@@ -333,6 +335,7 @@ export function classifyGeminiLimit(input: {
   const errors = extractGeminiErrorMessages(input.parsed ?? {});
   const text = [...errors, input.stdout, input.stderr].join("\n");
   if (!GEMINI_QUOTA_EXHAUSTED_RE.test(text) && !GEMINI_LONG_QUOTA_RE.test(text)) return null;
+  if (GEMINI_DAILY_QUOTA_RE.test(text)) return "quota";
   if (GEMINI_LONG_QUOTA_RE.test(text) && !GEMINI_PER_MINUTE_RE.test(text)) return "quota";
   return "rate_limit";
 }

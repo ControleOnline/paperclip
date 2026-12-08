@@ -20,6 +20,14 @@ describe("classifyProviderLimitFailure", () => {
     expect(limit!.retryAt.getTime() - now.getTime()).toBe(360 * 60_000);
   });
 
+  it("keeps a daily quota a quota and ignores Google's seconds-long retry hint (#15)", () => {
+    const limit = classifyProviderLimitFailure({
+      errorMessage: "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 250, model: gemini-flash-latest (quotaId: GenerateRequestsPerDayPerProjectPerModel-FreeTier). Please retry in 23.6s.", now, fallbackWaitMs: 360 * 60_000,
+    });
+    expect(limit).toMatchObject({ kind: "quota", reported: false });
+    expect(limit!.retryAt.getTime() - now.getTime()).toBe(360 * 60_000);
+  });
+
   it("waits a minute for a bare 429", () => {
     const limit = classifyProviderLimitFailure({ errorMessage: "HTTP 429 Too Many Requests", now });
     expect(limit).toMatchObject({ kind: "rate_limit", reported: false });
