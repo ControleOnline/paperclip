@@ -112,6 +112,18 @@ export class OutboundEngine {
     }
   }
 
+  /** The task's current Jira status when it is protected, read live (never from the cache). */
+  private async currentProtectedStatus(link: TaskLink): Promise<string | null> {
+    const protectedStatuses = this.deps.config.writeBack.protectedStatuses;
+    if (protectedStatuses.length === 0) return null;
+    const raw = await this.deps.client.getIssue(link.externalTaskId);
+    const current = (raw?.fields?.status ?? null) as { id?: unknown; name?: unknown } | null;
+    const name = typeof current?.name === "string" ? current.name : "";
+    const id = typeof current?.id === "string" ? current.id : "";
+    const hit = [name, id].filter(Boolean).some((key) => protectedStatuses.includes(normalizeName(key)));
+    return hit ? name || id : null;
+  }
+
   async projectStatus(link: TaskLink, issue: Issue): Promise<{ transitioned: string | null; commented: boolean }> {
     const result = { transitioned: null as string | null, commented: false };
     if (!this.enabled) return result;
@@ -123,9 +135,15 @@ export class OutboundEngine {
     const closureBlocked = status === "done" && !wb.allowPaperclipClosure;
     let note: string | null = null;
     if (wb.projectStatus && mapping && !closureBlocked) {
-      const available = await this.deps.client.getTransitions(link.externalTaskId);
-      const transition = this.resolveTransition(available, mapping.transition);
-      if (transition) {
+      const protectedStatus = await this.currentProtectedStatus(link);
+      const available = protectedStatus ? [] : await this.deps.client.getTransitions(link.externalTaskId);
+      const transition = protectedStatus ? null : this.resolveTransition(available, mapping.transition);
+      if (protectedStatus) {
+        this.deps.ctx.logger.warn("jira transition skipped: the task is in a protected status",
+          { externalKey: link.externalKey, status: protectedStatus, paperclipStatus: status });
+        await this.audit(link, `Left ${link.externalKey} in protected status ${protectedStatus}`,
+          { idempotencyKey: `${link.id}:${effect}`, protectedStatus, skippedTransition: mapping.transition });
+      } else if (transition) {
         await this.deps.client.transition(link.externalTaskId, transition.id);
         link.expectedExternalState = transition.to?.name ?? null;
         result.transitioned = transition.to?.name ?? transition.name;

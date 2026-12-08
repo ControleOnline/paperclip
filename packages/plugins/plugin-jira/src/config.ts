@@ -31,6 +31,8 @@ export interface WriteBackPolicy {
   postResultComment: boolean;
   projectStatus: boolean;
   allowPaperclipClosure: boolean;
+  /** Jira statuses (name or ID, normalized) the connector never transitions out of. */
+  protectedStatuses: string[];
   transitions: TransitionMappingEntry[];
 }
 
@@ -252,6 +254,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
       postResultComment: bool(writeBackRaw.postResultComment, true),
       projectStatus: bool(writeBackRaw.projectStatus, true),
       allowPaperclipClosure: bool(writeBackRaw.allowPaperclipClosure, false),
+      protectedStatuses: strings(writeBackRaw.protectedStatuses),
       transitions,
     },
   };
