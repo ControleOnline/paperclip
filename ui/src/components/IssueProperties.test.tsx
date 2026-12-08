@@ -517,6 +517,33 @@ function reviewPolicyStages(): Pick<IssueExecutionPolicy, "stages"> {
 describe("IssueProperties", () => {
   let container: HTMLDivElement;
 
+  it("opens the issue external link in a new tab and lets the board change it (#69)", async () => {
+    const onUpdate = vi.fn();
+    const root = renderProperties(container, {
+      issue: createIssue({ externalUrl: "https://frethical.atlassian.net/browse/FTC-1016" }), childIssues: [], onUpdate, inline: true,
+    });
+    await waitForAssertion(() => {
+      const link = container.querySelector('a[href="https://frethical.atlassian.net/browse/FTC-1016"]');
+      expect(link?.textContent).toBe("Jira FTC-1016");
+      expect(link?.getAttribute("target")).toBe("_blank");
+      expect(link?.getAttribute("rel")).toContain("noopener");
+    });
+    act(() => {
+      (container.querySelector('button[aria-label="Edit external link"]') as HTMLButtonElement).click();
+    });
+    const input = container.querySelector('input[aria-label="External link"]') as HTMLInputElement;
+    act(() => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setValue.call(input, "");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(onUpdate).toHaveBeenCalledWith({ externalUrl: null });
+    act(() => root.unmount());
+  });
+
   it("surfaces saved PR review links even when external objects are unavailable", async () => {
     mockIssuesApi.listWorkProducts.mockResolvedValue([{
       id: "pr-1", type: "pull_request", provider: "github", title: "Update runtime probe",

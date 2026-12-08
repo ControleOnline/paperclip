@@ -812,6 +812,22 @@ function withCreateIssueStatusDefault<T extends z.ZodRawShape>(
   }, schema);
 }
 
+/**
+ * ControleOnline fork (#69): link to the task in the tool it came from (GitHub,
+ * Jira, Trello). Only http(s); an empty value clears it.
+ */
+export const issueExternalUrlSchema = z.preprocess(
+  (value) => (typeof value === "string" && value.trim() === "" ? null : value),
+  z.string().trim().max(2048).refine((value) => {
+    try {
+      const url = new URL(value);
+      return url.protocol === "https:" || url.protocol === "http:";
+    } catch {
+      return false;
+    }
+  }, { message: "External link must be an http(s) URL" }).nullable(),
+);
+
 const createIssueBaseSchema = z.object({
   projectId: z.string().guid().optional().nullable(),
   projectWorkspaceId: z.string().guid().optional().nullable(),
@@ -849,6 +865,7 @@ const createIssueBaseSchema = z.object({
   createdByUserId: z.string().optional().nullable(),
   responsibleUserId: z.string().optional().nullable(),
   billingCode: z.string().optional().nullable(),
+  externalUrl: issueExternalUrlSchema.optional().nullable(),
   assigneeAdapterOverrides: issueAssigneeAdapterOverridesSchema
     .optional()
     .nullable(),

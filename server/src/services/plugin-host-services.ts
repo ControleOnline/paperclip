@@ -37,7 +37,7 @@ import type {
   PluginExecutionWorkspaceMetadata,
 } from "@paperclipai/plugin-sdk";
 import type { CreateIssueThreadInteraction, InviteJoinType, IssueDocumentSummary, IssueRelationIssueSummary, PermissionKey, PrincipalType } from "@paperclipai/shared";
-import { pluginOperationIssueOriginKind } from "@paperclipai/shared";
+import { issueExternalUrlSchema, pluginOperationIssueOriginKind } from "@paperclipai/shared";
 import { companyService } from "./companies.js";
 import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
@@ -2184,6 +2184,7 @@ export function buildHostServices(
             ? pluginOperationIssueOriginKind(pluginKey)
             : originKind,
         );
+        if (issueInput.externalUrl !== undefined) issueInput.externalUrl = issueExternalUrlSchema.parse(issueInput.externalUrl);
         if (issueInput.parentId) await requirePluginReadableIssue(issueInput.parentId, companyId);
         const sourceRunId = params.originRunId ?? actorRunId;
         if (sourceRunId) {
@@ -2246,6 +2247,7 @@ export function buildHostServices(
         if (patch.originKind !== undefined) {
           patch.originKind = normalizePluginOriginKind(patch.originKind);
         }
+        if (patch.externalUrl !== undefined) patch.externalUrl = issueExternalUrlSchema.parse(patch.externalUrl);
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),
           actorAgentId,

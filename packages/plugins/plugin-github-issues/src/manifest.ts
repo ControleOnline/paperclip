@@ -142,8 +142,12 @@ const manifest: PaperclipPluginManifestV1 = {
             items: {
               type: "object",
               properties: {
-                kind: { type: "string", enum: ["label", "project_column", "user_mapping"] },
-                match: { type: "string", title: "Label, project column, or GitHub login" },
+                kind: { type: "string", enum: ["label", "project_column", "state", "user_mapping"] },
+                match: {
+                  type: "string",
+                  title: "Label, project column, issue state (open, closed, reopened), or GitHub login",
+                  description: "state: the GitHub issue state. reopened wins over label and column rules (only a comment command overrides it); open and closed apply when no column rule matches.",
+                },
                 agentId: { type: "string" },
                 enabled: { type: "boolean", default: true },
               },

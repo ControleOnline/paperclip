@@ -124,6 +124,12 @@ export class SyncEngine {
     return issue;
   }
 
+  /** The issue links to its task in Jira (#69); filled on import and kept current. */
+  private async syncExternalUrl(issue: Issue, url: string | null | undefined): Promise<Issue> {
+    if (!url || issue.externalUrl === url) return issue;
+    return this.updateIssue(issue.id, { externalUrl: url });
+  }
+
   private async updateIssue(issueId: string, patch: Parameters<PluginContext["issues"]["update"]>[1]): Promise<Issue> {
     const updated = await this.deps.ctx.issues.update(issueId, patch, this.deps.companyId);
     this.issueCache.set(issueId, updated);
@@ -365,8 +371,10 @@ export class SyncEngine {
       reviewerAgentId: await this.reviewerFor(route.agentId),
       originKind: this.originKind,
       originId: this.originId(task.externalId),
+      externalUrl: task.url ?? undefined,
     });
     this.issueCache.set(issue.id, issue);
+    if (existing) await this.syncExternalUrl(issue, task.url);
     const now = this.nowIso();
     const link: TaskLink = {
       id: randomUUID(),
@@ -475,6 +483,7 @@ export class SyncEngine {
     const observer = this.deps.config.syncMode === "observer";
     const fresh = observer ? [] : await this.importNewComments(link, issue, task);
     issue = (await this.issue(link.issueId)) ?? issue;
+    issue = await this.syncExternalUrl(issue, task.url);
 
     if (!observer) issue = await this.syncFields(link, issue, task);
     if (!observer) issue = await this.syncRouting(link, issue, task);

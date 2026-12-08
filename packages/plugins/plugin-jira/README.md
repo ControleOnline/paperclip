@@ -50,7 +50,8 @@ Main fields:
 | `routing.deliveryAgent` | agent picked in the settings panel (name, URL key, or ID also work) that receives tasks no rule routes; empty: legacy `routing.defaultAgentId`, else the agent named `Developer` |
 | `routing.reviewerAgent` | optional; agent picked in the settings panel (for example `Manager`). It becomes the issue's review stage and does not execute the task |
 | `routing.triageAgentId` | required; receives tasks that match no rule |
-| `routing.rules` | `state_lane 10007 → <developer agent id>`, `label needs-qa → <qa agent id>` |
+| `routing.rules` | `state_lane 10007 → <developer agent id>`, `label needs-qa → <qa agent id>`. A `state_lane` rule is re-applied when the Jira status changes: `state_lane Review → <developer id>`, `state_lane Ready for production → <devops id>` |
+| issue link | every imported issue gets the Jira task as its external link (opens in a new tab) |
 | `projectId`, `goalId` | Paperclip target |
 | `acceptanceCriteriaField` | `customfield_10050` |
 | `syncMode` | `import_only` (default, no Jira writes) or `bidirectional` |

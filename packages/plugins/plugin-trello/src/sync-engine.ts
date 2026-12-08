@@ -118,6 +118,12 @@ export class SyncEngine {
     return issue;
   }
 
+  /** The issue links to its task in Trello (#69); filled on import and kept current. */
+  private async syncExternalUrl(issue: Issue, url: string | null | undefined): Promise<Issue> {
+    if (!url || issue.externalUrl === url) return issue;
+    return this.updateIssue(issue.id, { externalUrl: url });
+  }
+
   private async updateIssue(issueId: string, patch: Parameters<PluginContext["issues"]["update"]>[1]): Promise<Issue> {
     const updated = await this.deps.ctx.issues.update(issueId, patch, this.deps.companyId);
     this.issueCache.set(issueId, updated);
@@ -283,8 +289,10 @@ export class SyncEngine {
       reviewerAgentId: await this.reviewerFor(route.agentId),
       originKind: this.originKind,
       originId: this.originId(card.cardId),
+      externalUrl: card.url ?? undefined,
     });
     this.issueCache.set(issue.id, issue);
+    if (existing) await this.syncExternalUrl(issue, card.url);
     const now = this.nowIso();
     const link: CardLink = {
       id: randomUUID(),
@@ -378,6 +386,7 @@ export class SyncEngine {
     if (link.status !== "healthy") transitionLink(link, "healthy", "card_visible_again", now);
     const fresh = await this.importNewComments(link, issue, comments);
     issue = (await this.issue(link.issueId)) ?? issue;
+    issue = await this.syncExternalUrl(issue, card.url);
     issue = await this.syncFields(link, issue, card);
     issue = await this.syncList(link, issue, card, fresh);
     if (!this.reopenedLinks.delete(link.id)) issue = await this.reactToComments(link, issue, card, fresh);

@@ -133,6 +133,7 @@ import { issueReviewPolicyBadge } from "../../lib/review-policy";
 import { IssueCasesPanel } from "../IssueCasesPanel";
 import { ExpandRelationListButton, RemovableIssueReferencePill } from "./relation-controls";
 import { RoutineOriginRow } from "./routine-origin-row";
+import { ExternalLinkRow } from "./external-link-row";
 import { Badge } from "@/components/ui/badge";
 import {
   TaskDetailReferencesPanel,
@@ -2467,6 +2468,8 @@ export function IssueProperties({
         >
           {labelsContent}
         </PropertyPicker>
+
+        <ExternalLinkRow externalUrl={issue.externalUrl} onUpdate={onUpdate} />
       </PropertySection>
 
       <PropertySection title="Relationships" streamlined={streamlinedPropertiesEnabled}>

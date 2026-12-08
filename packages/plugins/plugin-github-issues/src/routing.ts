@@ -31,11 +31,22 @@ export function hash(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 16);
 }
 
-export function routingFingerprint(task: ExternalTask): string {
+/** The issue state a `state` rule matches: open, closed or reopened (#69). */
+export function issueStateKey(task: ExternalTask): "open" | "closed" | "reopened" {
+  if (task.envelope.issueState === "closed") return "closed";
+  return task.envelope.stateReason === "reopened" ? "reopened" : "open";
+}
+
+/**
+ * Re-routing runs when this changes. The issue state counts only while a
+ * `state` rule exists, so adding the rule kind did not re-route every link.
+ */
+export function routingFingerprint(task: ExternalTask, withState = false): string {
   return hash(JSON.stringify({
     labels: [...task.labels].sort(),
     column: normalizeName(task.envelope.projectColumn ?? ""),
     assignee: task.assignees.map((a) => normalizeName(a.externalUserId)).sort(),
+    ...(withState ? { state: issueStateKey(task) } : {}),
   }));
 }
 
@@ -66,7 +77,9 @@ export function resolveRoute(
   commandAgentName: string | null = null,
 ): RoutingDecision {
   const warnings: string[] = [];
-  const fingerprint = routingFingerprint(task);
+  const stateRules = config.routingRules.filter((r) => r.enabled && r.kind === "state");
+  const fingerprint = routingFingerprint(task, stateRules.length > 0);
+  const stateKey = issueStateKey(task);
   const byId = new Map(agents.map((a) => [a.id, a]));
   const usable = (agentId: string, source: string): boolean => {
     const agent = byId.get(agentId);
@@ -89,6 +102,11 @@ export function resolveRoute(
   }
 
   const enabled = config.routingRules.filter((r) => r.enabled);
+  // A reopened issue goes back to its fixer, whatever label or column it still
+  // carries; only a comment command overrides it.
+  for (const rule of stateRules) {
+    if (stateKey === "reopened" && normalizeName(rule.match) === "reopened" && usable(rule.agentId, `state ${rule.match}`)) return decide(rule.agentId, "state");
+  }
   for (const rule of enabled.filter((r) => r.kind === "label")) {
     if (task.labels.includes(normalizeName(rule.match)) && usable(rule.agentId, `label ${rule.match}`)) return decide(rule.agentId, "label");
   }
@@ -107,6 +125,12 @@ export function resolveRoute(
     for (const rule of enabled.filter((r) => r.kind === "project_column")) {
       if (normalizeName(rule.match) === column && usable(rule.agentId, `project_column ${rule.match}`)) return decide(rule.agentId, "project_column");
     }
+  }
+
+  // A reopened issue is still open.
+  const stateKeys = stateKey === "reopened" ? ["open"] : [stateKey];
+  for (const rule of stateRules) {
+    if (stateKeys.includes(normalizeName(rule.match)) && usable(rule.agentId, `state ${rule.match}`)) return decide(rule.agentId, "state");
   }
 
   const assignees = task.assignees.map((a) => normalizeName(a.externalUserId));

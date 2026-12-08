@@ -13,7 +13,7 @@ export interface StateMappingEntry {
 }
 
 export interface RoutingRuleConfig {
-  kind: Extract<RoutingRuleKind, "label" | "project_column" | "user_mapping">;
+  kind: Extract<RoutingRuleKind, "label" | "project_column" | "state" | "user_mapping">;
   match: string;
   agentId: string;
   enabled: boolean;
@@ -106,7 +106,7 @@ export interface ParsedConfig {
 
 const SYNC_MODES: SyncMode[] = ["import_only", "export_only", "bidirectional", "observer", "disabled"];
 const RUN_MODES: RunMode[] = ["paperclip_controlled", "symphony_compatible", "external_observer"];
-const RULE_KINDS: RoutingRuleConfig["kind"][] = ["label", "project_column", "user_mapping"];
+const RULE_KINDS: RoutingRuleConfig["kind"][] = ["label", "project_column", "state", "user_mapping"];
 const NAME = /^[A-Za-z0-9_.-]+$/;
 
 function str(value: unknown): string {

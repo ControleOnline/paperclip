@@ -1,0 +1,2 @@
+-- paperclip:migration-compat online_compatible: a new nullable text column with no default, NULL in every existing row, so the previous release keeps reading and writing issues (it never selects it by name). ADD COLUMN without a default is catalog-only. IF NOT EXISTS keeps it idempotent if a later upstream merge renumbers this fork migration (ControleOnline #69).
+ALTER TABLE "issues" ADD COLUMN IF NOT EXISTS "external_url" text;
