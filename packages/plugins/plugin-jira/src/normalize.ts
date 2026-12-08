@@ -70,6 +70,7 @@ export function actorFrom(raw: unknown, serviceAccountId: string | null): Extern
     mappedUserId: null,
     mappedAgentId: null,
     isConnectorServiceAccount: serviceAccountId !== null && accountId === serviceAccountId,
+    isBot: s(o.accountType) === "app",
   };
 }
 

@@ -75,9 +75,10 @@ describe("pointer body (default, #55)", () => {
     });
   }
 
-  it("ignores the connector's own comments, bot echoes, and commands on finished work", async () => {
+  it("ignores the connector's own comments, app accounts, sync markers, and commands on finished work", async () => {
     const { env, issue } = await handedOff("in_review");
     env.fake.addComment("10001", { accountId: SERVICE_ACCOUNT, displayName: "Paperclip Bot" }, doc(para("bot note")));
+    env.fake.addComment("10001", { accountId: "acc-app", displayName: "Automation", accountType: "app" }, doc(para("automation note")));
     env.fake.addComment("10001", human, doc(para("[pc-jira-sync:other] mirrored note")));
     env.fake.addComment("10001", human, doc(para("/paperclip status")));
     await env.sync();

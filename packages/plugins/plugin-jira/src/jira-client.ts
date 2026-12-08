@@ -37,7 +37,7 @@ export interface JiraRawIssue {
 export interface JiraRawComment {
   id: string;
   self?: string;
-  author?: { accountId?: string; displayName?: string } | null;
+  author?: { accountId?: string; displayName?: string; accountType?: string } | null;
   body?: unknown;
   created?: string;
   updated?: string;

@@ -144,7 +144,7 @@ export class SyncEngine {
   }
 
   private isEcho(comment: ExternalComment): boolean {
-    return comment.actor.isConnectorServiceAccount || hasSyncMarker(comment.body);
+    return comment.actor.isConnectorServiceAccount || comment.actor.isBot === true || hasSyncMarker(comment.body);
   }
 
   private recentHumanComments(comments: ExternalComment[]): ExternalComment[] {

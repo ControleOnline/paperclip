@@ -43,6 +43,8 @@ export interface ExternalActor {
   mappedUserId: string | null;
   mappedAgentId: string | null;
   isConnectorServiceAccount: boolean;
+  /** An app (bot) account; its comments never reopen or wake. */
+  isBot?: boolean;
 }
 
 export interface ExternalTaskRef {

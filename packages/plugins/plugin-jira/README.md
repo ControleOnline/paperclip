@@ -86,7 +86,7 @@ Prerequisite: every agent that receives these issues needs a Jira reading tool (
 - A reopen (a status of `reopenStatuses`, or a new human comment while the issue is `in_review` or `done`) posts only
   "A task ABC-123 foi **rejeitada**. Leia os motivos em <link of the comment, else of the task> e dê atenção a todos os comentários da task antes de executar conforme o seu escopo.", moves the issue to `todo`, and wakes the assignee.
 - A new human comment on open work posts a pointer to it and wakes the assignee (`wakeOnExternalComment`).
-- Comments never get copied. The connector's own comments, comments with a sync marker, and `/paperclip` commands are ignored.
+- Comments never get copied. The connector's own comments, app (bot) accounts, comments with a sync marker, and `/paperclip` commands are ignored.
 - Upgrading from the full body: an issue whose description nobody edited in Paperclip gets the pointer at its next sync;
   an edited description is kept. In pointer mode a Paperclip edit of the description never opens a field conflict.
 
