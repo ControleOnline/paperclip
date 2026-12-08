@@ -1,5 +1,5 @@
 import { trimTrailingSlashes } from "./trello-client.js";
-import type { ReopenPolicy, SyncMode } from "./types.js";
+import type { ImportBody, ReopenPolicy, SyncMode } from "./types.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -42,6 +42,12 @@ export interface TrelloConnectorConfig {
   projectId: string | null;
   goalId: string | null;
   paperclipBaseUrl: string | null;
+  /**
+   * pointer (default): the issue body only tells the agent to read the whole
+   * Trello card, comments included. full: the legacy copy of the description
+   * and of up to maxImportedComments comments.
+   */
+  importBody: ImportBody;
   maxImportedComments: number;
   routingRules: RoutingRuleConfig[];
   defaultAgentId: string | null;
@@ -51,6 +57,8 @@ export interface TrelloConnectorConfig {
   syncMode: SyncMode;
   reopenPolicy: ReopenPolicy;
   wakeOnExternalComment: boolean;
+  /** A new human comment reopens an issue that is done or in review. */
+  reopenOnExternalComment: boolean;
   wakeDebounceSeconds: number;
   reconcileBatchSize: number;
   pollOverlapMinutes: number;
@@ -188,6 +196,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     projectId: optStr(input.projectId),
     goalId: optStr(input.goalId),
     paperclipBaseUrl: trimOrNull(optStr(input.paperclipBaseUrl)),
+    importBody: pick(input.importBody, ["pointer", "full"] as const, "pointer"),
     maxImportedComments: num(input.maxImportedComments, 20, 0, 100),
     routingRules,
     defaultAgentId: optStr(routingRaw.defaultAgentId),
@@ -197,6 +206,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     syncMode: pick(input.syncMode, ["import_only", "bidirectional"] as const, "bidirectional"),
     reopenPolicy: pick(input.reopenPolicy, ["reopen", "follow_up"] as const, "reopen"),
     wakeOnExternalComment: bool(input.wakeOnExternalComment, true),
+    reopenOnExternalComment: bool(input.reopenOnExternalComment, true),
     wakeDebounceSeconds: num(input.wakeDebounceSeconds, 60, 0, 3600),
     reconcileBatchSize: num(input.reconcileBatchSize, 25, 1, 100),
     pollOverlapMinutes: num(input.pollOverlapMinutes, 5, 1, 1440),

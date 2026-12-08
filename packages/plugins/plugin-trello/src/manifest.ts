@@ -79,7 +79,14 @@ const manifest: PaperclipPluginManifestV1 = {
       projectId: { type: "string", title: "Paperclip project ID" },
       goalId: { type: "string", title: "Paperclip goal ID" },
       paperclipBaseUrl: { type: "string", title: "Paperclip base URL for backlinks", description: "Example: https://paperclip.example.com/ABC" },
-      maxImportedComments: { type: "number", title: "Comments copied into the issue", default: 20 },
+      importBody: {
+        type: "string",
+        title: "Issue body",
+        enum: ["pointer", "full"],
+        default: "pointer",
+        description: "pointer: the issue only tells the agent to read the whole Trello card, comments included; the agent needs a Trello reading tool. full: copies the description and comments into the issue.",
+      },
+      maxImportedComments: { type: "number", title: "Comments copied into the issue (full body only)", default: 20 },
       syncMode: {
         type: "string",
         title: "Sync mode",
@@ -89,6 +96,12 @@ const manifest: PaperclipPluginManifestV1 = {
       },
       reopenPolicy: { type: "string", enum: ["reopen", "follow_up"], default: "reopen" },
       wakeOnExternalComment: { type: "boolean", default: true },
+      reopenOnExternalComment: {
+        type: "boolean",
+        title: "Reopen on a new comment",
+        default: true,
+        description: "A new human comment on the card reopens an issue that is done or in review and wakes its assignee.",
+      },
       wakeDebounceSeconds: { type: "number", default: 60 },
       reconcileBatchSize: { type: "number", default: 25, description: "Linked cards missing from the board checked per poll." },
       pollOverlapMinutes: { type: "number", default: 5 },

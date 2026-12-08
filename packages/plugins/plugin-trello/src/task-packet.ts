@@ -62,6 +62,21 @@ export function renderPacket(input: PacketInput): string {
   return sections.join("\n");
 }
 
+/** Issue body in pointer mode: the agent reads the card at the source. */
+export function renderPointer(card: ExternalCard): string {
+  return `Leia a task ${card.cardKey} inteira no Trello (${card.url ?? card.cardKey}), **incluindo todos os comentários**, e execute conforme o seu escopo.`;
+}
+
+/** Reopen note in pointer mode. `reasonUrl` is the rejection comment, else the card. */
+export function renderRejection(cardKey: string, reasonUrl: string): string {
+  return `A task ${cardKey} foi **rejeitada**. Leia os motivos em ${reasonUrl} e dê atenção a todos os comentários da task antes de executar conforme o seu escopo.`;
+}
+
+/** New-comment note in pointer mode, for an issue that is still open. */
+export function renderNewComments(cardKey: string, url: string): string {
+  return `Há comentário novo na task ${cardKey} (${url}). Releia a task ${cardKey} inteira no Trello, incluindo os comentários novos, e execute conforme o seu escopo.`;
+}
+
 export function syncMarker(connectorInstanceId: string): string {
   return `[${SYNC_MARKER_PREFIX}${connectorInstanceId}]`;
 }

@@ -14,8 +14,8 @@ async function finished(overrides: Record<string, unknown> = {}) {
 }
 
 describe("reopen lists", () => {
-  it("reopens a finished task when the card enters a reopen list, with the reason", async () => {
-    const { env, issue } = await finished();
+  it("reopens a finished task when the card enters a reopen list, with the reason (full body)", async () => {
+    const { env, issue } = await finished({ importBody: "full" });
     expect(env.fake.cards.get("card-1")!.idList).toBe(LISTS.done.id);
     env.fake.addComment("card-1", "Approved, please ship it.");
     env.fake.move("card-1", LISTS.deploy);
