@@ -228,7 +228,7 @@ import {
   resolveBundledPluginInstalls,
   resolveManagedBundledPluginKeys,
 } from "./services/bundled-plugins.js";
-import { findForkPluginBundleRoot, syncForkPlugins } from "./services/fork-plugin-sync.js";
+import { findForkPluginBundleRoot, recordForkPluginRelocations, resolveForkPluginStableRoot, syncForkPlugins } from "./services/fork-plugin-sync.js";
 import { createBundledPluginPackageResolver } from "./services/bundled-plugin-package.js";
 import { readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
 import {
@@ -1461,7 +1461,16 @@ export async function createApp(
   // ControleOnline fork (#34): bring the fork plugins installed from a local
   // path to the build shipped with this payload before anything loads them.
   const forkPluginsSynced = pluginRegistry.listInstalled()
-    .then((installed) => { syncForkPlugins({ bundleRoot: findForkPluginBundleRoot(), installed, logger }); })
+    .then(async (installed) => {
+      const results = syncForkPlugins({
+        bundleRoot: findForkPluginBundleRoot(),
+        installed,
+        logger,
+        stableRoot: resolveForkPluginStableRoot(),
+      });
+      // #74: installs moved out of a payload get their new path; id and config stay.
+      await recordForkPluginRelocations(results, pluginRegistry, logger);
+    })
     .catch((err) => { logger.warn({ err }, "fork plugin sync skipped"); });
   const bundledPluginManifestsReady = forkPluginsSynced.then(() => ensureBundledPlugins(
     bundledPluginInstalls,
