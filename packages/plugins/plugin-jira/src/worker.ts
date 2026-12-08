@@ -1,5 +1,5 @@
 import { PLUGIN_RPC_ERROR_CODES, definePlugin, runWorker, type PluginContext, type PluginWebhookInput } from "@paperclipai/plugin-sdk";
-import { createJiraClient } from "./auth.js";
+import { SecretCache, createJiraClient } from "./auth.js";
 import { parseConfig, type JiraConnectorConfig } from "./config.js";
 import type { FetchLike } from "./jira-client.js";
 import { HealthStore, LinkStore, emptyHealth, recordError } from "./link-store.js";
@@ -10,7 +10,12 @@ import { parseWebhook, verifySignature } from "./webhook.js";
 export interface JiraPluginOptions {
   fetch?: FetchLike;
   now?: () => Date;
+  /** Delay before the first retry of a failed outbound projection; it doubles per attempt. */
+  outboundRetryBaseMs?: number;
 }
+
+const OUTBOUND_RETRY_BASE_MS = 30_000;
+const OUTBOUND_RETRY_ATTEMPTS = 6;
 
 const RESOLUTIONS = ["keep_external", "dismiss", "unlink"] as const;
 
@@ -41,6 +46,10 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
   let host: PluginContext | null = null;
   const locks = new Map<string, Promise<unknown>>();
   const now = options.now ?? (() => new Date());
+  const secrets = new SecretCache(() => now().getTime());
+  const retryBaseMs = options.outboundRetryBaseMs ?? OUTBOUND_RETRY_BASE_MS;
+  /** Outbound projections that failed, per company: issue id -> attempts (#61). */
+  const pendingProjections = new Map<string, Map<string, number>>();
 
   function serialize<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const previous = locks.get(key) ?? Promise.resolve();
@@ -70,10 +79,15 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
       const fetchImpl: FetchLike = options.fetch ?? ((url, init) => ctx.http.fetch(url, init));
       let engine: SyncEngine | null = null;
       try {
-        const client = await createJiraClient(ctx, companyId, config, fetchImpl);
+        const client = await createJiraClient(ctx, companyId, config, fetchImpl, secrets);
         engine = await SyncEngine.open({ ctx, pluginId: ctx.manifest.id ?? PLUGIN_ID, companyId, config, client, now });
-        return await fn(engine);
+        const errorsBefore = engine.health.errors.length;
+        const result = await fn(engine);
+        // Jira rejected the token: resolve a fresh one next time.
+        if (engine.health.errors.slice(errorsBefore).some((e) => e.category === "provider_auth")) secrets.forget(companyId);
+        return result;
       } catch (error) {
+        if (typeof error === "object" && error !== null && (error as { category?: unknown }).category === "provider_auth") secrets.forget(companyId);
         const store = new HealthStore(ctx, companyId, `jira:${config.siteHost}:${companyId}`);
         const health = engine?.health ?? (await store.read());
         const category = typeof error === "object" && error !== null && "category" in error ? (error as { category: never }).category : "provider_request";
@@ -84,6 +98,35 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
         if (engine) await engine.close();
       }
     });
+  }
+
+  /**
+   * Projects a Paperclip status change to Jira. A failed projection (the host
+   * rate-limiting secret resolution, Jira throttling) is retried with backoff
+   * and again on every sync until it goes through (#61).
+   */
+  async function projectIssue(ctx: PluginContext, companyId: string, issueId: string): Promise<void> {
+    try {
+      await withEngine(ctx, companyId, (engine) => engine.onIssueUpdated(issueId));
+      pendingProjections.get(companyId)?.delete(issueId);
+    } catch (error) {
+      let queue = pendingProjections.get(companyId);
+      if (!queue) pendingProjections.set(companyId, (queue = new Map()));
+      const attempts = (queue.get(issueId) ?? 0) + 1;
+      queue.set(issueId, attempts);
+      const retryInMs = attempts <= OUTBOUND_RETRY_ATTEMPTS ? retryBaseMs * 2 ** (attempts - 1) : null;
+      ctx.logger.warn("jira outbound projection failed", {
+        issueId,
+        error: error instanceof Error ? error.message : String(error),
+        attempts,
+        retryInMs: retryInMs ?? "next sync",
+      });
+      if (retryInMs === null) return;
+      const timer = setTimeout(() => {
+        if (pendingProjections.get(companyId)?.has(issueId)) void projectIssue(ctx, companyId, issueId);
+      }, retryInMs);
+      (timer as { unref?: () => void }).unref?.();
+    }
   }
 
   async function companyIds(ctx: PluginContext): Promise<string[]> {
@@ -135,7 +178,18 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
         const failures: string[] = [];
         for (const { companyId } of companies) {
           try {
-            const stats = await withEngine(ctx, companyId, async (engine) => ({ ...(await engine.poll(full)), lastError: engine.health.lastError?.message ?? null }));
+            const stats = await withEngine(ctx, companyId, async (engine) => {
+              const result = await engine.poll(full);
+              for (const issueId of [...(pendingProjections.get(companyId)?.keys() ?? [])]) {
+                try {
+                  await engine.onIssueUpdated(issueId);
+                  pendingProjections.get(companyId)?.delete(issueId);
+                } catch {
+                  result.errors += 1;
+                }
+              }
+              return { ...result, lastError: engine.health.lastError?.message ?? null };
+            });
             if (stats) ctx.logger.info("jira sync finished", { companyId, ...stats });
             if (stats && stats.errors > 0) failures.push(`${companyId}: ${stats.errors} error(s)${stats.lastError ? `, last: ${stats.lastError}` : ""}`);
           } catch (error) {
@@ -151,11 +205,7 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
 
       ctx.events.on("issue.updated", async (event) => {
         if (!event.entityId) return;
-        try {
-          await withEngine(ctx, event.companyId, (engine) => engine.onIssueUpdated(event.entityId as string));
-        } catch (error) {
-          ctx.logger.warn("jira outbound projection failed", { issueId: event.entityId, error: error instanceof Error ? error.message : String(error) });
-        }
+        await projectIssue(ctx, event.companyId, event.entityId);
       });
 
       ctx.data.register("health", async (params) => {

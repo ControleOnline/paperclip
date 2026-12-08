@@ -207,7 +207,11 @@ export class SyncEngine {
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
     stats.reconciled = await this.reconcile(seen);
-    if (stats.errors === 0 && this.health.status !== "paused") this.health.status = "healthy";
+    if (stats.errors === 0) {
+      // A clean sync clears the error the last failure left behind (#61).
+      this.health.lastError = null;
+      if (this.health.status !== "paused") this.health.status = "healthy";
+    }
     return stats;
   }
 
@@ -754,12 +758,20 @@ export class SyncEngine {
     if (!link || link.status === "paused" || link.status === "unlinked") return false;
     const issue = await this.issue(issueId);
     if (!issue || issue.status === link.baseSnapshot.paperclipStatus) return false;
+    const previousStatus = link.baseSnapshot.paperclipStatus;
     link.baseSnapshot.paperclipStatus = issue.status;
     try {
       await this.outbound.projectStatus(link, issue);
+      if (link.status === "error" && link.transitions.at(-1)?.cause === "outbound_failed") {
+        transitionLink(link, "healthy", "outbound_retried", this.nowIso());
+      }
     } catch (error) {
       recordError(this.health, { ...errorOf(error), message: `project ${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
       transitionLink(link, "error", "outbound_failed", this.nowIso(), errorOf(error).message);
+      // Not projected yet: keep the old status so a retry projects it (#61).
+      link.baseSnapshot.paperclipStatus = previousStatus;
+      await this.links.save(link);
+      throw error;
     }
     await this.links.save(link);
     return true;

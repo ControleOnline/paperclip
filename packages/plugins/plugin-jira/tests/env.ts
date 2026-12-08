@@ -1,7 +1,7 @@
 import { vi } from "vitest";
 import { createTestHarness } from "@paperclipai/plugin-sdk/testing";
 import manifest, { SYNC_JOB_KEY } from "../src/manifest.js";
-import { createJiraPlugin } from "../src/worker.js";
+import { createJiraPlugin, type JiraPluginOptions } from "../src/worker.js";
 import { FakeJira, SITE } from "./fake-jira.js";
 
 export const COMPANY = "co-1";
@@ -44,7 +44,7 @@ export function baseConfig(overrides: Record<string, unknown> = {}): Record<stri
   };
 }
 
-export async function createEnv(configOverrides: Record<string, unknown> = {}) {
+export async function createEnv(configOverrides: Record<string, unknown> = {}, pluginOptions: Omit<JiraPluginOptions, "fetch" | "now"> = {}) {
   const fake = new FakeJira();
   let now = Date.parse("2026-12-04T12:00:00.000Z");
   const clock = {
@@ -58,7 +58,7 @@ export async function createEnv(configOverrides: Record<string, unknown> = {}) {
     companies: [{ id: COMPANY, name: "Acme" } as never],
     agents: AGENTS.map((a) => ({ ...a, companyId: COMPANY }) as never),
   });
-  const plugin = createJiraPlugin({ fetch: fake.fetch, now: clock.now });
+  const plugin = createJiraPlugin({ ...pluginOptions, fetch: fake.fetch, now: clock.now });
   await plugin.definition.setup(harness.ctx);
   const wake = vi.spyOn(harness.ctx.issues, "requestWakeup");
   const sync = async () => {
