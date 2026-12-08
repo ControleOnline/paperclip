@@ -706,11 +706,17 @@ function buildAcpLoginProbeUnavailableCheck(
  * carries only fixed text plus the reset the provider stated, as
  * "Retry in N minutes.", so verification waits until then.
  */
+const PROBE_LIMIT_SCAN_CHARS = 16_384;
+
 export function buildClaudeProbeLimitCheck(
   prefix: "claude" | "claude_acp",
   surface: { parsed?: Record<string, unknown> | null; stdout?: string | null; stderr?: string | null },
   now = new Date(),
 ): AdapterEnvironmentCheck | null {
+  // The limit wording sits at the end of the probe output. Bound what the
+  // classifiers scan, so a long or hostile probe output costs a fixed amount.
+  const tail = (text: string | null | undefined) => (text ?? "").slice(-PROBE_LIMIT_SCAN_CHARS);
+  surface = { parsed: surface.parsed, stdout: tail(surface.stdout), stderr: tail(surface.stderr) };
   if (isClaudeProviderQuotaError(surface)) {
     const resetAt = extractClaudeRetryNotBefore(surface, now);
     const minutes = resetAt ? Math.max(1, Math.ceil((resetAt.getTime() - now.getTime()) / 60_000)) : null;
