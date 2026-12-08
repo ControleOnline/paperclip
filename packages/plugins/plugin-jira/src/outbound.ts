@@ -59,7 +59,24 @@ export class OutboundEngine {
     const key = `${link.id}:${effectKey}`;
     if (link.outboundKeys.includes(key)) return false;
     const text = `${body}\n\n${footer(this.deps, issue)}`;
-    const commentId = await this.deps.client.addComment(link.externalTaskId, textToAdf(text), "paperclip.sync", { idempotencyKey: key, instance: this.deps.instanceId });
+    let commentId: string;
+    try {
+      commentId = await this.deps.client.addComment(link.externalTaskId, textToAdf(text), "paperclip.sync", { idempotencyKey: key, instance: this.deps.instanceId });
+    } catch (error) {
+      // ControleOnline fork (#82): Jira refusing the comment (4xx: invalid
+      // body, or the issue does not take comments) will not change on retry,
+      // so it is a warning on that issue, not a sync failure; the comment is
+      // marked done so it is not posted again every cycle.
+      const status = (error as { status?: unknown })?.status;
+      const category = (error as { category?: unknown })?.category;
+      if (category !== "provider_status" || typeof status !== "number" || status < 400 || status >= 500) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      const warning = `${link.externalKey}: write-back comment skipped: ${message}`;
+      if (!this.deps.health.warnings.includes(warning)) this.deps.health.warnings.push(warning);
+      this.deps.ctx.logger.warn("jira write-back comment rejected", { companyId: this.deps.companyId, externalKey: link.externalKey, effect: effectKey, error: message });
+      link.outboundKeys.push(key);
+      return false;
+    }
     link.outboundKeys.push(key);
     link.lastOutboundAt = this.deps.now().toISOString();
     await this.audit(link, `Posted Jira comment on ${link.externalKey}`, { idempotencyKey: key, externalCommentId: commentId });

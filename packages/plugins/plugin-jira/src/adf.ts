@@ -221,8 +221,30 @@ export function adfToMarkdown(input: unknown): AdfConversion {
   return { markdown: neutralizeMentions(markdown), lossyNodes: [...ctx.lossy].sort() };
 }
 
+/** Jira rejects a comment over 32 767 characters; keep a margin for the ADF marks. */
+export const ADF_COMMENT_MAX_CHARS = 30_000;
+const TRUNCATED_NOTE = "\n\n(truncated by Paperclip)";
+
+/**
+ * ControleOnline fork (#82): the text as Jira accepts it in a comment: no
+ * control characters (other than tab and newline), line endings as \n, never
+ * empty and within the size limit (the end, where the sync marker is, kept).
+ */
+export function sanitizeCommentText(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  let clean = text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+  if (clean.length > ADF_COMMENT_MAX_CHARS) {
+    // The last paragraph (the footer with the sync marker) is kept when short.
+    const footerAt = clean.lastIndexOf("\n\n");
+    const tail = footerAt >= 0 && clean.length - footerAt <= 1000 ? clean.slice(footerAt) : "";
+    const head = clean.slice(0, ADF_COMMENT_MAX_CHARS - tail.length - TRUNCATED_NOTE.length);
+    clean = `${head}${TRUNCATED_NOTE}${tail}`;
+  }
+  return clean.trim().length > 0 ? clean : "(empty)";
+}
+
 export function textToAdf(text: string): AdfNode {
-  const paragraphs = text.split(/\n{2,}/).map((p) => p.trim()).filter((p) => p.length > 0);
+  const paragraphs = sanitizeCommentText(text).split(/\n{2,}/).map((p) => p.trim()).filter((p) => p.length > 0);
   return {
     type: "doc",
     attrs: { version: 1 },

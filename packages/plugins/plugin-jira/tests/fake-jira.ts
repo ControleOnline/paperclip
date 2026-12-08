@@ -62,6 +62,8 @@ function tick(): string {
 export class FakeJira {
   issues = new Map<string, FakeIssue>();
   comments = new Map<string, FakeComment[]>();
+  /** When set, POST comment answers 400 with this body. */
+  commentRejection: { errorMessages?: string[]; errors?: Record<string, string> } | null = null;
   requests: FakeRequest[] = [];
   remoteLinks: Array<{ issueId: string; globalId: string; url: string }> = [];
   transitionsApplied: Array<{ issueId: string; transitionId: string }> = [];
@@ -197,6 +199,7 @@ export class FakeJira {
         return json({ comments: structuredClone(all), total: all.length, startAt: 0 });
       }
       if (sub === "/comment" && method === "POST") {
+        if (this.commentRejection) return json(this.commentRejection, 400);
         const comment = this.addComment(issue.id, { accountId: SERVICE_ACCOUNT, displayName: "Paperclip Bot" }, body.body);
         return json({ id: comment.id }, 201);
       }
