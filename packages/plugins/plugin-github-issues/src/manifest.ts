@@ -4,13 +4,12 @@ export const PLUGIN_ID = "paperclip.github-issues";
 export const SYNC_JOB_KEY = "github-issues-sync";
 export const WEBHOOK_KEY = "github";
 
-const CATEGORY_ENUM = ["backlog", "active", "review", "blocked", "terminal"];
 const PAPERCLIP_STATUS_ENUM = ["todo", "in_progress", "in_review", "done", "blocked", "cancelled"];
 
 const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
   apiVersion: 1,
-  version: "0.2.0",
+  version: "0.3.0",
   displayName: "GitHub Issues",
   description: "Imports GitHub issues as Paperclip issues, routes them to agents by label or project column, and writes results back under a policy.",
   author: "Paperclip contributors",
@@ -94,18 +93,17 @@ const manifest: PaperclipPluginManifestV1 = {
       reconcileBatchSize: { type: "number", default: 25 },
       pollOverlapMinutes: { type: "number", default: 5 },
       serviceAccountLogin: { type: "string", title: "GitHub login of the connector identity", description: "Optional. Found from the token when empty." },
-      stateMapping: {
+      openStatuses: {
         type: "array",
-        title: "GitHub state or project column to category",
-        description: "Defaults: open = active, closed = terminal. Keys are \"open\", \"closed\", or a project column name.",
-        items: {
-          type: "object",
-          properties: {
-            status: { type: "string", title: "open, closed, or project column" },
-            category: { type: "string", enum: CATEGORY_ENUM },
-          },
-          required: ["status", "category"],
-        },
+        title: "Status that open a task",
+        items: { type: "string" },
+        description: "Project columns that create or activate the Paperclip task: assigned to the delivery agent, status todo, and woken. \"open\" means an open issue outside any project column. Example: Ready. Only these create tasks. Empty: the legacy state mapping, else \"open\" and the candidate columns.",
+      },
+      reopenStatuses: {
+        type: "array",
+        title: "Status that reopen a task",
+        items: { type: "string" },
+        description: "Project columns that reopen a task already done or in review, for a new round (see the reopen policy). Example: Deploy. They never create a task.",
       },
       routing: {
         type: "object",

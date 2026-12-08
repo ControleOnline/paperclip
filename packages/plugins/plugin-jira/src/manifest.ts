@@ -4,13 +4,12 @@ export const PLUGIN_ID = "paperclip.jira";
 export const SYNC_JOB_KEY = "jira-sync";
 export const WEBHOOK_KEY = "jira";
 
-const CATEGORY_ENUM = ["backlog", "active", "review", "blocked", "terminal"];
 const PAPERCLIP_STATUS_ENUM = ["todo", "in_progress", "in_review", "done", "blocked", "cancelled"];
 
 const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
   apiVersion: 1,
-  version: "0.2.0",
+  version: "0.3.0",
   displayName: "Jira",
   description: "Imports Jira Cloud tasks as Paperclip issues, routes them to agents, and writes results back under a policy.",
   author: "Paperclip contributors",
@@ -88,17 +87,17 @@ const manifest: PaperclipPluginManifestV1 = {
       reconcileBatchSize: { type: "number", default: 25 },
       pollOverlapMinutes: { type: "number", default: 5 },
       serviceAccountId: { type: "string", title: "Jira account ID of the connector identity", description: "Optional. Found from the token when empty." },
-      stateMapping: {
+      openStatuses: {
         type: "array",
-        title: "Jira status to category",
-        items: {
-          type: "object",
-          properties: {
-            status: { type: "string", title: "Jira status name or ID" },
-            category: { type: "string", enum: CATEGORY_ENUM },
-          },
-          required: ["status", "category"],
-        },
+        title: "Status that open a task",
+        items: { type: "string" },
+        description: "Jira statuses (name or ID) that create or activate the Paperclip task: assigned to the delivery agent, status todo, and woken. Only these create tasks. Empty: the legacy state mapping, else the statuses of Jira's In Progress category.",
+      },
+      reopenStatuses: {
+        type: "array",
+        title: "Status that reopen a task",
+        items: { type: "string" },
+        description: "Jira statuses (name or ID) that reopen a task already done or in review, for a new round (see the reopen policy). They never create a task.",
       },
       routing: {
         type: "object",

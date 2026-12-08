@@ -1,6 +1,11 @@
 export const PROVIDER_KEY = "jira";
 
-export type StateCategory = "backlog" | "active" | "review" | "blocked" | "terminal";
+/**
+ * What a Jira status means to the connector: "active" opens or activates the
+ * task, "reopen" starts a new round of a finished one, "terminal" is a status
+ * of the Done category, and "idle" changes nothing.
+ */
+export type StateCategory = "active" | "reopen" | "idle" | "terminal";
 
 export type SyncMode = "import_only" | "export_only" | "bidirectional" | "observer" | "disabled";
 

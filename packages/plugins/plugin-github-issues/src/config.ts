@@ -1,4 +1,4 @@
-import type { ReopenPolicy, RoutingRuleKind, RunMode, StateCategory, SyncMode } from "./types.js";
+import type { ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } from "./types.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -6,9 +6,10 @@ export interface SecretRef {
   version?: number | "latest";
 }
 
+/** Legacy category mapping, read only to migrate it into the status lists. */
 export interface StateMappingEntry {
   status: string;
-  category: StateCategory;
+  category: string;
 }
 
 export interface RoutingRuleConfig {
@@ -61,7 +62,14 @@ export interface GitHubConnectorConfig {
   goalId: string | null;
   paperclipBaseUrl: string | null;
   maxImportedComments: number;
-  stateMapping: StateMappingEntry[];
+  /**
+   * Project columns (or "open": an open issue outside any column) that create
+   * or activate the task: assigned to the delivery agent, todo, and woken.
+   * Normalized names.
+   */
+  openStatuses: string[];
+  /** Project columns that reopen a task already done or in review. Normalized names. */
+  reopenStatuses: string[];
   routingRules: RoutingRuleConfig[];
   agentLabelPrefix: string;
   defaultAgentId: string | null;
@@ -88,7 +96,6 @@ export interface ParsedConfig {
   warnings: string[];
 }
 
-const CATEGORIES: StateCategory[] = ["backlog", "active", "review", "blocked", "terminal"];
 const SYNC_MODES: SyncMode[] = ["import_only", "export_only", "bidirectional", "observer", "disabled"];
 const RUN_MODES: RunMode[] = ["paperclip_controlled", "symphony_compatible", "external_observer"];
 const RULE_KINDS: RoutingRuleConfig["kind"][] = ["label", "project_column", "user_mapping"];
@@ -167,6 +174,37 @@ function deliveryAgent(routingRaw: Record<string, unknown>): string | null {
   return optStr(routingRaw.defaultAgentId) ? null : DEFAULT_DELIVERY_AGENT;
 }
 
+/** The key that matches an open issue outside any project column. */
+export const OPEN_ISSUE_KEY = "open";
+
+/**
+ * The status lists of the panel. A list left empty falls back to the legacy
+ * stateMapping, migrated on load: its "active" entries open a task (and, as
+ * before, an issue outside any column opens one unless "open" was mapped to
+ * another category). With neither, an open issue outside any column and every
+ * candidate column open a task.
+ */
+function statusLists(
+  input: Record<string, unknown>,
+  project: ProjectConfig | null,
+  warnings: string[],
+): { open: string[]; reopen: string[] } {
+  const reopen = strings(input.reopenStatuses).map(normalizeName);
+  const explicit = strings(input.openStatuses).map(normalizeName);
+  if (explicit.length > 0) return { open: explicit, reopen };
+  const legacy = records(input.stateMapping)
+    .map((entry) => ({ status: normalizeName(str(entry.status)), category: str(entry.category) }))
+    .filter((entry) => entry.status.length > 0);
+  if (legacy.length > 0) {
+    const open = legacy.filter((entry) => entry.category === "active").map((entry) => entry.status);
+    if (!legacy.some((entry) => entry.status === OPEN_ISSUE_KEY)) open.push(OPEN_ISSUE_KEY);
+    const unique = [...new Set(open.filter((status) => status !== "closed"))];
+    warnings.push(`stateMapping is deprecated and was migrated: "Status that open a task" = ${unique.join(", ") || "(none)"}. Save the settings with the status lists to drop it.`);
+    return { open: unique, reopen };
+  }
+  return { open: [...new Set([...(project?.columns ?? []).map(normalizeName), OPEN_ISSUE_KEY])], reopen };
+}
+
 export function parseConfig(raw: Record<string, unknown> | null | undefined): ParsedConfig {
   const input = raw ?? {};
   const errors: string[] = [];
@@ -190,16 +228,6 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
       continue;
     }
     repositories.push(`${repoOwner}/${repoName}`);
-  }
-
-  const stateMapping: StateMappingEntry[] = [];
-  for (const entry of records(input.stateMapping)) {
-    const status = str(entry.status);
-    if (!status || !CATEGORIES.includes(entry.category as StateCategory)) {
-      warnings.push(`Ignored invalid stateMapping entry for "${status}"`);
-      continue;
-    }
-    stateMapping.push({ status: normalizeName(status), category: entry.category as StateCategory });
   }
 
   const routingRules: RoutingRuleConfig[] = [];
@@ -235,6 +263,8 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     }
     : null;
 
+  const statuses = statusLists(input, project, warnings);
+
   const config: GitHubConnectorConfig = {
     enabled: bool(input.enabled, false),
     authMode: pick(input.authMode, ["token", "connection"] as const, "token"),
@@ -252,7 +282,8 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     goalId: optStr(input.goalId),
     paperclipBaseUrl: optStr(input.paperclipBaseUrl)?.replace(/\/+$/, "") ?? null,
     maxImportedComments: num(input.maxImportedComments, 20, 0, 100),
-    stateMapping,
+    openStatuses: statuses.open,
+    reopenStatuses: statuses.reopen,
     routingRules,
     agentLabelPrefix: typeof routingRaw.agentLabelPrefix === "string" ? normalizeName(routingRaw.agentLabelPrefix) : "agent:",
     defaultAgentId: optStr(routingRaw.defaultAgentId),

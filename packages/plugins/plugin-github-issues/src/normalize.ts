@@ -1,4 +1,4 @@
-import { normalizeName, type GitHubConnectorConfig } from "./config.js";
+import { OPEN_ISSUE_KEY, normalizeName, type GitHubConnectorConfig } from "./config.js";
 import type { GitHubRawComment, GitHubRawIssue, GitHubRawUser, ProjectItemState } from "./github-client.js";
 import { PROVIDER_KEY, type ExternalActor, type ExternalComment, type ExternalTask, type StateCategory } from "./types.js";
 
@@ -39,16 +39,21 @@ export function repositoryOf(raw: GitHubRawIssue, fallback: string | null): stri
   return match?.[1] ?? fallback ?? "";
 }
 
+/**
+ * A closed issue is terminal. An open issue takes its project column, or
+ * "open" outside any column: a reopen status wins over an open status, and
+ * any other state is idle.
+ */
 export function resolveStateCategory(
-  config: Pick<GitHubConnectorConfig, "stateMapping">,
+  config: Pick<GitHubConnectorConfig, "openStatuses" | "reopenStatuses">,
   state: { issueState: "open" | "closed"; column: string | null },
 ): { name: string; category: StateCategory; mapped: boolean } {
-  const find = (name: string | null) => (name ? config.stateMapping.find((m) => m.status === normalizeName(name)) : undefined);
-  if (state.issueState === "closed") return { name: "closed", category: find("closed")?.category ?? "terminal", mapped: true };
-  const byColumn = find(state.column);
-  if (byColumn) return { name: state.column ?? "open", category: byColumn.category, mapped: true };
-  const open = find("open");
-  return { name: state.column ?? "open", category: open?.category ?? "active", mapped: state.column === null || open !== undefined };
+  if (state.issueState === "closed") return { name: "closed", category: "terminal", mapped: true };
+  const name = state.column ?? OPEN_ISSUE_KEY;
+  const key = normalizeName(name);
+  if (config.reopenStatuses.includes(key)) return { name, category: "reopen", mapped: true };
+  if (config.openStatuses.includes(key)) return { name, category: "active", mapped: true };
+  return { name, category: "idle", mapped: false };
 }
 
 export function actorFrom(raw: GitHubRawUser | null | undefined, serviceAccountLogin: string | null): ExternalActor | null {

@@ -11,7 +11,7 @@ function task(overrides: Partial<ExternalTask> = {}, custom: Record<string, unkn
     externalKey: "TMS-1",
     title: "Task",
     description: null,
-    state: { name: "Backlog", category: "backlog" },
+    state: { name: "Backlog", category: "idle" },
     priority: null,
     assignees: [],
     labels: [],
@@ -68,7 +68,7 @@ describe("routing pipeline", () => {
   });
 
   it("matches state lanes by name and user mappings by account id", () => {
-    expect(resolveRoute(task({ state: { name: "Testing", category: "review" } }), config, AGENTS)).toMatchObject({ agentId: "agent-qa", ruleKind: "state_lane" });
+    expect(resolveRoute(task({ state: { name: "Testing", category: "idle" } }), config, AGENTS)).toMatchObject({ agentId: "agent-qa", ruleKind: "state_lane" });
     const assignee = { providerKey: "jira", externalUserId: "acc-dev", displayName: "Dev", mappedUserId: null, mappedAgentId: null, isConnectorServiceAccount: false };
     expect(resolveRoute(task({ assignees: [assignee] }), config, AGENTS)).toMatchObject({ agentId: "agent-dev", ruleKind: "user_mapping" });
   });

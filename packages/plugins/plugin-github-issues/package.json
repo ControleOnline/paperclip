@@ -1,6 +1,6 @@
 {
   "name": "@paperclipai/plugin-github-issues",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "GitHub Issues task source connector for Paperclip following the External Task Protocol",
   "license": "MIT",
   "repository": {

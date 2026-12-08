@@ -132,14 +132,21 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
         const full = job.trigger !== "schedule";
         const companies = await configuredCompanies(ctx, job.companyIds);
         if (companies.length === 0) ctx.logger.info("jira sync skipped: no company has the connector enabled");
+        const failures: string[] = [];
         for (const { companyId } of companies) {
           try {
-            const stats = await withEngine(ctx, companyId, (engine) => engine.poll(full));
+            const stats = await withEngine(ctx, companyId, async (engine) => ({ ...(await engine.poll(full)), lastError: engine.health.lastError?.message ?? null }));
             if (stats) ctx.logger.info("jira sync finished", { companyId, ...stats });
+            if (stats && stats.errors > 0) failures.push(`${companyId}: ${stats.errors} error(s)${stats.lastError ? `, last: ${stats.lastError}` : ""}`);
           } catch (error) {
-            ctx.logger.error("jira sync failed", { companyId, error: error instanceof Error ? error.message : String(error) });
+            const message = error instanceof Error ? error.message : String(error);
+            ctx.logger.error("jira sync failed", { companyId, error: message });
+            failures.push(`${companyId}: ${message}`);
           }
         }
+        // Every company is tried first; then a failed poll fails the job run,
+        // so the run history shows it instead of "succeeded" (#49).
+        if (failures.length > 0) throw new Error(`jira sync failed for ${failures.join("; ")}`);
       });
 
       ctx.events.on("issue.updated", async (event) => {

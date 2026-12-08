@@ -42,24 +42,21 @@ function iso(value: unknown): string | null {
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
+/**
+ * A reopen status wins over an open status (matched by status name or ID).
+ * With no open status configured, Jira's In Progress category opens a task.
+ * Another status of the Done category is terminal; any other status is idle.
+ */
 export function resolveStateCategory(
-  config: Pick<JiraConnectorConfig, "stateMapping">,
+  config: Pick<JiraConnectorConfig, "openStatuses" | "reopenStatuses">,
   status: { id: string | null; name: string; categoryKey: string | null },
 ): { category: StateCategory; mapped: boolean } {
-  const byId = status.id ? config.stateMapping.find((m) => m.status === normalizeName(status.id ?? "")) : undefined;
-  const byName = config.stateMapping.find((m) => m.status === normalizeName(status.name));
-  const hit = byId ?? byName;
-  if (hit) return { category: hit.category, mapped: true };
-  switch (status.categoryKey) {
-    case "new":
-      return { category: "backlog", mapped: true };
-    case "indeterminate":
-      return { category: "active", mapped: true };
-    case "done":
-      return { category: "terminal", mapped: true };
-    default:
-      return { category: "backlog", mapped: false };
-  }
+  const keys = [normalizeName(status.name), ...(status.id ? [normalizeName(status.id)] : [])];
+  if (keys.some((key) => config.reopenStatuses.includes(key))) return { category: "reopen", mapped: true };
+  if (keys.some((key) => config.openStatuses.includes(key))) return { category: "active", mapped: true };
+  if (config.openStatuses.length === 0 && status.categoryKey === "indeterminate") return { category: "active", mapped: true };
+  if (status.categoryKey === "done") return { category: "terminal", mapped: true };
+  return { category: "idle", mapped: false };
 }
 
 export function actorFrom(raw: unknown, serviceAccountId: string | null): ExternalActor | null {

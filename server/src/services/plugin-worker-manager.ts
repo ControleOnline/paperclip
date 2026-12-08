@@ -1013,6 +1013,11 @@ export function createPluginWorkerHandle(
   }
   let nextRequestId = 1;
   const activeInvocations = new Map<string, ActiveInvocation>();
+  // Host-issued ids of running `runJob` calls. A scheduled job acts for the
+  // plugin's configured companies, outside any single company invocation. Its
+  // nested host calls echo this id, so they resolve like proactive calls even
+  // while event or action invocations of the same worker are active (#49).
+  const jobInvocations = new Set<string>();
   // Host-owned execute routes, keyed by the host-issued invocation id. Only an
   // `environmentExecute` call with a log sink registers a route here. The
   // `execute.log` router delivers only through this map — never through the
@@ -2888,6 +2893,15 @@ export function createPluginWorkerHandle(
         Array.from(pendingRequests.values()).some((pending) => pending.invocationId);
       return hasActiveInvocation ? { invalidInvocationScope: true } : {};
     }
+    if (jobInvocations.has(invocationId)) {
+      const jobCompanyId = referencedCompanyId(
+        message.method,
+        (message as { params?: unknown }).params,
+      );
+      return jobCompanyId && proactiveCompanyScopes.has(jobCompanyId)
+        ? { invocationScope: { companyId: jobCompanyId } }
+        : {};
+    }
     const entry = activeInvocations.get(invocationId);
     if (!entry) return { invalidInvocationScope: true };
     return { invocationScope: entry.scope, traceparent: entry.traceparent, providerSpanBudget:entry.providerSpanBudget };
@@ -3337,6 +3351,7 @@ export function createPluginWorkerHandle(
       if (invocation.timer) clearTimeout(invocation.timer);
     }
     activeInvocations.clear();
+    jobInvocations.clear();
   }
 
   // -----------------------------------------------------------------------
@@ -3696,6 +3711,8 @@ export function createPluginWorkerHandle(
       const timeout = resolveRpcCallTimeoutMs(timeoutMs, rpcTimeoutMs);
       const invocationScope = deriveInvocationScope(method, params);
       const invocation = invocationScope ? registerInvocation(invocationScope) : null;
+      const jobInvocationId = !invocation && method === "runJob" ? randomUUID() : null;
+      if (jobInvocationId) jobInvocations.add(jobInvocationId);
       if (invocation && startupContextId) activeInvocations.get(invocation.id)!.startupContextId = startupContextId;
       // Register the host-owned execute route only for an execute call that
       // carries a log sink. The company id comes from the host-derived
@@ -3718,6 +3735,7 @@ export function createPluginWorkerHandle(
         pendingRequests.delete(id);
         clearInvocation(invocation);
         clearExecuteRoute(invocation?.id);
+        if (jobInvocationId) jobInvocations.delete(jobInvocationId);
         fn(value);
       };
 
@@ -3753,7 +3771,11 @@ export function createPluginWorkerHandle(
       try {
         const request = {
           ...createRequest(method, params, id),
-          ...(invocation ? { paperclipInvocation: invocation } : {}),
+          ...(invocation
+            ? { paperclipInvocation: invocation }
+            : jobInvocationId
+              ? { paperclipInvocation: { id: jobInvocationId, scope: {} } as unknown as PluginInvocationContext }
+              : {}),
         };
         sendMessage(request);
       } catch (err) {
@@ -3765,6 +3787,7 @@ export function createPluginWorkerHandle(
         unsettledCalls.delete(id);
         clearInvocation(invocation);
         clearExecuteRoute(invocation?.id);
+        if (jobInvocationId) jobInvocations.delete(jobInvocationId);
         reject(
           new Error(
             `Failed to send "${method}" to worker: ${

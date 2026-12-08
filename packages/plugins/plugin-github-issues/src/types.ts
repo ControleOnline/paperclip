@@ -1,6 +1,11 @@
 export const PROVIDER_KEY = "github_issues";
 
-export type StateCategory = "backlog" | "active" | "review" | "blocked" | "terminal";
+/**
+ * What an external state means to the connector: "active" opens or activates
+ * the task, "reopen" starts a new round of a finished one, "terminal" is a
+ * closed issue, and "idle" changes nothing.
+ */
+export type StateCategory = "active" | "reopen" | "idle" | "terminal";
 
 export type SyncMode = "import_only" | "export_only" | "bidirectional" | "observer" | "disabled";
 

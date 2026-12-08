@@ -39,7 +39,8 @@ Authentication (`authMode`):
 | `repositories` | `["paperclip", "app-community"]` (empty = every repository of the owner) |
 | `labels` | `["paperclip"]` |
 | `project` | `{ "number": 3, "columns": ["Ready"] }` |
-| `stateMapping` | `Ready → active`, `In review → review`, `open → backlog` (defaults: open = active, closed = terminal) |
+| `openStatuses` (Status that open a task) | `Ready`. Project columns (or `open`: an open issue outside any column) that create or activate the task: delivery agent, todo, woken. Only these create tasks. Empty: the legacy `stateMapping` (migrated on load: its `active` entries), else `open` and the candidate columns |
+| `reopenStatuses` (Status that reopen a task) | `Deploy`. Columns that reopen a task already done or in review. Any other column changes nothing; a closed issue is terminal |
 | `routing.deliveryAgent` | agent picked in the settings panel (name, URL key, or ID also work) that receives tasks no rule routes; empty: legacy `routing.defaultAgentId`, else the agent named `Developer` |
 | `routing.reviewerAgent` | optional; agent picked in the settings panel (for example `Manager`). It becomes the issue's review stage and does not execute the task |
 | `routing.triageAgentId` | required; receives issues that match no rule |
