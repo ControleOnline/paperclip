@@ -117,4 +117,13 @@ describeEmbeddedPostgres("routine execution slot and provider limit recovery (Co
     const activity = await db.select().from(activityLog).where(eq(activityLog.entityId, agentId));
     expect(activity.map((row) => row.action)).toContain("agent.recovered_from_provider_limit");
   });
+
+  it("returns an agent to idle when its error reason is generic but its failed run names the quota (#67)", async () => {
+    await seed({ status: "error", errorReason: "Process exited with code 1", updatedAt: new Date("2026-12-06T16:05:00Z") });
+    await run("failed", { errorCode: "adapter_failed", error: "Gemini: RESOURCE_EXHAUSTED, you exhausted your daily quota",
+      createdAt: new Date("2026-12-06T16:04:00Z") });
+    const recovered = await recoverAgentsFromProviderLimitErrors(db, new Date("2026-12-08T16:05:00Z"));
+    expect(recovered).toEqual([expect.objectContaining({ agentId, kind: "quota" })]);
+    expect((await db.select().from(agents).where(eq(agents.id, agentId)))[0]).toMatchObject({ status: "idle", errorReason: null });
+  });
 });

@@ -1,4 +1,5 @@
 import { connectionIntentService } from "./connection-intents.js";
+import { parseProviderRetryDelayMs } from "./provider-limit-failure.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { logger } from "../middleware/logger.js";
 import { createHmac } from "node:crypto";
@@ -47,6 +48,22 @@ export function harnessVerificationDigest(input: {
   return `v2:hmac-sha256:${createHmac("sha256", resolveDecisionSigningSecret()).update("harness-verification-v2:").update(canonical).digest("hex")}`;
 }
 
+/**
+ * ControleOnline fork (#67): a provider usage limit or quota is a wait, not a
+ * failed verification. Verification checks again after the stated reset or
+ * this backoff, with no attempt limit.
+ */
+export const HARNESS_USAGE_LIMITED = "harness_usage_limited";
+export const HARNESS_USAGE_LIMIT_DEFAULT_RETRY_MS = 15 * 60_000;
+const USAGE_LIMIT_CHECK_RE = /_hello_probe_(usage_limited|quota_exhausted|transient_upstream)$/;
+
+function usageLimitRetryAfterMs(result: AdapterEnvironmentTestResult): number {
+  const text = result.checks.filter(check => USAGE_LIMIT_CHECK_RE.test(check.code))
+    .map(check => [check.message, check.hint, check.detail].filter(Boolean).join(" ")).join(" ");
+  const stated = parseProviderRetryDelayMs(text);
+  return stated !== null ? Math.min(Math.max(stated, 60_000), 24 * 60 * 60_000) : HARNESS_USAGE_LIMIT_DEFAULT_RETRY_MS;
+}
+
 export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
   const verified = result.checks.some(check => check.level === "info" &&
     (/hello_probe_(passed|succeeded)$/.test(check.code) || check.code === "ai_connection_api_key_reverified" || check.code === "copilot_metadata_verified"
@@ -54,19 +71,22 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
   const authenticationFailed = result.checks.some(check =>
     check.code === ADAPTER_AUTH_MISSING_CHECK_CODE || check.code === "COPILOT_AUTH_REQUIRED" || /_hello_probe_auth_required$/.test(check.code));
   const incomplete = !verified && (result.status === "warn" || result.checks.some(check => check.code.includes("hello_probe")));
+  const usageLimited = !verified && result.checks.some(check => USAGE_LIMIT_CHECK_RE.test(check.code));
   if (result.status === "fail" || authenticationFailed || incomplete) {
     const has = (suffix: string) => result.checks.some(check => check.code.endsWith(suffix));
     const code = result.checks.some(check => check.code === PLUGIN_RUNNER_AI_CONNECTION_REQUIRED) ? PLUGIN_RUNNER_AI_CONNECTION_REQUIRED
       : result.checks.some(check => check.code === RUNNER_REVISION_MISMATCH_CODE) ? RUNNER_REVISION_MISMATCH_CODE
       : result.checks.some(check => check.level === "error" && check.retryable === true) ? "test_environment_unavailable"
       : authenticationFailed ? "harness_auth_failed"
+      : usageLimited ? HARNESS_USAGE_LIMITED
       : has("_hello_probe_model_unavailable") || has("_model_invalid") ? "harness_model_unavailable"
       : has("_command_unresolvable") ? "harness_command_unavailable"
       : has("_cwd_invalid") ? "harness_cwd_invalid"
       : has("_hello_probe_timed_out") ? "harness_probe_timed_out"
       : has("_hello_probe_unexpected_output") ? "harness_probe_unexpected_output"
       : "harness_test_failed";
-    throw Object.assign(new Error("The harness test failed"), { code });
+    throw Object.assign(new Error("The harness test failed"), { code,
+      ...(code === HARNESS_USAGE_LIMITED ? { retryAfterMs: usageLimitRetryAfterMs(result) } : {}) });
   }
 }
 

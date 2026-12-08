@@ -1,5 +1,5 @@
-import { and, eq } from "drizzle-orm";
-import { agents, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray } from "drizzle-orm";
+import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { Agent } from "@paperclipai/shared";
 import { classifyProviderLimitFailure } from "./provider-limit-failure.js";
 import { readModelFallbackPolicy } from "./model-fallback.js";
@@ -20,11 +20,17 @@ export async function recoverAgentsFromProviderLimitErrors(db: Db, now = new Dat
   const recovered: RecoveredAgent[] = [];
   for (const agent of rows) {
     const restoreAfterMinutes = readModelFallbackPolicy(agent as unknown as Pick<Agent, "runtimeConfig">)?.restoreAfterMinutes;
-    const limit = classifyProviderLimitFailure({
-      errorMessage: agent.errorReason,
-      now: agent.updatedAt,
-      fallbackWaitMs: typeof restoreAfterMinutes === "number" ? restoreAfterMinutes * 60_000 : null,
-    });
+    const fallbackWaitMs = typeof restoreAfterMinutes === "number" ? restoreAfterMinutes * 60_000 : null;
+    // The error reason can be a generic exit message (#67); the failed run
+    // that put the agent in error then names the quota.
+    const [lastFailed] = await db.select({ error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
+        inArray(heartbeatRuns.status, ["failed", "timed_out"])))
+      .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+    const limit = classifyProviderLimitFailure({ errorMessage: agent.errorReason, now: agent.updatedAt, fallbackWaitMs })
+      ?? (lastFailed ? classifyProviderLimitFailure({ errorMessage: lastFailed.error, errorCode: lastFailed.errorCode,
+        now: agent.updatedAt, fallbackWaitMs }) : null);
     if (!limit || limit.retryAt.getTime() > now.getTime()) continue;
     const updated = await db
       .update(agents)
