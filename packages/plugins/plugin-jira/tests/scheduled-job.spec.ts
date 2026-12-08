@@ -60,6 +60,16 @@ describe("scheduled jira-sync job (no company context)", () => {
     await expect(env.harness.runJob(SYNC_JOB_KEY, { trigger: "schedule" })).rejects.toThrow("database unavailable");
   });
 
+  it("fails the run when the poll fails, after trying every company (#49)", async () => {
+    const env = await createJobEnv((companyId) => companyId === COMPANY);
+    env.fake.candidates = () => {
+      throw new Error("Missing or unknown invocation scope");
+    };
+    await expect(env.harness.runJob(SYNC_JOB_KEY, { trigger: "schedule", companyIds: [COMPANY] }))
+      .rejects.toThrow(/jira sync failed for co-1: 1 error\(s\), last: .*Missing or unknown invocation scope/);
+    expect(await env.issues()).toHaveLength(0);
+  });
+
   it("recognises the host scope denial by code and by message", () => {
     expect(isCompanyScopeDenied(scopeDenied("config.get"))).toBe(true);
     expect(isCompanyScopeDenied(new Error(`Plugin "${PLUGIN}" is not allowed to perform "state.get": company context is required`))).toBe(true);

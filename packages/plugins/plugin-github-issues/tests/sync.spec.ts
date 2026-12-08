@@ -204,7 +204,8 @@ describe("inbound import", () => {
     await env.sync();
     const original = env.fake.fetch;
     env.fake.fetch = async (url, init) => (url.includes("/issues?") ? new Response("{}", { status: 401 }) : original(url, init));
-    await env.sync();
+    // The failed poll fails the job run, so the run history shows it (#49).
+    await expect(env.sync()).rejects.toThrow(/github issues sync failed for co-1: 1 error\(s\), last: GitHub rejected credentials/);
     const data = await env.harness.getData<{ health: { lastError: { category: string } } }>("health", { companyId: COMPANY });
     expect(data.health.lastError.category).toBe("provider_auth");
     expect(await env.issues()).toHaveLength(1);
