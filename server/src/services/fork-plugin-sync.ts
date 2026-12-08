@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 
 /**
  * ControleOnline fork (#34): the fork's own plugins (Jira, GitHub Issues) are
@@ -11,11 +12,24 @@ import { fileURLToPath } from "node:url";
  * plugins load, every installed plugin whose package is in that bundle gets
  * the bundled files when they differ. Its configuration stays in the database
  * untouched; the loader then re-reads the manifest from disk.
+ *
+ * ControleOnline fork (#74): a plugin installed straight from a payload
+ * directory (`.../installs/git/<sha>/fork-plugins/<name>`) loses its files when
+ * the deploy prunes that payload. Such an install, or one whose path is already
+ * gone, is copied from the current bundle to a stable instance directory
+ * (`<instance root>/fork-plugins/<name>`); the caller then points
+ * plugins.package_path there, keeping the plugin id and its configuration.
  */
 
 export const FORK_PLUGIN_BUNDLE_DIR = "fork-plugins";
 export const FORK_PLUGIN_BUNDLE_DIR_ENV = "PAPERCLIP_FORK_PLUGIN_BUNDLE_DIR";
 const MAX_PARENT_LEVELS = 8;
+const PAYLOAD_BUNDLE_PATH_RE = /[\\/]installs[\\/]git[\\/][^\\/]+[\\/]fork-plugins(?:[\\/]|$)/;
+
+/** Stable, payload-independent home for fork plugins of this instance. */
+export function resolveForkPluginStableRoot(): string {
+  return path.join(resolvePaperclipInstanceRoot(), FORK_PLUGIN_BUNDLE_DIR);
+}
 
 export interface ForkPluginBundle {
   packageName: string;
@@ -35,7 +49,10 @@ export interface ForkPluginSyncTarget {
 export interface ForkPluginSyncResult {
   pluginKey: string;
   packageName: string;
-  outcome: "updated" | "current" | "failed";
+  pluginId: string;
+  outcome: "updated" | "current" | "relocated" | "failed";
+  /** The new install path when the plugin was relocated. */
+  packagePath?: string;
   fromVersion?: string | null;
   toVersion?: string;
   error?: string;
@@ -124,6 +141,31 @@ function replaceInstalledFiles(bundle: ForkPluginBundle, packagePath: string) {
   if (fs.existsSync(readme)) fs.copyFileSync(readme, path.join(packagePath, "README.md"));
 }
 
+function isInside(child: string, parent: string): boolean {
+  const relative = path.relative(path.resolve(parent), path.resolve(child));
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/** True when the install would vanish with a payload (or already has). */
+export function needsForkPluginRelocation(packagePath: string, bundleRoot: string, stableRoot: string): boolean {
+  if (isInside(packagePath, stableRoot)) return !fs.existsSync(packagePath);
+  if (!fs.existsSync(packagePath)) return true;
+  return isInside(packagePath, bundleRoot) || PAYLOAD_BUNDLE_PATH_RE.test(path.resolve(packagePath));
+}
+
+/** Copies the bundle to `<stableRoot>/<dir>` (staged, then swapped in) and returns that path. */
+function copyToStableRoot(bundle: ForkPluginBundle, stableRoot: string): string {
+  const target = path.join(stableRoot, path.basename(bundle.root));
+  if (forkPluginDigest(target) === bundle.digest) return target;
+  fs.mkdirSync(stableRoot, { recursive: true });
+  const staged = `${target}.next`;
+  fs.rmSync(staged, { recursive: true, force: true });
+  fs.cpSync(bundle.root, staged, { recursive: true });
+  fs.rmSync(target, { recursive: true, force: true });
+  fs.renameSync(staged, target);
+  return target;
+}
+
 /**
  * Brings every installed local-path copy of a bundled fork plugin to the
  * payload's build. Never throws: a failure leaves that plugin as it was.
@@ -132,6 +174,8 @@ export function syncForkPlugins(input: {
   bundleRoot: string | null;
   installed: readonly ForkPluginSyncTarget[];
   logger: Logger;
+  /** Where payload-bound installs move to (#74); null keeps them in place. */
+  stableRoot?: string | null;
 }): ForkPluginSyncResult[] {
   if (!input.bundleRoot) return [];
   let bundles: ForkPluginBundle[];
@@ -146,8 +190,15 @@ export function syncForkPlugins(input: {
   for (const plugin of input.installed) {
     const bundle = byName.get(plugin.packageName);
     if (!bundle || !plugin.packagePath || plugin.status === "uninstalled") continue;
-    const base = { pluginKey: plugin.pluginKey, packageName: plugin.packageName };
+    const base = { pluginId: plugin.id, pluginKey: plugin.pluginKey, packageName: plugin.packageName };
     try {
+      if (input.stableRoot && needsForkPluginRelocation(plugin.packagePath, input.bundleRoot, input.stableRoot)) {
+        const packagePath = copyToStableRoot(bundle, input.stableRoot);
+        const result: ForkPluginSyncResult = { ...base, outcome: "relocated", toVersion: bundle.version, packagePath };
+        input.logger.info({ ...result, fromPath: plugin.packagePath }, "fork plugin moved out of the payload to a stable path");
+        results.push(result);
+        continue;
+      }
       if (!fs.existsSync(plugin.packagePath)) throw new Error(`installed path ${plugin.packagePath} is missing`);
       if (path.resolve(plugin.packagePath).startsWith(path.resolve(input.bundleRoot))) {
         results.push({ ...base, outcome: "current", toVersion: bundle.version });
@@ -174,4 +225,24 @@ export function syncForkPlugins(input: {
     }
   }
   return results;
+}
+
+/**
+ * Points plugins.package_path of every relocated plugin at its stable copy
+ * (#74). Only the path changes: the row, its id and its configuration stay.
+ * Never throws.
+ */
+export async function recordForkPluginRelocations(
+  results: readonly ForkPluginSyncResult[],
+  registry: { update(id: string, data: { packagePath: string }): Promise<unknown> },
+  logger: Logger,
+): Promise<void> {
+  for (const result of results) {
+    if (result.outcome !== "relocated" || !result.packagePath) continue;
+    try {
+      await registry.update(result.pluginId, { packagePath: result.packagePath });
+    } catch (err) {
+      logger.warn({ err, pluginKey: result.pluginKey }, "fork plugin path update failed; it may not load");
+    }
+  }
 }
