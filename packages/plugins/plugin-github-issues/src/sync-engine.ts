@@ -5,7 +5,7 @@ import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemSt
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
-import { hash, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { hash, isAgentUnavailable, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderPacket, renderTitle } from "./task-packet.js";
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
@@ -324,7 +324,9 @@ export class SyncEngine {
    * Applies the panel's delivery and reviewer agents to imported issues that
    * are open and not started. An issue moves to the delivery agent only while
    * it still sits with the agent the default route or the triage fallback gave
-   * it, so rule-routed and hand-assigned issues stay put. It is idempotent: the
+   * it, or when that agent is gone (missing, paused, terminated), so its issues
+   * were handed over. Rule-routed and hand-assigned issues stay put. With no
+   * delivery agent, triage-fallback issues follow the triage agent. It is idempotent: the
    * host replays configChanged on every worker start. To respect one active
    * issue per agent, it wakes at most one moved issue per agent, and only when
    * that agent has no issue in progress.
@@ -332,6 +334,7 @@ export class SyncEngine {
   async applyAssignmentConfig(): Promise<{ reassigned: number; reviewersSet: number; woken: number }> {
     const agents = await this.agentList();
     const delivery = resolveDeliveryAgent(this.deps.config, agents);
+    const triage = isAgentUnavailable(agents, this.deps.config.triageAgentId) ? null : this.deps.config.triageAgentId;
     const moved = new Map<string, Array<{ link: TaskLink; issue: Issue }>>();
     let reassigned = 0;
     let reviewersSet = 0;
@@ -341,9 +344,11 @@ export class SyncEngine {
       if (!issue || !NOT_STARTED.has(issue.status) || issue.checkoutRunId || issue.executionRunId) continue;
       const patch: Parameters<PluginContext["issues"]["update"]>[1] = {};
       let assignee = issue.assigneeAgentId ?? null;
-      if (delivery && assignee !== delivery && DEFAULT_ROUTES.has(link.routing.ruleKind) && assignee === link.routing.agentId) {
-        patch.assigneeAgentId = delivery;
-        assignee = delivery;
+      const target = delivery ?? (link.routing.ruleKind === "triage_fallback" ? triage : null);
+      const defaultHolder = assignee === link.routing.agentId || isAgentUnavailable(agents, link.routing.agentId);
+      if (target && assignee !== target && DEFAULT_ROUTES.has(link.routing.ruleKind) && defaultHolder) {
+        patch.assigneeAgentId = target;
+        assignee = target;
       }
       const current = reviewerIds(issue);
       const reviewer = resolveReviewer(this.deps.config, agents, assignee);
@@ -354,9 +359,10 @@ export class SyncEngine {
       const updated = await this.updateIssue(issue.id, patch);
       if (patch.assigneeAgentId) {
         reassigned += 1;
-        link.routing = { ...link.routing, ruleKind: "default_route", agentId: patch.assigneeAgentId };
+        const asDelivery = patch.assigneeAgentId === delivery;
+        link.routing = { ...link.routing, ruleKind: asDelivery ? "default_route" : "triage_fallback", agentId: patch.assigneeAgentId };
         const name = agents.find((a) => a.id === patch.assigneeAgentId)?.name ?? patch.assigneeAgentId;
-        await this.comment(issue.id, `Reassigned to ${name}: it is the delivery agent in the connector settings.`);
+        await this.comment(issue.id, `Reassigned to ${name}: it is the ${asDelivery ? "delivery" : "triage"} agent in the connector settings.`);
         const list = moved.get(patch.assigneeAgentId) ?? [];
         list.push({ link, issue: updated });
         moved.set(patch.assigneeAgentId, list);

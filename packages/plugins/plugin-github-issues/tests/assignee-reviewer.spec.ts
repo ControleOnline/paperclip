@@ -105,4 +105,30 @@ describe("applying the panel's agents to imported issues", () => {
     expect(moved.assigneeAgentId).toBe("agent-dev");
     expect(env.wake).not.toHaveBeenCalled();
   });
+  it("moves imports handed over from a retired default agent, follows a new triage agent, and keeps hand-assigned ones", async () => {
+    const retired = { triageAgentId: "agent-paused", deliveryAgent: "nobody" };
+    const env = await createEnv({ routing: retired });
+    env.fake.addIssue({ number: 1, title: "TMS-1", labels: ["paperclip"] });
+    await env.sync();
+    const imported = (await env.issues()).find((i) => i.title.includes("TMS-1"))!;
+    expect(imported.assigneeAgentId).toBe("agent-paused");
+    // The retired agent's work was handed over to another agent.
+    await env.harness.ctx.issues.update(imported.id, { assigneeAgentId: "agent-qa" }, COMPANY);
+
+    const config = baseConfig({ routing: { triageAgentId: "agent-dev", deliveryAgent: "nobody" } });
+    env.harness.setConfig(config);
+    env.clock.advance(10 * 60_000);
+    await env.plugin.definition.onConfigChanged!(config, { companyId: COMPANY });
+    const moved = (await env.issues()).find((i) => i.id === imported.id)!;
+    expect(moved.assigneeAgentId).toBe("agent-dev");
+    expect((await env.comments(imported.id)).some((c) => c.body.startsWith("Reassigned to Developer: it is the triage agent"))).toBe(true);
+
+    // The default agent is available again, so a person's assignment stays.
+    await env.harness.ctx.issues.update(imported.id, { assigneeAgentId: "agent-qa" }, COMPANY);
+    const next = baseConfig({ routing: { triageAgentId: "agent-dev", deliveryAgent: "Developer" } });
+    env.harness.setConfig(next);
+    env.clock.advance(10 * 60_000);
+    await env.plugin.definition.onConfigChanged!(next, { companyId: COMPANY });
+    expect((await env.issues()).find((i) => i.id === imported.id)!.assigneeAgentId).toBe("agent-qa");
+  });
 });

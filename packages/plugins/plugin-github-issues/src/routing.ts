@@ -153,6 +153,12 @@ export function resolveReviewer(config: GitHubConnectorConfig, agents: RoutableA
  * configured delivery agent, else the legacy default agent ID. Null when
  * neither names an available agent (the triage fallback then applies).
  */
+/** True when the agent is missing or cannot take work (paused, terminated, pending approval). */
+export function isAgentUnavailable(agents: RoutableAgent[], agentId: string | null | undefined): boolean {
+  const agent = agentId ? agents.find((a) => a.id === agentId) : undefined;
+  return !agent || UNAVAILABLE.has(agent.status);
+}
+
 export function resolveDeliveryAgent(config: GitHubConnectorConfig, agents: RoutableAgent[]): string | null {
   const available = (agent: RoutableAgent | null | undefined): agent is RoutableAgent => Boolean(agent) && !UNAVAILABLE.has(agent!.status);
   if (config.deliveryAgent) {
