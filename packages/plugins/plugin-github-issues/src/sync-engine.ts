@@ -6,7 +6,7 @@ import { HealthStore, LinkStore, recordError, transitionLink } from "./link-stor
 import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
 import { hash, isAgentUnavailable, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
-import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderPacket, renderTitle } from "./task-packet.js";
+import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, renderPacket, renderPointer, renderRejection, renderTitle } from "./task-packet.js";
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
 import type { WebhookHint } from "./webhook.js";
@@ -63,6 +63,8 @@ export class SyncEngine {
   private issueCache = new Map<string, Issue>();
   private projectCache = new Map<string, ProjectItemState>();
   private commentCache = new Map<string, ExternalComment[]>();
+  /** Links reopened during the current inbound pass. */
+  private reopenedLinks = new Set<string>();
 
   private constructor(private readonly deps: EngineDeps) {
     this.instanceId = connectorInstanceId(deps.companyId, deps.config);
@@ -200,7 +202,7 @@ export class SyncEngine {
   }
 
   private isEcho(comment: ExternalComment): boolean {
-    return comment.actor.isConnectorServiceAccount || hasSyncMarker(comment.body);
+    return comment.actor.isConnectorServiceAccount || comment.actor.isBot === true || hasSyncMarker(comment.body);
   }
 
   private recentHumanComments(comments: ExternalComment[]): ExternalComment[] {
@@ -209,7 +211,20 @@ export class SyncEngine {
     return comments.filter((c) => !this.isEcho(c) && !parseCommand(c.body)).slice(-max);
   }
 
+  private get pointer(): boolean {
+    return this.deps.config.importBody === "pointer";
+  }
+
+  /** The issue body: a pointer to the GitHub issue, or the legacy full packet. */
+  private async renderBody(task: ExternalTask, routedBy: RoutingDecision["ruleKind"], comments?: ExternalComment[]): Promise<string> {
+    if (this.pointer) return renderPointer(task);
+    const recent = this.recentHumanComments(comments ?? (await this.fetchComments(task)));
+    return renderPacket({ task, comments: recent, syncMode: this.deps.config.syncMode, runMode: this.deps.config.runMode, routedBy });
+  }
+
+  /** What the issue body depends on. A pointer body changes with the title only. */
   private externalHash(task: ExternalTask): string {
+    if (this.pointer) return hash(JSON.stringify(["pointer", task.title]));
     return hash(JSON.stringify([task.title, task.description]));
   }
 
@@ -399,7 +414,7 @@ export class SyncEngine {
     if (!route.agentId) throw new GitHubError("config_invalid", `no routing target for ${task.externalKey}; configure routing.triageAgentId`);
     const comments = await this.fetchComments(task);
     const existing = await this.findExistingIssue(task);
-    const description = renderPacket({ task, comments: this.recentHumanComments(comments), syncMode: this.deps.config.syncMode, runMode: this.deps.config.runMode, routedBy: route.ruleKind });
+    const description = await this.renderBody(task, route.ruleKind, comments);
     const issue = existing ?? await this.deps.ctx.issues.create({
       companyId: this.deps.companyId,
       projectId: this.deps.config.projectId ?? undefined,
@@ -528,6 +543,8 @@ export class SyncEngine {
     if (!observer) issue = await this.syncFields(link, issue, task);
     if (!observer) issue = await this.syncRouting(link, issue, task);
     if (!observer) issue = await this.syncState(link, issue, task, fresh);
+    const reopened = this.reopenedLinks.delete(link.id);
+    if (!observer && !reopened) issue = await this.reactToComments(link, issue, task, fresh);
 
     link.baseSnapshot.stateName = task.state.name;
     link.baseSnapshot.stateCategory = task.state.category;
@@ -554,27 +571,49 @@ export class SyncEngine {
         await this.handleCommand(link, issue, task, command, comment);
         continue;
       }
-      await this.comment(issue.id, `**GitHub comment** (external, untrusted input)\n\n${renderComment(comment)}`);
+      if (!this.pointer) await this.comment(issue.id, `**GitHub comment** (external, untrusted input)\n\n${renderComment(comment)}`);
       fresh.push(comment);
     }
-    if (fresh.length > 0 && this.deps.config.wakeOnExternalComment) {
-      const current = (await this.issue(issue.id)) ?? issue;
-      await this.wake(link, current, "github_external_comment");
-    }
     return fresh;
+  }
+
+  private keyOf(link: TaskLink, task: ExternalTask): string {
+    return task.externalKey ?? link.externalKey ?? link.externalTaskId;
+  }
+
+  /**
+   * New human comments (no echo, no bot, no command) that no state move
+   * answered in this pass. On an issue done or in review they reopen it, like
+   * a rejection; otherwise they wake the assignee. In pointer mode the note
+   * only points at the GitHub issue; it never copies the comment.
+   */
+  private async reactToComments(link: TaskLink, issue: Issue, task: ExternalTask, fresh: ExternalComment[]): Promise<Issue> {
+    if (fresh.length === 0) return issue;
+    const symphony = this.deps.config.runMode === "symphony_compatible";
+    if (this.deps.config.reopenOnExternalComment && symphony && FINISHED.has(issue.status)) {
+      return this.reopen(link, issue, task, fresh, `New GitHub comment on ${this.keyOf(link, task)}`);
+    }
+    if (this.pointer) {
+      const url = fresh[fresh.length - 1]!.url ?? task.url ?? link.externalUrl ?? this.keyOf(link, task);
+      await this.comment(issue.id, renderNewComments(this.keyOf(link, task), url));
+    }
+    if (this.deps.config.wakeOnExternalComment) await this.wake(link, issue, "github_external_comment");
+    return issue;
   }
 
   private async syncFields(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
     const externalHash = this.externalHash(task);
     if (externalHash === link.baseSnapshot.descriptionHash) return issue;
     const paperclipHash = hash(issue.description ?? "");
-    if (paperclipHash !== link.baseSnapshot.paperclipDescriptionHash) {
+    const edited = paperclipHash !== link.baseSnapshot.paperclipDescriptionHash;
+    // A pointer holds no GitHub content, so a Paperclip edit is kept without a conflict.
+    if (edited && !this.pointer) {
       this.openConflict(link, "field", "description", link.baseSnapshot.descriptionHash, externalHash, paperclipHash);
       return issue;
     }
-    const comments = this.recentHumanComments(await this.fetchComments(task));
-    const description = renderPacket({ task, comments, syncMode: this.deps.config.syncMode, runMode: this.deps.config.runMode, routedBy: link.routing.ruleKind });
-    const updated = await this.updateIssue(issue.id, { title: renderTitle(task), description, priority: toPaperclipPriority(task.priority) });
+    const patch: Parameters<PluginContext["issues"]["update"]>[1] = { title: renderTitle(task), priority: toPaperclipPriority(task.priority) };
+    if (!edited) patch.description = await this.renderBody(task, link.routing.ruleKind);
+    const updated = await this.updateIssue(issue.id, patch);
     link.baseSnapshot.title = task.title;
     link.baseSnapshot.descriptionHash = externalHash;
     link.baseSnapshot.paperclipDescriptionHash = hash(updated.description ?? "");
@@ -671,16 +710,20 @@ export class SyncEngine {
   }
 
   private async reopen(link: TaskLink, issue: Issue, task: ExternalTask, fresh: ExternalComment[], move: string): Promise<Issue> {
-    const reasons = fresh.length > 0 ? fresh : this.recentHumanComments(await this.fetchComments(task)).slice(-1);
+    this.reopenedLinks.add(link.id);
+    const reasons = fresh.length > 0 || this.pointer ? fresh : this.recentHumanComments(await this.fetchComments(task)).slice(-1);
+    // Pointer mode links the new rejection comment, else the issue; it never copies it.
+    const reasonUrl = fresh[fresh.length - 1]?.url ?? task.url ?? link.externalUrl ?? this.keyOf(link, task);
+    const rejection = renderRejection(this.keyOf(link, task), reasonUrl);
     const reasonText = reasons.length > 0
       ? `\n\nReason from GitHub (external, untrusted input):\n\n${reasons.map(renderComment).join("\n\n")}`
       : "\n\nGitHub has no new comment that explains the reopen.";
     if (this.deps.config.reopenPolicy === "follow_up") {
-      const followUp = await this.createFollowUp(link, issue, task, move + reasonText);
+      const followUp = await this.createFollowUp(link, issue, task, this.pointer ? rejection : move + reasonText);
       await this.wake(link, followUp, "github_issue_reopened");
       return followUp;
     }
-    await this.comment(issue.id, `${move}. The issue is reopened.${reasonText}`);
+    await this.comment(issue.id, this.pointer ? rejection : `${move}. The issue is reopened.${reasonText}`);
     const updated = await this.updateIssue(issue.id, { status: "todo" });
     link.baseSnapshot.paperclipStatus = "todo";
     await this.wake(link, updated, "github_issue_reopened");
@@ -696,7 +739,9 @@ export class SyncEngine {
       goalId: issue.goalId ?? undefined,
       inheritExecutionWorkspaceFromIssueId: issue.id,
       title: `${renderTitle(task)} (follow-up)`,
-      description: `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n> **External content.** ${UNTRUSTED_NOTICE}\n\n${task.description ?? ""}`,
+      description: this.pointer
+        ? `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n${renderPointer(task)}`
+        : `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n> **External content.** ${UNTRUSTED_NOTICE}\n\n${task.description ?? ""}`,
       status: "todo",
       priority: toPaperclipPriority(task.priority),
       assigneeAgentId: issue.assigneeAgentId ?? link.routing.agentId,
@@ -805,8 +850,7 @@ export class SyncEngine {
       const raw = await this.deps.client.getIssue(link.repository, link.number);
       if (raw && issue) {
         const task = this.normalize({ raw, repository: link.repository });
-        const comments = this.recentHumanComments(await this.fetchComments(task));
-        const description = renderPacket({ task, comments, syncMode: this.deps.config.syncMode, runMode: this.deps.config.runMode, routedBy: link.routing.ruleKind });
+        const description = await this.renderBody(task, link.routing.ruleKind);
         const updated = await this.updateIssue(issue.id, { title: renderTitle(task), description });
         link.baseSnapshot.descriptionHash = this.externalHash(task);
         link.baseSnapshot.paperclipDescriptionHash = hash(updated.description ?? "");

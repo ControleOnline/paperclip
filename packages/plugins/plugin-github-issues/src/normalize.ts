@@ -66,6 +66,7 @@ export function actorFrom(raw: GitHubRawUser | null | undefined, serviceAccountL
     mappedUserId: null,
     mappedAgentId: null,
     isConnectorServiceAccount: serviceAccountLogin !== null && normalizeName(login) === normalizeName(serviceAccountLogin),
+    isBot: raw?.type === "Bot" || login.toLowerCase().endsWith("[bot]"),
   };
 }
 

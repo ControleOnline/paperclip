@@ -79,8 +79,8 @@ describe("write-back policy", () => {
     expect((await env.comments(issue.id)).some((c) => c.body.includes("moved from"))).toBe(false);
   });
 
-  it("reopens finished work when GitHub reopens the issue", async () => {
-    const { env, issue } = await imported();
+  it("reopens finished work when GitHub reopens the issue (full body)", async () => {
+    const { env, issue } = await imported({ importBody: "full" });
     await env.harness.ctx.issues.update(issue.id, { status: "done" }, COMPANY);
     env.fake.touch(1, { state: "closed" });
     await env.sync();

@@ -97,7 +97,7 @@ describe("status lists (#50)", () => {
     env.fake.setColumn(1, "Deploy");
     await env.sync();
     expect((await env.issues())[0]!.status).toBe("todo");
-    expect((await env.comments(issue.id)).some((c) => c.body.includes(`moved from "In Review" to "Deploy". The issue is reopened.`))).toBe(true);
+    expect((await env.comments(issue.id)).some((c) => c.body.includes(`A task ${REPO}#1 foi **rejeitada**`))).toBe(true);
     expect(env.wake).toHaveBeenCalledWith(issue.id, COMPANY, expect.objectContaining({ reason: "github_issue_reopened" }));
   });
 

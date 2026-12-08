@@ -47,6 +47,8 @@ Authentication (`authMode`):
 | `routing.rules` | `label bug → <developer id>`, `project_column QA → <qa id>` |
 | `routing.agentLabelPrefix` | `agent:` (default) |
 | `syncMode` | `import_only` (default, no GitHub writes) or `bidirectional` |
+| `importBody` | `pointer` (default): the issue body only says "read the whole GitHub issue, comments included, and execute it within your scope". `full`: the legacy copy of the body and of up to `maxImportedComments` comments |
+| `reopenOnExternalComment` | `true` by default: a new human comment reopens an issue that is `in_review` or `done` (to `todo`) and wakes the assignee |
 | `writeBack.transitions` | `in_review → addLabels [review], removeLabels [in-progress], column "In review"` |
 | `writeBack.allowPaperclipClosure` | `false` by default: `done` posts a comment only |
 | `paperclipBaseUrl` | needed for backlinks |
@@ -60,6 +62,21 @@ Comment commands in GitHub: `/paperclip assign <agent>`, `/paperclip status`, `/
 
 Actions: `sync-now`, `pause-link`, `resume-link`, `resolve-conflict` (`keep_external`, `dismiss`, `unlink`).
 Data: `health`, `links`, `issue-link`.
+
+### Pointer body and comments
+
+With `importBody: pointer` the GitHub issue stays the source of truth. The Paperclip issue only points at it:
+
+> Leia a task owner/repo#123 inteira no GitHub (https://github.com/owner/repo/issues/123), **incluindo todos os comentários**, e execute conforme o seu escopo.
+
+Prerequisite: every agent that receives these issues needs a GitHub reading tool (`gh`, the GitHub MCP connector, or API access) and reads the issue at the start of each run.
+
+- A reopen (a column of `reopenStatuses`, the issue reopened in GitHub, or a new human comment while the issue is `in_review` or `done`) posts only
+  "A task owner/repo#123 foi **rejeitada**. Leia os motivos em <link of the comment, else of the issue> e dê atenção a todos os comentários da task antes de executar conforme o seu escopo.", moves the issue to `todo`, and wakes the assignee.
+- A new human comment on open work posts a pointer to it and wakes the assignee (`wakeOnExternalComment`).
+- Comments never get copied. The connector's own comments, bot accounts (`type: Bot` or a `[bot]` login), comments with a sync marker, and `/paperclip` commands are ignored.
+- Upgrading from the full body: an issue whose description nobody edited in Paperclip gets the pointer at its next sync;
+  an edited description is kept. In pointer mode a Paperclip edit of the description never opens a field conflict.
 
 ### Delivery and reviewer agents
 
