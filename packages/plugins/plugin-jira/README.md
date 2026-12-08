@@ -45,7 +45,8 @@ Main fields:
 | `enabled` | `true` |
 | `siteUrl` | `https://your-site.atlassian.net` |
 | `jql` | `project = ABC AND status = 10007 AND assignee = <accountId>` |
-| `stateMapping` | `10007 → active`, `Review → active`, `Testing → review`, `Done → terminal` |
+| `openStatuses` (Status that open a task) | `10007` or `Pronto`. Statuses (name or ID) that create or activate the task: delivery agent, todo, woken. Only these create tasks. Empty: the legacy `stateMapping` (migrated on load: its `active` entries), else Jira's In Progress category |
+| `reopenStatuses` (Status that reopen a task) | `Review`. Statuses that reopen a task already done or in review. Any other status changes nothing; the Done category is terminal |
 | `routing.deliveryAgent` | agent picked in the settings panel (name, URL key, or ID also work) that receives tasks no rule routes; empty: legacy `routing.defaultAgentId`, else the agent named `Developer` |
 | `routing.reviewerAgent` | optional; agent picked in the settings panel (for example `Manager`). It becomes the issue's review stage and does not execute the task |
 | `routing.triageAgentId` | required; receives tasks that match no rule |

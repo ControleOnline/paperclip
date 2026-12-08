@@ -1,4 +1,4 @@
-import type { ReopenPolicy, RoutingRuleKind, RunMode, StateCategory, SyncMode } from "./types.js";
+import type { ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } from "./types.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -6,9 +6,10 @@ export interface SecretRef {
   version?: number | "latest";
 }
 
+/** Legacy category mapping, read only to migrate it into the status lists. */
 export interface StateMappingEntry {
   status: string;
-  category: StateCategory;
+  category: string;
 }
 
 export interface RoutingRuleConfig {
@@ -51,7 +52,14 @@ export interface JiraConnectorConfig {
   paperclipBaseUrl: string | null;
   acceptanceCriteriaField: string | null;
   maxImportedComments: number;
-  stateMapping: StateMappingEntry[];
+  /**
+   * Jira statuses (name or ID) that create or activate the task: assigned to
+   * the delivery agent, todo, and woken. Empty: statuses of Jira's In Progress
+   * category. Normalized.
+   */
+  openStatuses: string[];
+  /** Jira statuses (name or ID) that reopen a task already done or in review. Normalized. */
+  reopenStatuses: string[];
   routingRules: RoutingRuleConfig[];
   defaultAgentId: string | null;
   triageAgentId: string | null;
@@ -77,7 +85,6 @@ export interface ParsedConfig {
   warnings: string[];
 }
 
-const CATEGORIES: StateCategory[] = ["backlog", "active", "review", "blocked", "terminal"];
 const SYNC_MODES: SyncMode[] = ["import_only", "export_only", "bidirectional", "observer", "disabled"];
 const RUN_MODES: RunMode[] = ["paperclip_controlled", "symphony_compatible", "external_observer"];
 const RULE_KINDS: RoutingRuleConfig["kind"][] = ["custom_field", "label", "state_lane", "user_mapping"];
@@ -102,6 +109,11 @@ function num(value: unknown, fallback: number, min: number, max: number): number
 
 function pick<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
   return allowed.includes(value as T) ? (value as T) : fallback;
+}
+
+function strings(value: unknown): string[] {
+  const list = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
+  return [...new Set(list.map(str).filter((v) => v.length > 0).map((v) => v.toLowerCase()))];
 }
 
 function records(value: unknown): Record<string, unknown>[] {
@@ -143,6 +155,21 @@ function deliveryAgent(routingRaw: Record<string, unknown>): string | null {
   return optStr(routingRaw.defaultAgentId) ? null : DEFAULT_DELIVERY_AGENT;
 }
 
+/**
+ * The status lists of the panel. An open list left empty falls back to the
+ * legacy stateMapping, migrated on load: its "active" entries open a task.
+ */
+function statusLists(input: Record<string, unknown>, warnings: string[]): { open: string[]; reopen: string[] } {
+  const reopen = strings(input.reopenStatuses);
+  const explicit = strings(input.openStatuses);
+  if (explicit.length > 0) return { open: explicit, reopen };
+  const legacy = records(input.stateMapping);
+  if (legacy.length === 0) return { open: [], reopen };
+  const open = [...new Set(legacy.filter((entry) => entry.category === "active").map((entry) => normalizeName(str(entry.status))).filter(Boolean))];
+  warnings.push(`stateMapping is deprecated and was migrated: "Status that open a task" = ${open.join(", ") || "(none)"}. Save the settings with the status lists to drop it.`);
+  return { open, reopen };
+}
+
 export function parseConfig(raw: Record<string, unknown> | null | undefined): ParsedConfig {
   const input = raw ?? {};
   const errors: string[] = [];
@@ -150,17 +177,6 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
   const { siteUrl, siteHost } = parseSiteUrl(str(input.siteUrl), errors);
   const writeBackRaw = (typeof input.writeBack === "object" && input.writeBack !== null ? input.writeBack : {}) as Record<string, unknown>;
   const routingRaw = (typeof input.routing === "object" && input.routing !== null ? input.routing : {}) as Record<string, unknown>;
-
-  const stateMapping: StateMappingEntry[] = [];
-  for (const entry of records(input.stateMapping)) {
-    const status = str(entry.status);
-    const category = entry.category;
-    if (!status || !CATEGORIES.includes(category as StateCategory)) {
-      warnings.push(`Ignored invalid stateMapping entry for status "${status}"`);
-      continue;
-    }
-    stateMapping.push({ status: normalizeName(status), category: category as StateCategory });
-  }
 
   const routingRules: RoutingRuleConfig[] = [];
   for (const entry of records(routingRaw.rules)) {
@@ -186,6 +202,8 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     transitions.push({ paperclipStatus, transition });
   }
 
+  const statuses = statusLists(input, warnings);
+
   const config: JiraConnectorConfig = {
     enabled: bool(input.enabled, false),
     authMode: pick(input.authMode, ["oauth_connection", "basic"] as const, "oauth_connection"),
@@ -202,7 +220,8 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     paperclipBaseUrl: optStr(input.paperclipBaseUrl)?.replace(/\/+$/, "") ?? null,
     acceptanceCriteriaField: optStr(input.acceptanceCriteriaField),
     maxImportedComments: num(input.maxImportedComments, 20, 0, 100),
-    stateMapping,
+    openStatuses: statuses.open,
+    reopenStatuses: statuses.reopen,
     routingRules,
     defaultAgentId: optStr(routingRaw.defaultAgentId),
     triageAgentId: optStr(routingRaw.triageAgentId),
@@ -237,8 +256,8 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     if (!config.jql) errors.push("jql is required");
     if (!config.triageAgentId) errors.push("routing.triageAgentId is required so every import has an assignee");
   }
-  if (config.stateMapping.length === 0) {
-    warnings.push("stateMapping is empty: Jira status categories are used (To Do=backlog, In Progress=active, Done=terminal)");
+  if (config.openStatuses.length === 0) {
+    warnings.push("\"Status that open a task\" is empty: statuses of Jira's In Progress category open a task");
   }
   return { config, errors, warnings };
 }

@@ -29,6 +29,8 @@ interface RawEntry {
 
 const CLOSED = new Set(["done", "cancelled"]);
 const REOPENABLE = new Set(["done", "cancelled", "in_review"]);
+// A status that reopens a task acts on a finished round only.
+const FINISHED = new Set(["done", "in_review"]);
 const WAKEABLE = new Set(["todo", "in_progress"]);
 const NOT_STARTED = new Set(["backlog", "todo"]);
 const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
@@ -219,7 +221,9 @@ export class SyncEngine {
       return stats;
     }
     const cursor = this.health.pollCursor ? new Date(this.health.pollCursor) : null;
-    const columnFilter = (this.deps.config.project?.columns.length ?? 0) > 0;
+    // A column move does not change the issue's updated_at, so with a project
+    // every poll lists the open issues to see moves into an open status.
+    const columnFilter = this.deps.config.project !== null;
     const incremental = !full && !columnFilter && cursor !== null && !Number.isNaN(cursor.getTime());
     const since = incremental && cursor ? new Date(cursor.getTime() - this.deps.config.pollOverlapMinutes * 60_000).toISOString() : null;
     let entries: RawEntry[] = [];
@@ -291,10 +295,10 @@ export class SyncEngine {
 
   async applyEntry(entry: RawEntry, fromCandidates: boolean): Promise<ApplyOutcome> {
     const task = this.normalize(entry);
-    if (!task.envelope.stateMapped) this.health.warnings.push(`unmapped project column "${task.state.name}" treated as open`);
     const link = await this.links.get(task.externalId);
     if (link) return this.updateLinked(link, task);
-    if (!fromCandidates || !this.isCandidate(task) || task.state.category === "terminal") return "skipped";
+    // Only a status that opens a task creates one.
+    if (!fromCandidates || !this.isCandidate(task) || task.state.category !== "active") return "skipped";
     if (this.deps.config.syncMode === "observer") return "skipped";
     return this.importTask(task);
   }
@@ -600,11 +604,18 @@ export class SyncEngine {
     return this.updateIssue(issue.id, { assigneeAgentId: route.agentId });
   }
 
+  /**
+   * Reacts to a move between external states. Only the panel's status lists
+   * act: an open status activates the task (assigned to the delivery agent
+   * when it still holds a default route, todo, woken) or reopens a finished
+   * one; a reopen status reopens a task that is done or in review; a closed
+   * issue may close or conflict. Any other state is idle. A change of the
+   * lists alone is not a move, so saving the settings never reopens tasks.
+   */
   private async syncState(link: TaskLink, issue: Issue, task: ExternalTask, fresh: ExternalComment[]): Promise<Issue> {
     const prev = link.baseSnapshot;
     const next = task.state;
-    const stateChanged = prev.stateName !== next.name || prev.stateCategory !== next.category;
-    if (!stateChanged) return issue;
+    if (normalizeName(prev.stateName) === normalizeName(next.name)) return issue;
     if (link.expectedExternalState && normalizeName(link.expectedExternalState) === normalizeName(next.name)) {
       link.expectedExternalState = null;
       return issue;
@@ -613,16 +624,18 @@ export class SyncEngine {
     const symphony = this.deps.config.runMode === "symphony_compatible";
     const move = `GitHub ${link.externalKey} moved from "${prev.stateName}" to "${next.name}"`;
 
-    if (next.category === "active") {
-      if (REOPENABLE.has(issue.status)) {
+    if (next.category === "active" || next.category === "reopen") {
+      const reopenable = next.category === "active" ? REOPENABLE : FINISHED;
+      if (reopenable.has(issue.status)) {
         if (!symphony) {
           await this.comment(issue.id, `${move}. The run mode is ${this.deps.config.runMode}, so the issue was not reopened.`);
           return issue;
         }
         return this.reopen(link, issue, task, fresh, move);
       }
+      if (next.category === "reopen") return issue;
       if (issue.status === "backlog" && symphony) {
-        const updated = await this.updateIssue(issue.id, { status: "todo" });
+        const updated = await this.updateIssue(issue.id, await this.activationPatch(link, issue));
         await this.wake(link, updated, "github_issue_active");
         return updated;
       }
@@ -640,14 +653,21 @@ export class SyncEngine {
       await this.comment(issue.id, `${move} (a terminal state) while this issue is ${issue.status}. The link is in conflict until an operator or the assignee resolves it.`);
       return issue;
     }
-
-    if (prev.stateCategory === "active" && (next.category === "backlog" || next.category === "blocked")) {
-      if (issue.status === "in_progress") this.health.warnings.push("issue_run_stop_unsupported");
-      await this.comment(issue.id, `${move}. The connector will not wake agents for this issue until it is active again.${issue.status === "in_progress" ? " The current run is allowed to finish." : ""}`);
-      return issue;
-    }
-    if (next.category === "review") await this.comment(issue.id, `${move} (review in GitHub).`);
     return issue;
+  }
+
+  /** todo, and the delivery agent when the task still holds a default route. */
+  private async activationPatch(link: TaskLink, issue: Issue): Promise<Parameters<PluginContext["issues"]["update"]>[1]> {
+    const patch: Parameters<PluginContext["issues"]["update"]>[1] = { status: "todo" };
+    if (!DEFAULT_ROUTES.has(link.routing.ruleKind) || issue.checkoutRunId || issue.executionRunId) return patch;
+    const agents = await this.agentList();
+    const delivery = resolveDeliveryAgent(this.deps.config, agents);
+    if (!delivery || issue.assigneeAgentId === delivery) return patch;
+    if (issue.assigneeAgentId !== link.routing.agentId && !isAgentUnavailable(agents, issue.assigneeAgentId)) return patch;
+    patch.assigneeAgentId = delivery;
+    patch.reviewerAgentId = await this.reviewerFor(delivery);
+    link.routing = { ...link.routing, ruleKind: "default_route", agentId: delivery };
+    return patch;
   }
 
   private async reopen(link: TaskLink, issue: Issue, task: ExternalTask, fresh: ExternalComment[], move: string): Promise<Issue> {
