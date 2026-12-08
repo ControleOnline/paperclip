@@ -1461,7 +1461,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       for (const previousRunId of new Set([executionOwnerId, ownsIssue ? run.retryOfRunId : null])) {
         if (!previousRunId || previousRunId === run.id) continue;
         const [previous] = await tx.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
-          issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
+          startedAt: heartbeatRuns.startedAt, issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
           supersededByFreshContinuation: sql<boolean>`${heartbeatRuns.resultJson} ? 'freshContinuationSupersededAt'`,
           contextIssueId: sql<unknown>`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`,
         })
@@ -1471,6 +1471,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ));
         if (previousRunId !== executionOwnerId && (previous?.agentId !== run.agentId ||
             (previous.nativeIssueId ?? previous.issueId ?? previous.contextIssueId) !== issueId)) continue;
+        // ControleOnline fork (#60): another agent's run that never started
+        // holds no workspace or lease. Its dispatch depends on that agent, so
+        // it must not keep the assignee from taking its own task.
+        if (ownsIssue && previous?.status === "queued" && !previous.startedAt && previous.agentId !== run.agentId) continue;
         // A terminal result can precede workspace/lease cleanup on this or
         // another controller. Local absence alone is not a release receipt.
         if (!isHeartbeatRunTerminalStatus(previous?.status) ||
