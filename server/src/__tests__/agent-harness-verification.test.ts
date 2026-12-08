@@ -24,6 +24,16 @@ describe("saved harness verification", () => {
       expect(error).toMatchObject({ code, message: "The harness test failed" });
     }
   });
+  it.each(["claude_hello_probe_usage_limited", "gemini_hello_probe_quota_exhausted", "claude_hello_probe_transient_upstream"])(
+    "classifies %s as a usage limit to wait out, not a failed test (#67)", (checkCode) => {
+      expect(() => assertHarnessTestPassed(result("warn", [checkCode])))
+        .toThrow(expect.objectContaining({ code: "harness_usage_limited", retryAfterMs: 15 * 60_000 }));
+    });
+  it("waits for the reset the provider states (#67)", () => {
+    const limited = result("warn", ["gemini_hello_probe_quota_exhausted"]);
+    limited.checks[0] = { ...limited.checks[0], message: "Quota exhausted. Please retry in 2h." };
+    expect(() => assertHarnessTestPassed(limited)).toThrow(expect.objectContaining({ code: "harness_usage_limited", retryAfterMs: 2 * 60 * 60_000 }));
+  });
   it("classifies a plugin Runner-task target without a managed AI connection before retryable checks", () => {
     const refused = result("fail", ["ai_connection_required", "opencode_cwd_invalid"]);
     refused.checks[1] = { ...refused.checks[1], level: "error", retryable: true };
