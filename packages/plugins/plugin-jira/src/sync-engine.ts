@@ -124,6 +124,12 @@ export class SyncEngine {
     return issue;
   }
 
+  /** The issue links to its task in Jira (#69); filled on import and kept current. */
+  private async syncExternalUrl(issue: Issue, url: string | null | undefined): Promise<Issue> {
+    if (!url || issue.externalUrl === url) return issue;
+    return this.updateIssue(issue.id, { externalUrl: url });
+  }
+
   private async updateIssue(issueId: string, patch: Parameters<PluginContext["issues"]["update"]>[1]): Promise<Issue> {
     const updated = await this.deps.ctx.issues.update(issueId, patch, this.deps.companyId);
     this.issueCache.set(issueId, updated);
@@ -170,7 +176,62 @@ export class SyncEngine {
     return hash(JSON.stringify([task.title, task.description, task.envelope.acceptanceCriteria, task.envelope.attachments.map((a) => a.id)]));
   }
 
+  /**
+   * #69: every issue this connector ever imported links to its task in Jira,
+   * finished ones included. Runs once per company (a state flag), on the first
+   * sync after the field shipped, inside the sync's engine: one secret
+   * resolution and no Jira API calls. The link store gives the URL; an issue
+   * with no link left falls back to what the import recorded (origin or title).
+   * Only missing or stale links are written, so a rerun changes nothing.
+   */
+  async backfillExternalUrls(): Promise<number> {
+    const flag = { scopeKind: "company" as const, scopeId: this.deps.companyId, namespace: "jira", stateKey: `external-url-backfill:v1:${this.deps.config.siteHost}` };
+    if (await this.deps.ctx.state.get(flag)) return 0;
+    const byIssue = new Map<string, string>();
+    for (let offset = 0, page = 0; page < 100; page += 1, offset += 1000) {
+      const links = await this.links.list(1000, offset);
+      if (links.length === 0) break;
+      for (const link of links) if (link.issueId && link.externalUrl) byIssue.set(link.issueId, link.externalUrl);
+    }
+    let updated = 0;
+    const seen = new Set<string>();
+    const apply = async (issue: Issue) => {
+      seen.add(issue.id);
+      const linked = byIssue.get(issue.id) ?? null;
+      const url = linked ?? (issue.externalUrl ? null : this.externalUrlFromOrigin(issue));
+      if (!url || issue.externalUrl === url) return;
+      await this.updateIssue(issue.id, { externalUrl: url });
+      updated += 1;
+    };
+    const PAGE = 500;
+    for (let offset = 0; ; offset += PAGE) {
+      const issues = await this.deps.ctx.issues.list({ companyId: this.deps.companyId, originKind: this.originKind, limit: PAGE, offset });
+      for (const issue of issues) await apply(issue);
+      if (issues.length < PAGE) break;
+    }
+    // Linked to an issue the connector did not create (matched on import).
+    for (const issueId of byIssue.keys()) {
+      if (seen.has(issueId)) continue;
+      const issue = await this.deps.ctx.issues.get(issueId, this.deps.companyId);
+      if (issue) await apply(issue);
+    }
+    await this.deps.ctx.state.set(flag, this.nowIso());
+    return updated;
+  }
+
+  private externalUrlFromOrigin(issue: Issue): string | null {
+    // The import titles the issue "[KEY] summary".
+    const key = /^\[([A-Z][A-Z0-9_]*-\d+)\]/.exec(issue.title ?? "")?.[1];
+    return key && this.deps.config.siteUrl ? `${this.deps.config.siteUrl.replace(/\/+$/, "")}/browse/${key}` : null;
+  }
+
   async poll(full: boolean): Promise<{ created: number; updated: number; reconciled: number; errors: number }> {
+    try {
+      const backfilled = await this.backfillExternalUrls();
+      if (backfilled > 0) this.deps.ctx.logger.info("external links backfilled", { companyId: this.deps.companyId, issues: backfilled });
+    } catch (error) {
+      this.health.warnings.push(`external link backfill failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
     const stats = { created: 0, updated: 0, reconciled: 0, errors: 0 };
     const startedAt = this.deps.now();
     if (!inboundAllowed(this.deps.config)) {
@@ -365,8 +426,10 @@ export class SyncEngine {
       reviewerAgentId: await this.reviewerFor(route.agentId),
       originKind: this.originKind,
       originId: this.originId(task.externalId),
+      externalUrl: task.url ?? undefined,
     });
     this.issueCache.set(issue.id, issue);
+    if (existing) await this.syncExternalUrl(issue, task.url);
     const now = this.nowIso();
     const link: TaskLink = {
       id: randomUUID(),
@@ -475,6 +538,7 @@ export class SyncEngine {
     const observer = this.deps.config.syncMode === "observer";
     const fresh = observer ? [] : await this.importNewComments(link, issue, task);
     issue = (await this.issue(link.issueId)) ?? issue;
+    issue = await this.syncExternalUrl(issue, task.url);
 
     if (!observer) issue = await this.syncFields(link, issue, task);
     if (!observer) issue = await this.syncRouting(link, issue, task);

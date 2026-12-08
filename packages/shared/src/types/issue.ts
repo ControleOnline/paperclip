@@ -979,6 +979,8 @@ export interface Issue {
   originIdentityContextId?: string | null;
   continuationIdentityContextId?: string | null;
   originFingerprint?: string | null;
+  /** ControleOnline fork (#69): the task in the tool it came from (GitHub, Jira, Trello). */
+  externalUrl?: string | null;
   requestDepth: number;
   billingCode: string | null;
   assigneeAdapterOverrides: IssueAssigneeAdapterOverrides | null;

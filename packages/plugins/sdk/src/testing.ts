@@ -1739,6 +1739,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           originRunId: input.originRunId ?? null,
           requestDepth: input.requestDepth ?? 0,
           billingCode: input.billingCode ?? null,
+          externalUrl: input.externalUrl ?? null,
           assigneeAdapterOverrides: input.assigneeAdapterOverrides ?? null,
           executionPolicy: withReviewer(null, reviewerAgentId),
           executionWorkspaceId: input.executionWorkspaceId ?? null,

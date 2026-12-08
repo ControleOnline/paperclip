@@ -22,6 +22,7 @@ export type RoutingRuleKind =
   | "label"
   | "agent_label"
   | "project_column"
+  | "state"
   | "user_mapping"
   | "default_route"
   | "triage_fallback";

@@ -71,6 +71,9 @@ export const issues = pgTable(
     originIdentityContextId: uuid("origin_identity_context_id"),
     continuationIdentityContextId: uuid("continuation_identity_context_id"),
     originFingerprint: text("origin_fingerprint").notNull().default("default"),
+    // ControleOnline fork (#69): the task in the tool it came from (GitHub, Jira,
+    // Trello). Shown on the issue; integrations fill it when they import.
+    externalUrl: text("external_url"),
     requestDepth: integer("request_depth").notNull().default(0),
     billingCode: text("billing_code"),
     assigneeAdapterOverrides: jsonb("assignee_adapter_overrides").$type<Record<string, unknown>>(),

@@ -2014,6 +2014,7 @@ export interface WorkerToHostMethods {
       reviewerAgentId?: string | null;
       requestDepth?: number;
       billingCode?: string | null;
+      externalUrl?: string | null;
       assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
       surfaceVisibility?: string | null;
       originKind?: string | null;

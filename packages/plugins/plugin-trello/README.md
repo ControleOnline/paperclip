@@ -14,6 +14,7 @@ What it does:
   reopens its finished issue (`done` or `in_review`) for a new round. The latest Trello comment is
   copied as the reason. A list routing rule (for example `Deploy → DevOps agent`) hands the new round to that agent.
   These lists never create tasks and leave active tasks alone.
+- Every imported card gets the Trello card as the issue external link (opens in a new tab).
 - Moves to any other list are reported on the issue and change nothing.
 - Card ↔ issue links are kept in plugin state (entity `trello-card-link`, link key: board + card id).
 - Copies the card into the issue: description (Markdown), labels, members, due date, attachments as links, and

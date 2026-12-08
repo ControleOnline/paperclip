@@ -908,6 +908,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             reviewerAgentId: input.reviewerAgentId,
             requestDepth: input.requestDepth,
             billingCode: input.billingCode,
+            externalUrl: input.externalUrl,
             assigneeAdapterOverrides: input.assigneeAdapterOverrides,
             surfaceVisibility: input.surfaceVisibility,
             originKind: input.originKind,

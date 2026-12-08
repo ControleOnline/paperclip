@@ -1626,6 +1626,8 @@ export interface PluginIssuesClient {
     reviewerAgentId?: string | null;
     requestDepth?: number;
     billingCode?: string | null;
+    /** Link to the task in the tool it came from (http/https). Shown on the issue. */
+    externalUrl?: string | null;
     assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
     surfaceVisibility?: IssueSurfaceVisibility;
     originKind?: PluginIssueOriginKind;
@@ -1649,6 +1651,7 @@ export interface PluginIssuesClient {
       | "assigneeAgentId"
       | "assigneeUserId"
       | "billingCode"
+      | "externalUrl"
       | "originKind"
       | "originId"
       | "originRunId"
