@@ -14,6 +14,7 @@ import { environmentTaskErrorCodeData, environmentTaskErrorData } from "./enviro
 import { workspaceOperationErrorData } from "./workspace-operation-error.js";
 import { createInvocationTracer } from "./invocation-tracer.js";
 import { createPluginIdleDrain } from "./idle-drain.js";
+import { responseFromHost } from "./http-response.js";
 /**
  * Worker-side RPC host — runs inside the child process spawned by the host.
  *
@@ -663,12 +664,8 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             init: Object.keys(serializedInit).length > 0 ? serializedInit : undefined,
           });
 
-          // Reconstruct a Response-like object from the serialized result
-          return new Response(result.body, {
-            status: result.status,
-            statusText: result.statusText,
-            headers: result.headers,
-          });
+          // Reconstruct a Response from the serialized result (null body for 204 and co.)
+          return responseFromHost(result);
         },
       },
 

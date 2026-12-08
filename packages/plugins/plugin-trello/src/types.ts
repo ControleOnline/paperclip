@@ -3,6 +3,8 @@ export const PROVIDER_KEY = "trello";
 export type SyncMode = "import_only" | "bidirectional";
 
 export type ReopenPolicy = "reopen" | "follow_up";
+/** pointer: the issue only points at the Trello card. full: it copies the description and comments. */
+export type ImportBody = "pointer" | "full";
 
 /** active: syncing. archived: the card is archived. missing: deleted or no longer on the board. */
 export type LinkStatus = "healthy" | "paused" | "unlinked" | "archived" | "missing";

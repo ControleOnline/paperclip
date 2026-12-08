@@ -73,7 +73,7 @@ describe("status lists (#50)", () => {
     env.fake.setStatus("10001", DEPLOY);
     await env.sync();
     expect((await env.issues())[0]!.status).toBe("todo");
-    expect((await env.comments(issue.id)).some((c) => c.body.includes(`moved from "Testing" to "Deploy". The issue is reopened.`))).toBe(true);
+    expect((await env.comments(issue.id)).some((c) => c.body.includes("A task TMS-1 foi **rejeitada**"))).toBe(true);
     expect(env.wake).toHaveBeenCalledWith(issue.id, COMPANY, expect.objectContaining({ reason: "jira_task_reopened" }));
   });
 });

@@ -33,8 +33,8 @@ describe("manifest and config", () => {
 });
 
 describe("inbound import", () => {
-  it("creates one issue with the scope packet, routes it by label, and wakes the agent", async () => {
-    const env = await createEnv();
+  it("creates one issue with the scope packet, routes it by label, and wakes the agent (full body)", async () => {
+    const env = await createEnv({ importBody: "full" });
     seedIssue(env);
     await env.sync();
     const issues = await env.issues();
@@ -102,8 +102,8 @@ describe("inbound import", () => {
     expect(env.fake.requests.some((r) => r.url.includes("/orgs/acme/repos"))).toBe(true);
   });
 
-  it("imports new comments once with provenance, skips echoes, and polls incrementally", async () => {
-    const env = await createEnv();
+  it("imports new comments once with provenance, skips echoes, and polls incrementally (full body)", async () => {
+    const env = await createEnv({ importBody: "full" });
     seedIssue(env);
     await env.sync();
     const issueId = (await env.issues())[0]!.id;
@@ -121,8 +121,8 @@ describe("inbound import", () => {
     expect(listCalls.at(-1)!.url).toContain("state=all");
   });
 
-  it("updates the issue when the GitHub body changes and opens a conflict on a Paperclip edit", async () => {
-    const env = await createEnv();
+  it("updates the issue when the GitHub body changes and opens a conflict on a Paperclip edit (full body)", async () => {
+    const env = await createEnv({ importBody: "full" });
     seedIssue(env);
     await env.sync();
     env.fake.touch(1, { title: "Emitir CT-e v2", body: "Novo escopo" });
@@ -156,8 +156,9 @@ describe("inbound import", () => {
     expect((await env.comments(second!.id)).some((c) => c.body.includes("should hand off"))).toBe(true);
   });
 
-  it("filters and routes by GitHub Project column", async () => {
+  it("filters and routes by GitHub Project column (full body)", async () => {
     const env = await createEnv({
+      importBody: "full",
       labels: [],
       project: { number: 7, columns: ["Ready"] },
       routing: { triageAgentId: "agent-triage", rules: [{ kind: "project_column", match: "Ready", agentId: "agent-qa" }] },

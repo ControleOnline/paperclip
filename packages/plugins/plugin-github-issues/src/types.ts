@@ -14,6 +14,8 @@ export type RunMode = "paperclip_controlled" | "symphony_compatible" | "external
 export type LinkStatus = "pending" | "healthy" | "conflict" | "error" | "paused" | "unlinked";
 
 export type ReopenPolicy = "reopen" | "follow_up";
+/** pointer: the issue only points at the GitHub issue. full: it copies the body and comments. */
+export type ImportBody = "pointer" | "full";
 
 export type RoutingRuleKind =
   | "comment_command"
@@ -41,6 +43,8 @@ export interface ExternalActor {
   mappedUserId: string | null;
   mappedAgentId: string | null;
   isConnectorServiceAccount: boolean;
+  /** A GitHub App or other bot account; its comments never reopen or wake. */
+  isBot?: boolean;
 }
 
 export interface ExternalTaskRef {

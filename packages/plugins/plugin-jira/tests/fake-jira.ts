@@ -18,7 +18,7 @@ export interface FakeIssue {
 
 export interface FakeComment {
   id: string;
-  author: { accountId: string; displayName: string };
+  author: { accountId: string; displayName: string; accountType?: string };
   body: unknown;
   created: string;
   updated: string;
@@ -125,7 +125,7 @@ export class FakeJira {
     issue.fields.updated = tick();
   }
 
-  addComment(issueId: string, author: { accountId: string; displayName: string }, body: unknown): FakeComment {
+  addComment(issueId: string, author: { accountId: string; displayName: string; accountType?: string }, body: unknown): FakeComment {
     const comment: FakeComment = { id: String(++this.commentSeq), author, body, created: tick(), updated: tick() };
     this.comments.get(issueId)?.push(comment);
     this.must(issueId).fields.updated = tick();

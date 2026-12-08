@@ -46,8 +46,8 @@ describe("manifest and config", () => {
 });
 
 describe("intake", () => {
-  it("opens a task only when the card enters an open list", async () => {
-    const env = await createEnv();
+  it("opens a task only when the card enters an open list (full body)", async () => {
+    const env = await createEnv({ importBody: "full" });
     env.fake.addCard({ id: "card-1", idShort: 7, name: "Add export button", desc: "Export the report as CSV.", list: LISTS.backlog });
     env.fake.addComment("card-1", "Use the same columns as the screen.");
     await env.sync();
@@ -111,8 +111,8 @@ describe("intake", () => {
     expect(titles).toEqual(["[#2] In Doing"]);
   });
 
-  it("imports new card comments once and drops its own comments", async () => {
-    const env = await createEnv();
+  it("imports new card comments once and drops its own comments (full body)", async () => {
+    const env = await createEnv({ importBody: "full" });
     env.fake.addCard({ id: "card-1", idShort: 1, name: "Task", list: LISTS.ready });
     await env.sync();
     const issue = (await env.issues())[0]!;

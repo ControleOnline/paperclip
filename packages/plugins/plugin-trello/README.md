@@ -86,9 +86,26 @@ can read and install that path.
 | `writeBack.lists` | Paperclip status → Trello list (name or ID) |
 | `syncMode` | `bidirectional` (default) or `import_only` (never writes to Trello) |
 | `reopenPolicy` | `reopen` (default) or `follow_up` (new issue, link retargeted) |
+| `importBody` | `pointer` (default): the issue body only says "read the whole card, comments included, and execute it within your scope". `full`: the legacy copy of the description and of up to `maxImportedComments` comments |
+| `reopenOnExternalComment` | `true` by default: a new comment on the card reopens an issue that is `in_review` or `done` (to `todo`) and wakes the assignee |
 | `maxImportedComments`, `wakeOnExternalComment`, `wakeDebounceSeconds`, `reconcileBatchSize`, `pollOverlapMinutes` | Tuning |
 
 Suggested board: `Backlog`, `Ready`, `Doing`, `Review`, `Deploy`, `Done`.
+
+### Pointer body and comments
+
+With `importBody: pointer` the card stays the source of truth. The Paperclip issue only points at it:
+
+> Leia a task #123 inteira no Trello (https://trello.com/c/<shortLink>/123), **incluindo todos os comentários**, e execute conforme o seu escopo.
+
+Prerequisite: every agent that receives these issues needs a Trello reading tool (a Trello MCP connector or API access) and reads the card at the start of each run.
+
+- A reopen (a list of `reopenStatuses`, an open list for finished work, or a new comment while the issue is `in_review` or `done`) posts only
+  "A task #123 foi **rejeitada**. Leia os motivos em <link of the comment, else of the card> e dê atenção a todos os comentários da task antes de executar conforme o seu escopo.", moves the issue to `todo`, and wakes the assignee.
+- A new comment on open work posts a pointer to it and wakes the assignee (`wakeOnExternalComment`).
+- Comments never get copied. The connector's own comments (they carry a sync marker) are ignored.
+- Upgrading from the full body: an issue whose description nobody edited in Paperclip gets the pointer at its next sync;
+  an edited description is kept.
 
 ## Polling and rate limits
 

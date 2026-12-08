@@ -1,4 +1,4 @@
-import type { ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } from "./types.js";
+import type { ImportBody, ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } from "./types.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -51,6 +51,12 @@ export interface JiraConnectorConfig {
   goalId: string | null;
   paperclipBaseUrl: string | null;
   acceptanceCriteriaField: string | null;
+  /**
+   * pointer (default): the issue body only tells the agent to read the whole
+   * Jira task, comments included. full: the legacy copy of the description
+   * and of up to maxImportedComments comments.
+   */
+  importBody: ImportBody;
   maxImportedComments: number;
   /**
    * Jira statuses (name or ID) that create or activate the task: assigned to
@@ -71,6 +77,8 @@ export interface JiraConnectorConfig {
   runMode: RunMode;
   reopenPolicy: ReopenPolicy;
   wakeOnExternalComment: boolean;
+  /** A new human comment reopens an issue that is done or in review. */
+  reopenOnExternalComment: boolean;
   allowAutoClose: boolean;
   wakeDebounceSeconds: number;
   reconcileBatchSize: number;
@@ -219,6 +227,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     goalId: optStr(input.goalId),
     paperclipBaseUrl: optStr(input.paperclipBaseUrl)?.replace(/\/+$/, "") ?? null,
     acceptanceCriteriaField: optStr(input.acceptanceCriteriaField),
+    importBody: pick(input.importBody, ["pointer", "full"] as const, "pointer"),
     maxImportedComments: num(input.maxImportedComments, 20, 0, 100),
     openStatuses: statuses.open,
     reopenStatuses: statuses.reopen,
@@ -231,6 +240,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     runMode: pick(input.runMode, RUN_MODES, "symphony_compatible"),
     reopenPolicy: pick(input.reopenPolicy, ["reopen", "follow_up"] as const, "reopen"),
     wakeOnExternalComment: bool(input.wakeOnExternalComment, true),
+    reopenOnExternalComment: bool(input.reopenOnExternalComment, true),
     allowAutoClose: bool(input.allowAutoClose, false),
     wakeDebounceSeconds: num(input.wakeDebounceSeconds, 60, 0, 3600),
     reconcileBatchSize: num(input.reconcileBatchSize, 25, 1, 100),

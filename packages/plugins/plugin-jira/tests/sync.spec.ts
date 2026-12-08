@@ -34,9 +34,9 @@ describe("manifest", () => {
   });
 });
 
-describe("inbound import", () => {
+describe("inbound import (full body)", () => {
   it("creates one issue with the full scope packet and routes it", async () => {
-    const env = await createEnv();
+    const env = await createEnv({ importBody: "full" });
     seedTask(env);
     await env.sync();
 
@@ -96,7 +96,7 @@ describe("inbound import", () => {
   });
 
   it("imports new Jira comments once, with provenance, and skips echoes", async () => {
-    const env = await createEnv();
+    const env = await createEnv({ importBody: "full" });
     seedTask(env);
     await env.sync();
     const issueId = (await env.issues())[0]!.id;
@@ -112,7 +112,7 @@ describe("inbound import", () => {
   });
 
   it("updates the issue when the Jira description changes", async () => {
-    const env = await createEnv();
+    const env = await createEnv({ importBody: "full" });
     seedTask(env);
     await env.sync();
     env.fake.touch("10001", { summary: "Emitir CT-e v2", description: doc(para("Novo escopo")) });
@@ -123,7 +123,7 @@ describe("inbound import", () => {
   });
 
   it("opens a field conflict instead of overwriting a Paperclip edit", async () => {
-    const env = await createEnv();
+    const env = await createEnv({ importBody: "full" });
     seedTask(env);
     await env.sync();
     const issue = (await env.issues())[0]!;

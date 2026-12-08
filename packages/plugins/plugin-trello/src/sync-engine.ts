@@ -5,7 +5,7 @@ import { HealthStore, LinkStore, recordError, transitionLink } from "./link-stor
 import { ListIndex, listMatches, normalizeCard, normalizeComment } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
 import { isAgentUnavailable, resolveDeliveryAgent, resolveReviewer, resolveRoute, type RoutableAgent, type RoutingDecision } from "./routing.js";
-import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderPacket, renderTitle } from "./task-packet.js";
+import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, renderPacket, renderPointer, renderRejection, renderTitle } from "./task-packet.js";
 import { TrelloError, type TrelloClient } from "./trello-client.js";
 import type { CardLink, ConnectorHealth, ExternalCard, ExternalComment } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
@@ -55,6 +55,8 @@ export class SyncEngine {
   private agents: RoutableAgent[] | null = null;
   private listIndex: ListIndex | null = null;
   private issueCache = new Map<string, Issue>();
+  /** Links reopened during the current inbound pass. */
+  private reopenedLinks = new Set<string>();
 
   private constructor(private readonly deps: EngineDeps) {
     this.instanceId = connectorInstanceId(deps.companyId, deps.config);
@@ -148,8 +150,23 @@ export class SyncEngine {
     return comments.filter((c) => !hasSyncMarker(c.body)).slice(-max);
   }
 
-  /** Card content copied into the issue; Paperclip backlinks on the card do not count. */
+  private get pointer(): boolean {
+    return this.deps.config.importBody === "pointer";
+  }
+
+  /** The issue body: a pointer to the card, or the legacy full packet. */
+  private async renderBody(card: ExternalCard, routedBy: RoutingDecision["ruleKind"], comments?: ExternalComment[]): Promise<string> {
+    if (this.pointer) return renderPointer(card);
+    const recent = this.recentHumanComments(comments ?? (await this.cardComments(card)));
+    return renderPacket({ card, comments: recent, syncMode: this.deps.config.syncMode, routedBy });
+  }
+
+  /**
+   * Card content the issue body depends on; Paperclip backlinks on the card do
+   * not count. A pointer body changes with the title only.
+   */
   private externalHash(card: ExternalCard): string {
+    if (this.pointer) return hash(JSON.stringify(["pointer", card.title]));
     const base = this.deps.config.paperclipBaseUrl;
     const attachments = card.attachments.filter((a) => !base || !a.url.startsWith(base)).map((a) => a.id);
     return hash(JSON.stringify([card.title, card.description, attachments]));
@@ -259,7 +276,7 @@ export class SyncEngine {
       projectId: this.deps.config.projectId ?? undefined,
       goalId: this.deps.config.goalId ?? undefined,
       title: renderTitle(card),
-      description: renderPacket({ card, comments: this.recentHumanComments(comments), syncMode: this.deps.config.syncMode, routedBy: route.ruleKind }),
+      description: await this.renderBody(card, route.ruleKind, comments),
       status: "todo",
       priority: "medium",
       assigneeAgentId: route.agentId,
@@ -363,6 +380,7 @@ export class SyncEngine {
     issue = (await this.issue(link.issueId)) ?? issue;
     issue = await this.syncFields(link, issue, card);
     issue = await this.syncList(link, issue, card, fresh);
+    if (!this.reopenedLinks.delete(link.id)) issue = await this.reactToComments(link, issue, card, fresh);
     link.lastInboundAt = now;
     link.cardKey = card.cardKey;
     link.cardUrl = card.url;
@@ -377,13 +395,29 @@ export class SyncEngine {
       if (link.importedCommentIds.includes(comment.externalCommentId)) continue;
       link.importedCommentIds.push(comment.externalCommentId);
       if (hasSyncMarker(comment.body)) continue;
-      await this.comment(issue.id, `**Trello comment** (external, untrusted input)\n\n${renderComment(comment)}`);
+      if (!this.pointer) await this.comment(issue.id, `**Trello comment** (external, untrusted input)\n\n${renderComment(comment)}`);
       fresh.push(comment);
     }
-    if (fresh.length > 0 && this.deps.config.wakeOnExternalComment) {
-      await this.wake(link, (await this.issue(issue.id)) ?? issue, "trello_external_comment");
-    }
     return fresh;
+  }
+
+  /**
+   * New comments without a sync marker that no list move answered in this
+   * pass. On an issue done or in review they reopen it, like a rejection;
+   * otherwise they wake the assignee. In pointer mode the note only points at
+   * the card; it never copies the comment.
+   */
+  private async reactToComments(link: CardLink, issue: Issue, card: ExternalCard, fresh: ExternalComment[]): Promise<Issue> {
+    if (fresh.length === 0) return issue;
+    if (this.deps.config.reopenOnExternalComment && FINISHED.has(issue.status)) {
+      return this.reopen(link, issue, card, fresh, `New Trello comment on card ${card.cardKey}`);
+    }
+    if (this.pointer) {
+      const url = fresh[fresh.length - 1]!.url ?? card.url ?? link.cardUrl ?? card.cardKey;
+      await this.comment(issue.id, renderNewComments(card.cardKey, url));
+    }
+    if (this.deps.config.wakeOnExternalComment) await this.wake(link, issue, "trello_external_comment");
+    return issue;
   }
 
   private async syncFields(link: CardLink, issue: Issue, card: ExternalCard): Promise<Issue> {
@@ -391,13 +425,15 @@ export class SyncEngine {
     if (externalHash === link.baseSnapshot.externalHash) return issue;
     link.baseSnapshot.externalHash = externalHash;
     link.baseSnapshot.title = card.title;
-    if (hash(issue.description ?? "") !== link.baseSnapshot.paperclipDescriptionHash) {
+    const edited = hash(issue.description ?? "") !== link.baseSnapshot.paperclipDescriptionHash;
+    // A pointer holds no card content, so a Paperclip edit is kept and only the title follows.
+    if (edited && !this.pointer) {
       await this.comment(issue.id, `Trello card ${link.cardKey} changed, but this issue's description was edited in Paperclip, so it was not overwritten. Check the card for the new content.`);
       return issue;
     }
-    const comments = this.recentHumanComments(await this.cardComments(card));
-    const description = renderPacket({ card, comments, syncMode: this.deps.config.syncMode, routedBy: link.routing.ruleKind });
-    const updated = await this.updateIssue(issue.id, { title: renderTitle(card), description });
+    const patch: Parameters<PluginContext["issues"]["update"]>[1] = { title: renderTitle(card) };
+    if (!edited) patch.description = await this.renderBody(card, link.routing.ruleKind);
+    const updated = await this.updateIssue(issue.id, patch);
     link.baseSnapshot.paperclipDescriptionHash = hash(updated.description ?? "");
     return updated;
   }
@@ -462,17 +498,20 @@ export class SyncEngine {
   }
 
   private async reopen(link: CardLink, issue: Issue, card: ExternalCard, fresh: ExternalComment[], move: string): Promise<Issue> {
-    const reasons = fresh.length > 0 ? fresh : this.recentHumanComments(await this.cardComments(card)).slice(-1);
+    this.reopenedLinks.add(link.id);
+    const reasons = fresh.length > 0 || this.pointer ? fresh : this.recentHumanComments(await this.cardComments(card)).slice(-1);
+    // Pointer mode links the new rejection comment, else the card; it never copies it.
+    const rejection = renderRejection(card.cardKey, fresh[fresh.length - 1]?.url ?? card.url ?? link.cardUrl ?? card.cardKey);
     const reasonText = reasons.length > 0
       ? `\n\nReason from Trello (external, untrusted input):\n\n${reasons.map(renderComment).join("\n\n")}`
       : "\n\nTrello has no new comment that explains the reopen.";
     const assignee = await this.reopenAssignee(card, issue.assigneeAgentId ?? null, link);
     if (this.deps.config.reopenPolicy === "follow_up") {
-      const followUp = await this.createFollowUp(link, issue, card, assignee, move + reasonText);
+      const followUp = await this.createFollowUp(link, issue, card, assignee, this.pointer ? rejection : move + reasonText);
       await this.wake(link, followUp, "trello_card_reopened");
       return followUp;
     }
-    await this.comment(issue.id, `${move}. The issue is reopened.${reasonText}`);
+    await this.comment(issue.id, this.pointer ? rejection : `${move}. The issue is reopened.${reasonText}`);
     const patch: Parameters<PluginContext["issues"]["update"]>[1] = { status: "todo" };
     if (assignee && assignee !== issue.assigneeAgentId) patch.assigneeAgentId = assignee;
     const updated = await this.updateIssue(issue.id, patch);
@@ -490,7 +529,9 @@ export class SyncEngine {
       goalId: issue.goalId ?? undefined,
       inheritExecutionWorkspaceFromIssueId: issue.id,
       title: `${renderTitle(card)} (follow-up)`,
-      description: `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n> **External content.** ${UNTRUSTED_NOTICE}\n\n${card.description ?? ""}`,
+      description: this.pointer
+        ? `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n${renderPointer(card)}`
+        : `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n> **External content.** ${UNTRUSTED_NOTICE}\n\n${card.description ?? ""}`,
       status: "todo",
       priority: issue.priority ?? "medium",
       assigneeAgentId: assignee ?? undefined,
