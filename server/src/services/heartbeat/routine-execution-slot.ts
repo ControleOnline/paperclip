@@ -1,5 +1,5 @@
-import { and, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
-import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { heartbeatRuns, issues, routines, type Db } from "@paperclipai/db";
 
 /**
  * ControleOnline fork (#43): only one open task of a routine may hold the
@@ -84,4 +84,87 @@ export async function releaseIdleRoutineExecutionSlots(
     if (cleared.length > 0) released.push({ issueId: holder.id, heldByRunId: heldBy, reason });
   }
   return released;
+}
+
+/**
+ * ControleOnline fork (#43): the details code of the 409 a claim gets when
+ * another open task of the routine holds its execution slot.
+ */
+export const ROUTINE_SLOT_HELD_CODE = "routine_execution_slot_held";
+
+export type RoutineSlotConflictRecovery =
+  | { action: "cancel"; reason: string }
+  | { action: "released"; released: ReleasedRoutineSlot[] }
+  | { action: "wait"; holderKey: string };
+
+async function readClaimingRoutine(db: Pick<Db, "select">, companyId: string, issueId: string) {
+  const [claiming] = await db
+    .select({ originKind: issues.originKind, originId: issues.originId, originFingerprint: issues.originFingerprint })
+    .from(issues)
+    .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
+  return claiming?.originKind === "routine_execution" && claiming.originId ? { ...claiming, originId: claiming.originId } : null;
+}
+
+/**
+ * Which tasks hold the routine's slot, and through which run. A refused claim
+ * waits while this stays the same; any change makes it worth claiming again.
+ */
+export async function readRoutineSlotHolderKey(db: Pick<Db, "select">, companyId: string, issueId: string): Promise<string> {
+  const claiming = await readClaimingRoutine(db, companyId, issueId);
+  if (!claiming) return "";
+  const holders = await db
+    .select({ id: issues.id, executionRunId: issues.executionRunId, status: issues.status })
+    .from(issues)
+    .where(and(
+      eq(issues.companyId, companyId),
+      eq(issues.originKind, "routine_execution"),
+      eq(issues.originId, claiming.originId),
+      claiming.originFingerprint === null ? isNull(issues.originFingerprint) : eq(issues.originFingerprint, claiming.originFingerprint),
+      ne(issues.id, issueId),
+      isNull(issues.hiddenAt),
+      isNotNull(issues.executionRunId),
+      inArray(issues.status, [...OPEN_STATUSES]),
+    ));
+  const runIds = holders.map((holder) => holder.executionRunId!);
+  const runs = runIds.length > 0
+    ? await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runIds)))
+    : [];
+  const runStatus = new Map(runs.map((run) => [run.id, run.status]));
+  return holders.map((holder) => `${holder.id}:${holder.executionRunId}:${runStatus.get(holder.executionRunId!) ?? "missing"}`)
+    .sort().join(",");
+}
+
+/**
+ * Settles a claim refused because the routine's slot is held. Runs after the
+ * refused claim rolled back, in its own transaction, so a release sticks.
+ * - The routine is archived: nothing will free the slot for this run, so the
+ *   caller cancels the queued run with the returned reason.
+ * - The holder's run is gone or never started, or ended past the grace period
+ *   with no follow-up: the slot is orphaned and is released now.
+ * - Otherwise the holder still owns it: the caller backs off until the
+ *   returned holder key changes or the backoff ends.
+ */
+export async function recoverRoutineSlotConflict(
+  db: Pick<Db, "select" | "transaction">,
+  input: {
+    companyId: string;
+    issueId: string;
+    claimingRunId: string;
+    isLive: (runId: string) => boolean;
+    isTerminal: (status: string | null | undefined) => boolean;
+    now?: Date;
+  },
+): Promise<RoutineSlotConflictRecovery> {
+  const claiming = await readClaimingRoutine(db, input.companyId, input.issueId);
+  if (claiming) {
+    const [routine] = await db
+      .select({ status: routines.status })
+      .from(routines)
+      .where(and(eq(routines.companyId, input.companyId), sql`${routines.id}::text = ${claiming.originId}`));
+    if (routine?.status === "archived") return { action: "cancel", reason: "its routine is archived" };
+  }
+  const released = await db.transaction((tx) => releaseIdleRoutineExecutionSlots(tx as unknown as Db, input));
+  if (released.length > 0) return { action: "released", released };
+  return { action: "wait", holderKey: await readRoutineSlotHolderKey(db, input.companyId, input.issueId) };
 }

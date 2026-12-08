@@ -12,6 +12,7 @@ import {
   externalAgentHolds,
   issues,
   issueThreadInteractions,
+  routines,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -19,6 +20,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { runningProcesses } from "../adapters/index.ts";
+import { logger } from "../middleware/logger.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -276,6 +278,74 @@ describeEmbeddedPostgres("heartbeat queued-run claim isolation", () => {
     const executedRunIds = mockAdapterExecute.mock.calls.map(call => ((call as unknown[])[0] as { runId?: string }).runId);
     expect(executedRunIds.filter(id => id === routineRunId)).toHaveLength(1);
     expect(executedRunIds.filter(id => id === healthyRunId)).toHaveLength(1);
+  });
+
+  // ControleOnline fork (#43): a routine run refused because another task holds the slot.
+  async function insertRoutineSlotConflict(holderStatus: string, routineStatus = "active") {
+    const { companyId, agentId } = await insertAgent();
+    // The holder's running run takes one slot; leave room for the routine run.
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { enabled: true, intervalSec: 60, wakeOnDemand: true, maxConcurrentRuns: 2 } } })
+      .where(sql`${agents.id} = ${agentId}`);
+    const [routine] = await db.insert(routines).values({ companyId, title: "Tutorial routine", status: routineStatus }).returning();
+    const origin = { originKind: "routine_execution", originId: routine!.id, originFingerprint: "scheduled" };
+    const holderIssueId = randomUUID();
+    const holderRunId = randomUUID();
+    await db.insert(issues).values({ id: holderIssueId, companyId, title: "Earlier routine task",
+      status: "in_progress", assigneeAgentId: agentId, ...origin });
+    await db.insert(heartbeatRuns).values({ id: holderRunId, companyId, agentId, status: holderStatus,
+      startedAt: new Date(), contextSnapshot: { issueId: holderIssueId } });
+    await db.update(issues).set({ executionRunId: holderRunId }).where(sql`${issues.id} = ${holderIssueId}`);
+    const userId = `routine-owner-${randomUUID()}`;
+    await db.insert(authUsers).values({ id: userId, name: "Routine owner", email: `${userId}@paperclip.test`,
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId,
+      status: "active", membershipRole: "owner" });
+    const routineIssueId = randomUUID();
+    await db.insert(issues).values({ id: routineIssueId, companyId, title: "Current routine task",
+      status: "todo", assigneeAgentId: agentId, responsibleUserId: userId, ...origin });
+    const { runId } = await insertQueuedRun(companyId, agentId, {
+      requestedByActorType: "user", requestedByActorId: userId,
+      payload: { manualUserWake: true, issueId: routineIssueId },
+    }, new Date(Date.now() - 60_000));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: routineIssueId } })
+      .where(sql`${heartbeatRuns.id} = ${runId}`);
+    return { companyId, agentId, routineId: routine!.id, holderIssueId, holderRunId, runId };
+  }
+
+  it("cancels, with a reason, a routine run refused by a slot of an archived routine (#43)", async () => {
+    const { runId } = await insertRoutineSlotConflict("running", "archived");
+
+    await expect(heartbeat.resumeQueuedRunsAfterDrain()).resolves.toBeUndefined();
+
+    expect(await runStatus(runId)).toMatchObject({
+      status: "cancelled",
+      errorCode: "queued_run_claim_rejected",
+      error: "Cancelled because the queued run cannot be claimed: its routine is archived",
+    });
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+  });
+
+  it("backs off a routine run refused by a held slot, even on passes that retry refusals, until the slot changes (#43)", async () => {
+    const { holderIssueId, runId } = await insertRoutineSlotConflict("running");
+    const refusals = () => [...warn.mock.calls, ...debug.mock.calls]
+      .filter(call => call[1] === "queued heartbeat run claim was refused: the routine execution slot is held").length;
+    const warn = vi.spyOn(logger, "warn");
+    const debug = vi.spyOn(logger, "debug");
+    try {
+      for (let pass = 0; pass < 5; pass++) await heartbeat.resumeQueuedRunsAfterDrain();
+      expect(refusals()).toBe(1);
+      expect(await runStatus(runId)).toMatchObject({ status: "queued", errorCode: null });
+
+      // The holder finishes and frees the slot: the next pass claims the run.
+      await db.update(issues).set({ executionRunId: null, status: "done" }).where(sql`${issues.id} = ${holderIssueId}`);
+      await heartbeat.resumeQueuedRunsAfterDrain();
+      await heartbeat.drainActiveRunExecutions();
+      expect(refusals()).toBe(1);
+      expect(await runStatus(runId)).toMatchObject({ status: "succeeded" });
+    } finally {
+      warn.mockRestore();
+      debug.mockRestore();
+    }
   });
 
   it.each(["worker", "native-effects"])("retains a %s barrier across provider changes and resumes only after reconciliation", async barrier => {
