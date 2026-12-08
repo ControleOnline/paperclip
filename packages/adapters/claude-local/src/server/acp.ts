@@ -55,7 +55,7 @@ import {
 } from "./probe-diagnostics.js";
 import { createWorkspaceRestoreTeardown } from "@paperclipai/adapter-utils/workspace-restore-teardown";
 import { buildLocalAdapterTestProbeEnv } from "./probe-env.js";
-import { detectClaudeLoginRequired, extractClaudeRetryNotBefore, isClaudeProviderQuotaError, parseClaudeStreamJson } from "./parse.js";
+import { detectClaudeLoginRequired, extractClaudeRetryNotBefore, isClaudeProviderQuotaError, isClaudeTransientUpstreamError, parseClaudeStreamJson } from "./parse.js";
 import { buildClaudeProbePermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./auth-check.js";
 import {
@@ -700,6 +700,45 @@ function buildAcpLoginProbeUnavailableCheck(
 }
 
 /**
+ * ControleOnline fork (#75): the check for a hello probe that hit the
+ * subscription usage limit (or a transient upstream limit), or null. `prefix`
+ * names the lane (`claude` for the CLI, `claude_acp` for ACP). The message
+ * carries only fixed text plus the reset the provider stated, as
+ * "Retry in N minutes.", so verification waits until then.
+ */
+const PROBE_LIMIT_SCAN_CHARS = 16_384;
+
+export function buildClaudeProbeLimitCheck(
+  prefix: "claude" | "claude_acp",
+  surface: { parsed?: Record<string, unknown> | null; stdout?: string | null; stderr?: string | null },
+  now = new Date(),
+): AdapterEnvironmentCheck | null {
+  // The limit wording sits at the end of the probe output. Bound what the
+  // classifiers scan, so a long or hostile probe output costs a fixed amount.
+  const tail = (text: string | null | undefined) => (text ?? "").slice(-PROBE_LIMIT_SCAN_CHARS);
+  surface = { parsed: surface.parsed, stdout: tail(surface.stdout), stderr: tail(surface.stderr) };
+  if (isClaudeProviderQuotaError(surface)) {
+    const resetAt = extractClaudeRetryNotBefore(surface, now);
+    const minutes = resetAt ? Math.max(1, Math.ceil((resetAt.getTime() - now.getTime()) / 60_000)) : null;
+    return {
+      code: `${prefix}_hello_probe_usage_limited`,
+      level: "warn",
+      message: `Claude hello probe hit the subscription usage limit.${minutes ? ` Retry in ${minutes} minutes.` : ""}`,
+      hint: "Authentication works; the account's usage window is exhausted. Wait for the limit to reset and re-run Test.",
+    };
+  }
+  if (isClaudeTransientUpstreamError(surface)) {
+    return {
+      code: `${prefix}_hello_probe_transient_upstream`,
+      level: "warn",
+      message: "Claude hello probe hit a transient upstream error (rate limit or overload).",
+      hint: "This is usually temporary. Wait a moment and re-run Test.",
+    };
+  }
+  return null;
+}
+
+/**
  * Probe the stored Claude login for the probed target on the ACP path. The ACP
  * engine and the Claude CLI share the same stored Claude login, so the probe
  * runs the `claude` command with a short hello turn. The probe runs against any
@@ -816,6 +855,10 @@ export async function probeClaudeAcpSandboxLogin(input: {
     return buildAcpAuthMissingChecks({ targetIsSandbox, loginUrl: loginMeta.loginUrl });
   }
   if ((probe.exitCode ?? 1) !== 0) {
+    // #75: a spent usage window is not an inconclusive probe. A transient
+    // upstream error stays inconclusive here; verification waits it out.
+    const limit = buildClaudeProbeLimitCheck("claude_acp", { parsed: parsedStream.resultJson, stdout: probe.stdout, stderr: probe.stderr });
+    if (limit?.code === "claude_acp_hello_probe_usage_limited") return [limit];
     // Keep the raw stderr and stdout out of the Test-result check and the
     // server log. Log only the fixed context, the allowlisted classification,
     // and the safe exit code.

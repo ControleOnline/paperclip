@@ -26,8 +26,13 @@ const CLAUDE_PROVIDER_QUOTA_RE =
   /(?:you(?:'|’)ve\s+hit\s+your\s+(?:[\w-]+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached|servicequotaexceededexception)/i;
 const CLAUDE_MODEL_NOT_FOUND_RE =
   /(?:\b404\b[\s\S]{0,120})?(?:model[\s_-]*(?:not[\s_-]*found|does not exist|unknown|invalid)|unknown[\s_-]*model)/i;
-const CLAUDE_EXTRA_USAGE_RESET_RE =
-  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:[\w-]+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage|usage\s+limit\s+reached|usage\s+cap\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|claude\s+usage\s+limit\s+reached)[\s\S]{0,120}?\bresets?\s+(?:at\s+)?([^\n()]+?)(?:\s*\(([^)]+)\))?(?:[.!]|\n|$)/i;
+// ControleOnline fork (#75): only the limit wording is a regex. What follows
+// ("... resets <clock> (<zone>)") is matched by matchClaudeUsageReset, which
+// keeps the original pattern's result without its polynomial backtracking:
+// /<limit wording>[\s\S]{0,120}?\bresets?\s+(?:at\s+)?([^\n()]+?)(?:\s*\(([^)]+)\))?(?:[.!]|\n|$)/i
+const CLAUDE_EXTRA_USAGE_LIMIT_RE =
+  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:[\w-]+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage|usage\s+limit\s+reached|usage\s+cap\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|claude\s+usage\s+limit\s+reached)/gi;
+const RESET_GAP_MAX_CHARS = 120;
 
 /**
  * Sum the per-model usage ledger from a Claude CLI result event. The result
@@ -198,16 +203,25 @@ function extractClaudeErrorMessages(parsed: Record<string, unknown>): string[] {
   return messages;
 }
 
+const URL_TRAILING_PUNCTUATION = new Set(["]", ")", "}", ".", "!", ",", "?", ";", ":", "'", '"']);
+
+/** Drops trailing punctuation, as `.replace(/[\])}.!,?;:'"]+$/g, "")` did, in one linear pass. */
+function stripUrlTrailingPunctuation(url: string): string {
+  let end = url.length;
+  while (end > 0 && URL_TRAILING_PUNCTUATION.has(url[end - 1]!)) end -= 1;
+  return url.slice(0, end);
+}
+
 export function extractClaudeLoginUrl(text: string): string | null {
   const match = text.match(URL_RE);
   if (!match || match.length === 0) return null;
   for (const rawUrl of match) {
-    const cleaned = rawUrl.replace(/[\])}.!,?;:'\"]+$/g, "");
+    const cleaned = stripUrlTrailingPunctuation(rawUrl);
     if (cleaned.includes("claude") || cleaned.includes("anthropic") || cleaned.includes("auth")) {
       return cleaned;
     }
   }
-  return match[0]?.replace(/[\])}.!,?;:'\"]+$/g, "") ?? null;
+  return match[0] === undefined ? null : stripUrlTrailingPunctuation(match[0]);
 }
 
 // Collect the parsed terminal result fields that carry an auth failure. The
@@ -362,9 +376,25 @@ export function isClaudePoisonedPreviousMessageIdError(parsed: Record<string, un
     .map((msg) => msg.trim())
     .filter(Boolean);
 
-  return allMessages.some((msg) =>
-    /diagnostics\.previous_message_id.*starts with `msg_`/i.test(msg),
-  );
+  return allMessages.some(hasPoisonedPreviousMessageIdText);
+}
+
+const ASCII_UPPER_RE = /[A-Z]/g;
+const POISONED_ID_FIELD = "diagnostics.previous_message_id";
+const POISONED_ID_HINT = "starts with `msg_`";
+
+/**
+ * ControleOnline fork (#75): `/diagnostics\.previous_message_id.*starts with `msg_`/i`
+ * without its polynomial backtracking. `.` stops at line terminators, so both
+ * parts must sit on one line, the field first.
+ */
+function hasPoisonedPreviousMessageIdText(msg: string): boolean {
+  for (const line of msg.split(/[\n\r\u2028\u2029]/)) {
+    const lower = line.replace(ASCII_UPPER_RE, (c) => c.toLowerCase());
+    const field = lower.indexOf(POISONED_ID_FIELD);
+    if (field >= 0 && lower.indexOf(POISONED_ID_HINT, field + POISONED_ID_FIELD.length) >= 0) return true;
+  }
+  return false;
 }
 
 export function isClaudeImageProcessingError(parsed: Record<string, unknown>): boolean {
@@ -544,9 +574,115 @@ export function extractClaudeRetryNotBefore(
   now = new Date(),
 ): Date | null {
   const haystack = buildClaudeTransientHaystack(input);
-  const match = haystack.match(CLAUDE_EXTRA_USAGE_RESET_RE);
+  const match = matchClaudeUsageReset(haystack);
   if (!match) return null;
-  return parseClaudeResetClockTime(match[1] ?? "", now, match[2]);
+  return parseClaudeResetClockTime(match.clock, now, match.zone);
+}
+
+const WHITESPACE_CHAR_RE = /\s/;
+const isWhitespace = (c: string | undefined) => c !== undefined && WHITESPACE_CHAR_RE.test(c);
+const isWordChar = (c: string | undefined) => c !== undefined && /[A-Za-z0-9_]/.test(c);
+const isClockChar = (c: string | undefined) => c !== undefined && c !== "\n" && c !== "(" && c !== ")";
+const isAsciiLetter = (c: string | undefined, letter: string) => c !== undefined && c.toLowerCase() === letter && /[a-z]/i.test(c);
+
+/**
+ * ControleOnline fork (#75): the first "<limit wording> ... resets <clock>
+ * (<zone>)" in `text`, with the result of the original regex
+ * /<limit wording>[\s\S]{0,120}?\bresets?\s+(?:at\s+)?([^\n()]+?)(?:\s*\(([^)]+)\))?(?:[.!]|\n|$)/i
+ * (clock = group 1, zone = group 2). It tries the same alternatives in the same
+ * order, but remembers what it already ruled out, so it runs in linear time.
+ */
+export function matchClaudeUsageReset(text: string): { clock: string; zone: string | undefined } | null {
+  const n = text.length;
+  type Found = { clock: string; zone: string | undefined };
+  // Built on the first limit wording found: for each end t of a clock, the
+  // first end at or after t that closes, so each clock start is O(1).
+  let firstClose: Int32Array | null = null;
+  const zoneAt = new Map<number, string | undefined>();
+  const build = () => {
+    const nextNonWs = new Int32Array(n + 1);
+    const nextParen = new Int32Array(n + 2);
+    nextNonWs[n] = n;
+    nextParen[n] = -1;
+    nextParen[n + 1] = -1;
+    for (let i = n - 1; i >= 0; i -= 1) {
+      nextNonWs[i] = isWhitespace(text[i]) ? nextNonWs[i + 1]! : i;
+      nextParen[i] = text[i] === ")" ? i : nextParen[i + 1]!;
+    }
+    // Terminator after the clock: [.!], a newline, or the end of the text.
+    const isEnd = (t: number) => t === n || text[t] === "." || text[t] === "!" || text[t] === "\n";
+    const good = new Int32Array(n + 2).fill(-1);
+    for (let t = n; t >= 1; t -= 1) {
+      // \s*\(([^)]+)\) then the terminator; else the terminator right away.
+      const u = nextNonWs[t]!;
+      let closes = false;
+      if (text[u] === "(") {
+        const paren = nextParen[u + 1]!;
+        if (paren > u + 1 && isEnd(paren + 1)) {
+          closes = true;
+          zoneAt.set(t, text.slice(u + 1, paren));
+        }
+      }
+      if (!closes && isEnd(t)) {
+        closes = true;
+        zoneAt.set(t, undefined);
+      }
+      // A clock ending at t + 1 or later also covers text[t].
+      good[t] = closes ? t : (t < n && isClockChar(text[t]) ? good[t + 1]! : -1);
+    }
+    firstClose = good;
+  };
+  // The lazy clock ([^\n()]+?) starting at r: its first end that closes.
+  const clockAt = (r: number): Found | null => {
+    if (r >= n || !isClockChar(text[r])) return null;
+    const t = firstClose![r + 1]!;
+    return t < 0 ? null : { clock: text.slice(r, t), zone: zoneAt.get(t) };
+  };
+  // \s+(?:at\s+)? then the clock, after "reset"/"resets" ending at p.
+  const afterReset = (p: number): Found | null => {
+    let k = 0;
+    while (isWhitespace(text[p + k])) k += 1;
+    if (k === 0) return null;
+    for (let w = k; w >= 1; w -= 1) {
+      const q = p + w;
+      if (w === k && isAsciiLetter(text[q], "a") && isAsciiLetter(text[q + 1], "t")) {
+        let m = 0;
+        while (isWhitespace(text[q + 2 + m])) m += 1;
+        for (let mm = m; mm >= 1; mm -= 1) {
+          const found = clockAt(q + 2 + mm);
+          if (found) return found;
+        }
+      }
+      const found = clockAt(q);
+      if (found) return found;
+    }
+    return null;
+  };
+  // \bresets? at j.
+  const resetMemo = new Map<number, Found | null>();
+  const resetAt = (j: number): Found | null => {
+    const known = resetMemo.get(j);
+    if (known !== undefined) return known;
+    let result: Found | null = null;
+    if (!isWordChar(text[j - 1]) && "reset".split("").every((letter, i) => isAsciiLetter(text[j + i], letter))) {
+      if (isAsciiLetter(text[j + 5], "s")) result = afterReset(j + 6);
+      if (!result) result = afterReset(j + 5);
+    }
+    resetMemo.set(j, result);
+    return result;
+  };
+
+  const limit = new RegExp(CLAUDE_EXTRA_USAGE_LIMIT_RE.source, CLAUDE_EXTRA_USAGE_LIMIT_RE.flags);
+  for (let match = limit.exec(text); match; match = limit.exec(text)) {
+    if (!firstClose) build();
+    const end = match.index + match[0].length;
+    for (let j = end; j <= Math.min(end + RESET_GAP_MAX_CHARS, n); j += 1) {
+      const found = resetAt(j);
+      if (found) return found;
+    }
+    limit.lastIndex = match.index + 1;
+  }
+  return null;
 }
 
 export function isClaudeTransientUpstreamError(input: {

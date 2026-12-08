@@ -13,6 +13,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-
 import { resolveExternalTestDatabaseUrl } from "../../../__tests__/helpers/external-test-database.js";
 
 import { aiConnectionService } from "../../../services/ai-connections.js";
+import { assertHarnessTestPassed } from "../../../services/agent-harness-verification.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_LIFECYCLE_VERIFICATION_RETRY_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -75,6 +76,38 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect(Date.parse(String(held.lifecycleOperation?.retryAt))).toBeGreaterThanOrEqual(before + 14 * 60_000);
       expect(held.lifecycleError).toContain("usage limit");
       expect(held.lifecycleError).not.toContain("Retry now");
+      await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'` }).where(eq(agents.id, agent.id));
+    }
+    limited = false;
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", lifecycleError: null });
+  });
+
+  it.each([
+    ["an inconclusive ACP probe with a usage-limited CLI diagnostic", ["claude_acp_login_probe_unavailable", "claude_hello_probe_usage_limited"], "usage limit"],
+    ["an inconclusive ACP probe alone", ["claude_acp_login_probe_unavailable"], "could not confirm"],
+  ])("waits out %s with no attempt limit and verifies once the probe passes (#75)", async (_label, codes, wording) => {
+    let limited = true;
+    const runHost = vi.fn(async (agent: LifecycleAgent) => {
+      if (agent.lifecycleState === "verifying") assertHarnessTestPassed({
+        adapterType: "claude_local", status: "warn", testedAt: new Date().toISOString(),
+        checks: limited
+          ? codes.map(code => ({ code, level: "warn" as const, message: "Probe result." }))
+          : [{ code: "claude_hello_probe_passed", level: "info" as const, message: "Claude login probe succeeded." }],
+      });
+      return "complete" as const;
+    });
+    const driver = { requiredPluginIds: async () => [], runHost, runPlugin: async () => "complete" as const };
+    const work = configureAgentLifecycle(db, driver); workers.push(work);
+    const agent = await createAgentLifecycle(db).requestHire(companyId, { name: "ACP limited", adapterType: "process" });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await work.process(agent.id);
+      const held = await current(agent.id);
+      expect(held.lifecycleState).toBe("verifying");
+      expect(held.lifecycleOperation?.retryRequired).toBeUndefined();
+      expect(held.lifecycleOperation?.verificationFailures).toBeUndefined();
+      expect(held.lifecycleOperation?.retryAt).toBeTruthy();
+      expect(held.lifecycleError).toContain(wording);
       await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'` }).where(eq(agents.id, agent.id));
     }
     limited = false;

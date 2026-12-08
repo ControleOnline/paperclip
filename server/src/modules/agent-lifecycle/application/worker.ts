@@ -87,7 +87,8 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
           && lifecycleFailureCode(error) === "harness_test_failed"
           ? (agent.lifecycleOperation?.verificationFailures ?? 0) + 1 : undefined;
         failureContext = { ...failureContext, verificationFailures };
-        const retryAfterMs = lifecycleFailureCode(error) === "harness_usage_limited"
+        // #67/#75: provider waits carry their own retry delay and never spend attempts.
+        const retryAfterMs = ["harness_usage_limited", "harness_probe_unavailable"].includes(lifecycleFailureCode(error) ?? "")
           ? (error as { retryAfterMs?: unknown }).retryAfterMs : undefined;
         const usageLimitWaitMs = typeof retryAfterMs === "number" && retryAfterMs > 0 ? retryAfterMs : undefined;
         const message = lifecycleFailureMessage(failureContext, error)

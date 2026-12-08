@@ -323,6 +323,23 @@ describe("probeClaudeAcpSandboxLogin", () => {
     expect(checks[0]?.level).toBe("warn");
   });
 
+  it("reports a spent usage window as usage_limited, not as an inconclusive probe (#75)", async () => {
+    probeResult.value = {
+      exitCode: 1,
+      stdout: [
+        initLine,
+        '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Claude usage limit reached. Your limit resets 3pm (UTC).","session_id":"abc"}',
+      ].join("\n"),
+      stderr: "",
+      timedOut: false,
+    };
+
+    const checks = await probeClaudeAcpSandboxLogin({ config: { engine: "acp" }, target: sandboxTarget });
+
+    expect(checks).toEqual([expect.objectContaining({ code: "claude_acp_hello_probe_usage_limited", level: "warn" })]);
+    expect(checks[0]?.message).toMatch(/Retry in \d+ minutes\./);
+  });
+
   it("never copies a thrown probe error into a Test-result check or the log", async () => {
     // A sandbox transport failure can carry a credential. Inject an opaque
     // credential marker and a proxy marker through the thrown error, then assert
