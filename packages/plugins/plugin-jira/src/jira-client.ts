@@ -87,11 +87,27 @@ export const BASE_FIELDS = [
   "project",
 ];
 
+/**
+ * ControleOnline fork (#81): a read that fails to arrive (timeout, network) or
+ * gets a 5xx is retried this many times, waiting TRANSIENT_RETRY_BASE_MS, then
+ * twice that, so one slow response does not fail the whole sync cycle.
+ */
+export const MAX_TRANSIENT_READ_RETRIES = 2;
+export const TRANSIENT_RETRY_BASE_MS = 500;
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** POST endpoints that only read (the JQL search). */
+const READ_ONLY_POSTS = ["/rest/api/3/search/jql"];
+
 export class JiraClient {
   private readonly base: string;
   private readonly auth: string;
 
-  constructor(private readonly endpoint: JiraEndpoint, private readonly fetchImpl: FetchLike, private readonly extraFields: string[] = []) {
+  constructor(
+    private readonly endpoint: JiraEndpoint,
+    private readonly fetchImpl: FetchLike,
+    private readonly extraFields: string[] = [],
+    private readonly sleep: (ms: number) => Promise<void> = defaultSleep,
+  ) {
     this.base = endpoint.baseUrl.replace(/\/+$/, "");
     this.auth = endpoint.authorization;
   }
@@ -101,6 +117,22 @@ export class JiraClient {
   }
 
   private async request<T>(method: string, path: string, body?: unknown, absolute = false): Promise<T> {
+    const read = method === "GET" || (method === "POST" && READ_ONLY_POSTS.includes(path.split("?")[0] ?? path));
+    for (let retries = 0; ; retries += 1) {
+      const canRetry = read && retries < MAX_TRANSIENT_READ_RETRIES;
+      try {
+        return await this.requestOnce<T>(method, path, body, absolute);
+      } catch (error) {
+        if (canRetry && error instanceof JiraError && (error.category === "provider_request" || (error.status ?? 0) >= 500)) {
+          await this.sleep(TRANSIENT_RETRY_BASE_MS * 2 ** retries);
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
+
+  private async requestOnce<T>(method: string, path: string, body: unknown, absolute: boolean): Promise<T> {
     let response: Response;
     try {
       response = await this.fetchImpl(absolute ? path : `${this.base}${path}`, {

@@ -96,9 +96,21 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
    * may act on. Every later host call passes the company id explicitly, so the
    * host resolves it to that company's scope.
    */
-  async function configuredCompanies(ctx: PluginContext): Promise<Array<{ companyId: string; config: ReturnType<typeof parseConfig> }>> {
+  // ControleOnline fork (#81): companies whose config the host delivered
+  // (startup replay and saves), so a webhook does not probe every company.
+  const deliveredCompanies = new Set<string>();
+
+  async function configuredCompanies(
+    ctx: PluginContext,
+    hostCompanyIds?: readonly string[],
+  ): Promise<Array<{ companyId: string; config: ReturnType<typeof parseConfig> }>> {
     const result: Array<{ companyId: string; config: ReturnType<typeof parseConfig> }> = [];
-    for (const companyId of await companyIds(ctx)) {
+    // The scheduled job gets the configured companies from the host (#81):
+    // probing a company without config made the host log a config.get error
+    // on every run. A webhook uses the companies whose config was delivered;
+    // only a worker that has seen none falls back to listing every company.
+    const ids = hostCompanyIds ?? (deliveredCompanies.size > 0 ? [...deliveredCompanies] : await companyIds(ctx));
+    for (const companyId of ids) {
       let raw: Record<string, unknown>;
       try {
         raw = await ctx.config.get(companyId);
@@ -125,7 +137,7 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
 
       ctx.jobs.register(SYNC_JOB_KEY, async (job) => {
         const full = job.trigger !== "schedule";
-        const companies = await configuredCompanies(ctx);
+        const companies = await configuredCompanies(ctx, job.companyIds);
         if (companies.length === 0) ctx.logger.info("github issues sync skipped: no company has the connector enabled");
         const failures: string[] = [];
         for (const { companyId } of companies) {
@@ -244,6 +256,7 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
     async onConfigChanged(_config, context) {
       const ctx = host;
       const companyId = context?.companyId ?? null;
+      if (companyId) deliveredCompanies.add(companyId);
       if (!ctx || !companyId) return;
       // Saving the delivery or reviewer agent applies it to imported issues
       // that have not started yet.

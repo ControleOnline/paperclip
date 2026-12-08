@@ -139,14 +139,20 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
    * may act on. Every later host call passes the company id explicitly, so the
    * host resolves it to that company's scope.
    */
+  // ControleOnline fork (#81): companies whose config the host delivered
+  // (startup replay and saves), so a webhook does not probe every company.
+  const deliveredCompanies = new Set<string>();
+
   async function configuredCompanies(
     ctx: PluginContext,
     hostCompanyIds?: readonly string[],
   ): Promise<Array<{ companyId: string; config: ReturnType<typeof parseConfig> }>> {
     const result: Array<{ companyId: string; config: ReturnType<typeof parseConfig> }> = [];
     // A host that hands the job its configured companies spares the probe of
-    // every company (older hosts do not, so fall back to listing them).
-    for (const companyId of hostCompanyIds ?? await companyIds(ctx)) {
+    // every company; a webhook uses the companies whose config was delivered.
+    // Only a worker that has seen neither lists every company.
+    const ids = hostCompanyIds ?? (deliveredCompanies.size > 0 ? [...deliveredCompanies] : await companyIds(ctx));
+    for (const companyId of ids) {
       let raw: Record<string, unknown>;
       try {
         raw = await ctx.config.get(companyId);
@@ -299,6 +305,7 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
     async onConfigChanged(_config, context) {
       const ctx = host;
       const companyId = context?.companyId ?? null;
+      if (companyId) deliveredCompanies.add(companyId);
       if (!ctx || !companyId) return;
       // Saving the delivery or reviewer agent applies it to imported issues
       // that have not started yet.

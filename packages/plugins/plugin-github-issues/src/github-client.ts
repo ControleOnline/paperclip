@@ -80,14 +80,49 @@ function repoPath(repository: string): string {
   return `/repos/${encodeURIComponent(owner ?? "")}/${encodeURIComponent(name ?? "")}`;
 }
 
+/**
+ * ControleOnline fork (#81): a read that fails to arrive (timeout, network) or
+ * gets a 5xx is retried this many times, waiting TRANSIENT_RETRY_BASE_MS, then
+ * twice that, so one slow response does not fail the whole sync cycle.
+ */
+export const MAX_TRANSIENT_READ_RETRIES = 2;
+export const TRANSIENT_RETRY_BASE_MS = 500;
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 export class GitHubClient {
   private readonly base: string;
 
-  constructor(apiBaseUrl: string, private readonly token: string, private readonly fetchImpl: FetchLike) {
+  constructor(
+    apiBaseUrl: string,
+    private readonly token: string,
+    private readonly fetchImpl: FetchLike,
+    private readonly sleep: (ms: number) => Promise<void> = defaultSleep,
+  ) {
     this.base = apiBaseUrl.replace(/\/+$/, "");
   }
 
   private async send(method: string, url: string, body?: unknown): Promise<Response> {
+    for (let retries = 0; ; retries += 1) {
+      const canRetry = method === "GET" && retries < MAX_TRANSIENT_READ_RETRIES;
+      let response: Response;
+      try {
+        response = await this.sendOnce(method, url, body);
+      } catch (error) {
+        if (canRetry && error instanceof GitHubError && error.category === "provider_request") {
+          await this.sleep(TRANSIENT_RETRY_BASE_MS * 2 ** retries);
+          continue;
+        }
+        throw error;
+      }
+      if (canRetry && response.status >= 500) {
+        await this.sleep(TRANSIENT_RETRY_BASE_MS * 2 ** retries);
+        continue;
+      }
+      return this.check(method, url, response);
+    }
+  }
+
+  private async sendOnce(method: string, url: string, body?: unknown): Promise<Response> {
     let response: Response;
     try {
       response = await this.fetchImpl(url, {
@@ -104,6 +139,10 @@ export class GitHubClient {
     } catch (error) {
       throw new GitHubError("provider_request", `GitHub request failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    return response;
+  }
+
+  private check(method: string, url: string, response: Response): Response {
     const path = url.replace(this.base, "").split("?")[0];
     if (response.status === 429 || (response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0")) {
       const reset = Number(response.headers.get("x-ratelimit-reset"));
