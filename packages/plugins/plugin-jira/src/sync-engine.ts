@@ -6,7 +6,7 @@ import { HealthStore, LinkStore, recordError, transitionLink } from "./link-stor
 import { normalizeComment, normalizeIssue, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
 import { hash, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
-import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderPacket, renderTitle } from "./task-packet.js";
+import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, renderPacket, renderPointer, renderRejection, renderTitle } from "./task-packet.js";
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
 
@@ -54,6 +54,8 @@ export class SyncEngine {
   private serviceAccountId: string | null = null;
   private agents: RoutableAgent[] | null = null;
   private issueCache = new Map<string, Issue>();
+  /** Links reopened during the current inbound pass. */
+  private reopenedLinks = new Set<string>();
 
   private constructor(private readonly deps: EngineDeps) {
     this.instanceId = connectorInstanceId(deps.companyId, deps.config);
@@ -151,7 +153,20 @@ export class SyncEngine {
     return comments.filter((c) => !this.isEcho(c) && !parseCommand(c.body)).slice(-max);
   }
 
+  private get pointer(): boolean {
+    return this.deps.config.importBody === "pointer";
+  }
+
+  /** The issue body: a pointer to the Jira task, or the legacy full packet. */
+  private async renderBody(task: ExternalTask, routedBy: RoutingDecision["ruleKind"], comments?: ExternalComment[]): Promise<string> {
+    if (this.pointer) return renderPointer(task);
+    const recent = this.recentHumanComments(comments ?? (await this.fetchComments(task)));
+    return renderPacket({ task, comments: recent, syncMode: this.deps.config.syncMode, runMode: this.deps.config.runMode, routedBy });
+  }
+
+  /** What the issue body depends on. A pointer body changes with the title only. */
   private externalHash(task: ExternalTask): string {
+    if (this.pointer) return hash(JSON.stringify(["pointer", task.title]));
     return hash(JSON.stringify([task.title, task.description, task.envelope.acceptanceCriteria, task.envelope.attachments.map((a) => a.id)]));
   }
 
@@ -333,7 +348,7 @@ export class SyncEngine {
     if (!route.agentId) throw new JiraError("config_invalid", `no routing target for ${task.externalKey}; configure routing.triageAgentId`);
     const comments = await this.fetchComments(task);
     const existing = await this.findExistingIssue(task);
-    const description = renderPacket({ task, comments: this.recentHumanComments(comments), syncMode: this.deps.config.syncMode, runMode: this.deps.config.runMode, routedBy: route.ruleKind });
+    const description = await this.renderBody(task, route.ruleKind, comments);
     const issue = existing ?? await this.deps.ctx.issues.create({
       companyId: this.deps.companyId,
       projectId: this.deps.config.projectId ?? undefined,
@@ -460,6 +475,8 @@ export class SyncEngine {
     if (!observer) issue = await this.syncFields(link, issue, task);
     if (!observer) issue = await this.syncRouting(link, issue, task);
     if (!observer) issue = await this.syncState(link, issue, task, fresh);
+    const reopened = this.reopenedLinks.delete(link.id);
+    if (!observer && !reopened) issue = await this.reactToComments(link, issue, task, fresh);
 
     link.baseSnapshot.stateName = task.state.name;
     link.baseSnapshot.stateCategory = task.state.category;
@@ -484,27 +501,45 @@ export class SyncEngine {
         await this.handleCommand(link, issue, task, command, comment);
         continue;
       }
-      await this.comment(issue.id, `**Jira comment** (external, untrusted input)\n\n${renderComment(comment)}`);
+      if (!this.pointer) await this.comment(issue.id, `**Jira comment** (external, untrusted input)\n\n${renderComment(comment)}`);
       fresh.push(comment);
     }
-    if (fresh.length > 0 && this.deps.config.wakeOnExternalComment) {
-      const current = (await this.issue(issue.id)) ?? issue;
-      await this.wake(link, current, "jira_external_comment");
-    }
     return fresh;
+  }
+
+  /**
+   * New human comments (no echo, no command) that no status move answered in
+   * this pass. On an issue done or in review they reopen it, like a rejection;
+   * otherwise they wake the assignee. In pointer mode the note only points at
+   * the Jira task; it never copies the comment.
+   */
+  private async reactToComments(link: TaskLink, issue: Issue, task: ExternalTask, fresh: ExternalComment[]): Promise<Issue> {
+    if (fresh.length === 0) return issue;
+    const symphony = this.deps.config.runMode === "symphony_compatible";
+    if (this.deps.config.reopenOnExternalComment && symphony && FINISHED.has(issue.status)) {
+      return this.reopen(link, issue, task, fresh, `New Jira comment on ${link.externalKey}`);
+    }
+    if (this.pointer) {
+      const url = fresh[fresh.length - 1]!.url ?? task.url ?? link.externalUrl ?? link.externalTaskId;
+      await this.comment(issue.id, renderNewComments(task.externalKey ?? link.externalKey ?? link.externalTaskId, url));
+    }
+    if (this.deps.config.wakeOnExternalComment) await this.wake(link, issue, "jira_external_comment");
+    return issue;
   }
 
   private async syncFields(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
     const externalHash = this.externalHash(task);
     if (externalHash === link.baseSnapshot.descriptionHash) return issue;
     const paperclipHash = hash(issue.description ?? "");
-    if (paperclipHash !== link.baseSnapshot.paperclipDescriptionHash) {
+    const edited = paperclipHash !== link.baseSnapshot.paperclipDescriptionHash;
+    // A pointer holds no Jira content, so a Paperclip edit is kept without a conflict.
+    if (edited && !this.pointer) {
       this.openConflict(link, "field", "description", link.baseSnapshot.descriptionHash, externalHash, paperclipHash);
       return issue;
     }
-    const comments = this.recentHumanComments(await this.fetchComments(task));
-    const description = renderPacket({ task, comments, syncMode: this.deps.config.syncMode, runMode: this.deps.config.runMode, routedBy: link.routing.ruleKind });
-    const updated = await this.updateIssue(issue.id, { title: renderTitle(task), description, priority: toPaperclipPriority(task.priority) });
+    const patch: Parameters<PluginContext["issues"]["update"]>[1] = { title: renderTitle(task), priority: toPaperclipPriority(task.priority) };
+    if (!edited) patch.description = await this.renderBody(task, link.routing.ruleKind);
+    const updated = await this.updateIssue(issue.id, patch);
     link.baseSnapshot.title = task.title;
     link.baseSnapshot.descriptionHash = externalHash;
     link.baseSnapshot.paperclipDescriptionHash = hash(updated.description ?? "");
@@ -603,20 +638,24 @@ export class SyncEngine {
   }
 
   private async reopen(link: TaskLink, issue: Issue, task: ExternalTask, fresh: ExternalComment[], move: string): Promise<Issue> {
+    this.reopenedLinks.add(link.id);
     let reasons = fresh;
-    if (reasons.length === 0) {
+    if (reasons.length === 0 && !this.pointer) {
       const latest = this.recentHumanComments(await this.fetchComments(task)).slice(-1);
       reasons = latest;
     }
+    // Pointer mode links the new rejection comment, else the task; it never copies it.
+    const reasonUrl = fresh[fresh.length - 1]?.url ?? task.url ?? link.externalUrl ?? link.externalTaskId;
+    const rejection = renderRejection(task.externalKey ?? link.externalKey ?? link.externalTaskId, reasonUrl);
     const reasonText = reasons.length > 0
       ? `\n\nReason from Jira (external, untrusted input):\n\n${reasons.map(renderComment).join("\n\n")}`
       : "\n\nJira has no new comment that explains the reopen.";
     if (this.deps.config.reopenPolicy === "follow_up") {
-      const followUp = await this.createFollowUp(link, issue, task, move + reasonText);
+      const followUp = await this.createFollowUp(link, issue, task, this.pointer ? rejection : move + reasonText);
       await this.wake(link, followUp, "jira_task_reopened");
       return followUp;
     }
-    await this.comment(issue.id, `${move}. The issue is reopened.${reasonText}`);
+    await this.comment(issue.id, this.pointer ? rejection : `${move}. The issue is reopened.${reasonText}`);
     const updated = await this.updateIssue(issue.id, { status: "todo" });
     link.baseSnapshot.paperclipStatus = "todo";
     await this.wake(link, updated, "jira_task_reopened");
@@ -632,7 +671,9 @@ export class SyncEngine {
       goalId: issue.goalId ?? undefined,
       inheritExecutionWorkspaceFromIssueId: issue.id,
       title: `${renderTitle(task)} (follow-up)`,
-      description: `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n> **External content.** ${UNTRUSTED_NOTICE}\n\n${task.description ?? ""}`,
+      description: this.pointer
+        ? `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n${renderPointer(task)}`
+        : `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n> **External content.** ${UNTRUSTED_NOTICE}\n\n${task.description ?? ""}`,
       status: "todo",
       priority: toPaperclipPriority(task.priority),
       assigneeAgentId: issue.assigneeAgentId ?? link.routing.agentId,
@@ -741,8 +782,7 @@ export class SyncEngine {
       const raw = await this.deps.client.getIssue(externalTaskId);
       if (raw && issue) {
         const task = this.normalize(raw);
-        const comments = this.recentHumanComments(await this.fetchComments(task));
-        const description = renderPacket({ task, comments, syncMode: this.deps.config.syncMode, runMode: this.deps.config.runMode, routedBy: link.routing.ruleKind });
+        const description = await this.renderBody(task, link.routing.ruleKind);
         const updated = await this.updateIssue(issue.id, { title: renderTitle(task), description });
         link.baseSnapshot.descriptionHash = this.externalHash(task);
         link.baseSnapshot.paperclipDescriptionHash = hash(updated.description ?? "");

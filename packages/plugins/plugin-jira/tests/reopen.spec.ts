@@ -5,7 +5,7 @@ import { COMPANY, createEnv } from "./env.js";
 const tester = { accountId: "acc-qa", displayName: "Ana QA" };
 
 async function handedOff(overrides: Record<string, unknown> = {}) {
-  const env = await createEnv({ syncMode: "bidirectional", ...overrides });
+  const env = await createEnv({ syncMode: "bidirectional", importBody: "full", ...overrides });
   env.fake.addIssue({ id: "10001", key: "TMS-1", summary: "Task", description: doc(para("scope")) });
   await env.sync();
   const issue = (await env.issues())[0]!;
@@ -15,7 +15,7 @@ async function handedOff(overrides: Record<string, unknown> = {}) {
   return { env, issue };
 }
 
-describe("external state transitions", () => {
+describe("external state transitions (full body)", () => {
   it("reopens an in_review issue when Jira moves back to Review, with the rejection reason", async () => {
     const { env, issue } = await handedOff();
     expect(env.fake.issues.get("10001")!.fields.status).toMatchObject({ name: "Testing" });
@@ -35,7 +35,7 @@ describe("external state transitions", () => {
   });
 
   it("uses the latest human comment as the reason when it arrived before the status change", async () => {
-    const { env, issue } = await handedOff();
+    const { env, issue } = await handedOff({ reopenOnExternalComment: false });
     env.fake.addComment("10001", tester, doc(para("Falta tratar rejeição 539.")));
     await env.sync();
     env.fake.setStatus("10001", STATUSES.review);

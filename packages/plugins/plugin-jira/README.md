@@ -56,6 +56,8 @@ Main fields:
 | `syncMode` | `import_only` (default, no Jira writes) or `bidirectional` |
 | `runMode` | `symphony_compatible` (default: create as `todo`, wake, reopen) |
 | `reopenPolicy` | `reopen` (default) or `follow_up` |
+| `importBody` | `pointer` (default): the issue body only says "read the whole Jira task, comments included, and execute it within your scope". `full`: the legacy copy of the description and of up to `maxImportedComments` comments |
+| `reopenOnExternalComment` | `true` by default: a new human comment reopens an issue that is `in_review` or `done` (to `todo`) and wakes the assignee |
 | `writeBack.transitions` | `in_review → Testing`, `done → 41` (transition id, transition name, or target status) |
 | `writeBack.allowPaperclipClosure` | `false` by default: `done` posts a comment only |
 | `paperclipBaseUrl` | needed for backlinks |
@@ -72,6 +74,21 @@ Comment commands in Jira (any user who can comment on the task): `/paperclip ass
 
 Actions: `sync-now`, `pause-link`, `resume-link`, `resolve-conflict` (`keep_external`, `dismiss`, `unlink`).
 Data: `health`, `links`, `issue-link`.
+
+### Pointer body and comments
+
+With `importBody: pointer` the Jira task stays the source of truth. The Paperclip issue only points at it:
+
+> Leia a task ABC-123 inteira no Jira (https://your-site.atlassian.net/browse/ABC-123), **incluindo todos os comentários**, e execute conforme o seu escopo.
+
+Prerequisite: every agent that receives these issues needs a Jira reading tool (the Jira MCP connector or API access) and reads the task at the start of each run.
+
+- A reopen (a status of `reopenStatuses`, or a new human comment while the issue is `in_review` or `done`) posts only
+  "A task ABC-123 foi **rejeitada**. Leia os motivos em <link of the comment, else of the task> e dê atenção a todos os comentários da task antes de executar conforme o seu escopo.", moves the issue to `todo`, and wakes the assignee.
+- A new human comment on open work posts a pointer to it and wakes the assignee (`wakeOnExternalComment`).
+- Comments never get copied. The connector's own comments, comments with a sync marker, and `/paperclip` commands are ignored.
+- Upgrading from the full body: an issue whose description nobody edited in Paperclip gets the pointer at its next sync;
+  an edited description is kept. In pointer mode a Paperclip edit of the description never opens a field conflict.
 
 ### Delivery and reviewer agents
 

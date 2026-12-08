@@ -77,6 +77,22 @@ export function renderPacket(input: PacketInput): string {
   return sections.join("\n");
 }
 
+/** Issue body in pointer mode: the agent reads the task at the source. */
+export function renderPointer(task: ExternalTask): string {
+  if (!task.externalKey || !task.url) throw new Error("Task pointer requires externalKey and url");
+  return `Leia a task ${task.externalKey} inteira no Jira (${task.url}), **incluindo todos os comentários**, e execute conforme o seu escopo.`;
+}
+
+/** Reopen note in pointer mode. `reasonUrl` is the rejection comment, else the task. */
+export function renderRejection(externalKey: string, reasonUrl: string): string {
+  return `A task ${externalKey} foi **rejeitada**. Leia os motivos em ${reasonUrl} e dê atenção a todos os comentários da task antes de executar conforme o seu escopo.`;
+}
+
+/** New-comment note in pointer mode, for an issue that is still open. */
+export function renderNewComments(externalKey: string, url: string): string {
+  return `Há comentário novo na task ${externalKey} (${url}). Releia a task ${externalKey} inteira no Jira, incluindo os comentários novos, e execute conforme o seu escopo.`;
+}
+
 export function syncMarker(connectorInstanceId: string): string {
   return `[${SYNC_MARKER_PREFIX}${connectorInstanceId}]`;
 }
