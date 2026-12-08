@@ -1,3 +1,4 @@
+import { trimTrailingSlashes } from "./trello-client.js";
 import type { ReopenPolicy, SyncMode } from "./types.js";
 
 export interface SecretRef {
@@ -137,6 +138,10 @@ export function parseBoard(raw: string, errors: string[]): string {
   return raw;
 }
 
+function trimOrNull(value: string | null): string | null {
+  return value ? trimTrailingSlashes(value) || null : null;
+}
+
 function deliveryAgent(routingRaw: Record<string, unknown>): string | null {
   const configured = optStr(routingRaw.deliveryAgent);
   if (configured) return configured;
@@ -182,7 +187,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     reopenStatuses: statusList(input.reopenStatuses, DEFAULT_REOPEN_STATUSES),
     projectId: optStr(input.projectId),
     goalId: optStr(input.goalId),
-    paperclipBaseUrl: optStr(input.paperclipBaseUrl)?.replace(/\/+$/, "") ?? null,
+    paperclipBaseUrl: trimOrNull(optStr(input.paperclipBaseUrl)),
     maxImportedComments: num(input.maxImportedComments, 20, 0, 100),
     routingRules,
     defaultAgentId: optStr(routingRaw.defaultAgentId),

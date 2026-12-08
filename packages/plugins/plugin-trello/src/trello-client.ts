@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { ErrorCategory } from "./types.js";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -10,6 +9,12 @@ export const TOKEN_LIMIT = 90;
 export const TOKEN_WINDOW_MS = 10_000;
 const MAX_RATE_LIMIT_RETRIES = 2;
 const MAX_RETRY_WAIT_MS = 30_000;
+
+export function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === "/") end -= 1;
+  return value.slice(0, end);
+}
 
 export class TrelloError extends Error {
   readonly category: ErrorCategory;
@@ -65,13 +70,12 @@ export class RateLimiter {
 
 const limiters = new Map<string, RateLimiter>();
 
-/** One limiter per token, shared by every company and engine that uses it. */
+/** One limiter per token, shared by every company and engine that uses it (kept in memory only). */
 export function limiterFor(token: string, clock?: RateLimiterClock): RateLimiter {
-  const key = createHash("sha256").update(token).digest("hex");
-  let limiter = limiters.get(key);
+  let limiter = limiters.get(token);
   if (!limiter) {
     limiter = new RateLimiter(TOKEN_LIMIT, TOKEN_WINDOW_MS, clock);
-    limiters.set(key, limiter);
+    limiters.set(token, limiter);
   }
   return limiter;
 }
@@ -150,7 +154,7 @@ export class TrelloClient {
     this.authorization = `OAuth oauth_consumer_key="${options.apiKey}", oauth_token="${options.apiToken}"`;
     this.limiter = options.limiter ?? limiterFor(options.apiToken);
     this.sleep = options.sleep ?? realClock.sleep;
-    this.baseUrl = (options.baseUrl ?? TRELLO_API).replace(/\/+$/, "");
+    this.baseUrl = trimTrailingSlashes(options.baseUrl ?? TRELLO_API);
   }
 
   private async request<T>(method: string, path: string, body?: Record<string, unknown>, allow404 = false): Promise<T | null> {

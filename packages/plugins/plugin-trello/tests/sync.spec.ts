@@ -190,3 +190,10 @@ describe("intake", () => {
     expect(health.health.lastError.category).toBe("config_invalid");
   });
 });
+
+describe("config details", () => {
+  it("trims trailing slashes from the Paperclip base URL", () => {
+    expect(parseConfig({ paperclipBaseUrl: "https://paperclip.test/ABC///" }).config.paperclipBaseUrl).toBe("https://paperclip.test/ABC");
+    expect(parseConfig({ paperclipBaseUrl: "///" }).config.paperclipBaseUrl).toBeNull();
+  });
+});
