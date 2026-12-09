@@ -22,6 +22,8 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { agentService } from "../services/agents.ts";
 import { secretService } from "../services/secrets.js";
+import { applyModelFallbackAfterFailure, restorePrimaryModelIfDue } from "../services/model-fallback.js";
+import { backfillModelFallbackSecretBindings } from "../services/agent-secret-bindings.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -489,5 +491,115 @@ describeEmbeddedPostgres("agent service secret binding sync", () => {
 
     const reloaded = await agentService(db).getById(agentId);
     expect(reloaded?.status).toBe("pending_approval");
+  });
+
+  it("binds a model fallback option's secret_ref and resolves it at runtime once the option is active (#84)", async () => {
+    const companyId = await seedCompany();
+    const secrets = secretService(db);
+    const secret = await secrets.create(companyId, {
+      name: `openrouter-${randomUUID()}`,
+      provider: "local_encrypted",
+      value: "sk-or-test",
+    });
+    const created = await createAgentLifecycle(db).requestHire(companyId, {
+      name: "QA",
+      role: "qa",
+      adapterType: "claude_local",
+      adapterConfig: { model: "claude-sonnet-4-5", cwd: "/work" },
+      runtimeConfig: {},
+      spentMonthlyCents: 0,
+      lastHeartbeatAt: null,
+    });
+    const optionPath = "runtimeConfig.modelFallback.options[0].adapterConfig.env.ANTHROPIC_AUTH_TOKEN";
+
+    // The board saves a fallback option: claude_local through OpenRouter.
+    await agentService(db).update(created.id, {
+      runtimeConfig: {
+        modelFallback: {
+          restoreAfterMinutes: 30,
+          options: [{
+            adapterType: "claude_local",
+            model: "anthropic/claude-haiku-4.5",
+            adapterConfig: {
+              env: {
+                ANTHROPIC_BASE_URL: { type: "plain", value: "https://openrouter.ai/api" },
+                ANTHROPIC_AUTH_TOKEN: { type: "secret_ref", secretId: secret.id },
+              },
+            },
+          }],
+        },
+      },
+    });
+    const usage = async () => (await secrets.listBindingReferences(companyId, secret.id))
+      .map((binding) => ({ targetId: binding.targetId, configPath: binding.configPath })).sort((a, b) => a.configPath.localeCompare(b.configPath));
+    expect(await usage()).toEqual([{ targetId: created.id, configPath: optionPath }]);
+    const saved = await agentService(db).getById(created.id);
+    expect((saved!.runtimeConfig as any).modelFallback.options[0].adapterConfig.env.ANTHROPIC_AUTH_TOKEN)
+      .toMatchObject({ type: "secret_ref", secretId: secret.id, version: "latest" });
+
+    // The primary model runs out of allowance: the option becomes active.
+    const t0 = new Date("2026-12-08T12:00:00Z");
+    const load = async () => (await db.select().from(agents).where(eq(agents.id, created.id)))[0]!;
+    const switched = await applyModelFallbackAfterFailure(db, {
+      agent: await load(), runId: randomUUID(), errorCode: "provider_quota", errorFamily: "provider_quota",
+      errorMessage: "Your credit balance is too low to access the API", now: t0,
+    });
+    expect(switched?.label).toBe("claude_local/anthropic/claude-haiku-4.5");
+    expect(await usage()).toEqual([
+      { targetId: created.id, configPath: "env.ANTHROPIC_AUTH_TOKEN" },
+      { targetId: created.id, configPath: optionPath },
+    ]);
+    const active = await load();
+    const resolved = await secrets.resolveAdapterConfigForRuntime(companyId, active.adapterConfig as Record<string, unknown>, {
+      consumerType: "agent", consumerId: created.id, actorType: "agent", actorId: created.id,
+    });
+    expect((resolved.config.env as Record<string, unknown>).ANTHROPIC_AUTH_TOKEN).toBe("sk-or-test");
+
+    // Back on the primary model: the active binding goes, the option's stays.
+    expect(await restorePrimaryModelIfDue(db, await load(), new Date(t0.getTime() + 31 * 60_000))).toBe(true);
+    expect(await usage()).toEqual([{ targetId: created.id, configPath: optionPath }]);
+  });
+
+  it("keeps a model fallback option's binding when the adapterConfig alone changes (#84)", async () => {
+    const companyId = await seedCompany();
+    const secrets = secretService(db);
+    const secret = await secrets.create(companyId, { name: `openrouter-${randomUUID()}`, provider: "local_encrypted", value: "sk-or" });
+    const created = await createAgentLifecycle(db).requestHire(companyId, {
+      name: "Security",
+      role: "security",
+      adapterType: "claude_local",
+      adapterConfig: { model: "claude-sonnet-4-5" },
+      runtimeConfig: { modelFallback: { options: [{ adapterConfig: { env: { ANTHROPIC_AUTH_TOKEN: { type: "secret_ref", secretId: secret.id } } } }] } },
+      spentMonthlyCents: 0,
+      lastHeartbeatAt: null,
+    });
+    await agentService(db).update(created.id, { adapterConfig: { model: "claude-opus-4-5" } });
+    expect((await secrets.listBindingReferences(companyId, secret.id)).map((binding) => binding.configPath))
+      .toEqual(["runtimeConfig.modelFallback.options[0].adapterConfig.env.ANTHROPIC_AUTH_TOKEN"]);
+  });
+
+  it("backfills the bindings of agents saved with a fallback secret_ref before the fix (#84)", async () => {
+    const companyId = await seedCompany();
+    const otherCompanyId = await seedCompany();
+    const secrets = secretService(db);
+    const secret = await secrets.create(companyId, { name: `openrouter-${randomUUID()}`, provider: "local_encrypted", value: "sk-or" });
+    const foreign = await secrets.create(otherCompanyId, { name: `foreign-${randomUUID()}`, provider: "local_encrypted", value: "x" });
+    const agentIds = [randomUUID(), randomUUID()];
+    for (const [index, id] of agentIds.entries()) {
+      await db.insert(agents).values({
+        id, companyId, name: `Agent ${index}`, role: "qa", adapterType: "claude_local", adapterConfig: {}, permissions: {},
+        runtimeConfig: { modelFallback: { options: [{ adapterType: "claude_local", adapterConfig: { env: {
+          ANTHROPIC_AUTH_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" },
+          FOREIGN: { type: "secret_ref", secretId: foreign.id, version: "latest" },
+        } } }] } },
+      });
+    }
+
+    expect(await backfillModelFallbackSecretBindings(db)).toEqual({ agents: 2, inserted: 2 });
+    expect(await backfillModelFallbackSecretBindings(db)).toEqual({ agents: 0, inserted: 0 });
+    const usage = await secrets.listBindingReferences(companyId, secret.id);
+    expect(usage.map((binding) => binding.targetId).sort()).toEqual([...agentIds].sort());
+    expect(usage.every((binding) => binding.configPath === "runtimeConfig.modelFallback.options[0].adapterConfig.env.ANTHROPIC_AUTH_TOKEN")).toBe(true);
+    expect(await secrets.listBindingReferences(otherCompanyId, foreign.id)).toEqual([]);
   });
 });

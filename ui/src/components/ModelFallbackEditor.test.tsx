@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ModelFallbackEditor, readModelFallbackDraft, writeModelFallbackDraft } from "./AgentConfigForm";
+import { ModelFallbackEditor, fallbackOptionSecretRefs, readModelFallbackDraft, writeModelFallbackDraft } from "./AgentConfigForm";
 
 const roots: Root[] = [];
 
@@ -14,7 +14,7 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-function renderEditor(value: unknown) {
+function renderEditor(value: unknown, secrets: Array<{ id: string; name: string }> = []) {
   const onChange = vi.fn();
   const container = document.createElement("div");
   document.body.appendChild(container);
@@ -33,6 +33,7 @@ function renderEditor(value: unknown) {
             environmentId={null}
             disabledTypes={new Set()}
             nativeRunnerEnabled={false}
+            secrets={secrets}
           />
         </TooltipProvider>
       </QueryClientProvider>,
@@ -97,5 +98,31 @@ describe("model fallback draft", () => {
     expect(writeModelFallbackDraft({ options: [{ adapterType: "codex_local", model: "" }] }))
       .toEqual({ options: [{ adapterType: "codex_local" }] });
     expect(writeModelFallbackDraft({ options: [] })).toBeUndefined();
+  });
+});
+
+describe("fallback option secrets (#84)", () => {
+  const option = {
+    adapterType: "claude_local",
+    model: "anthropic/claude-haiku-4.5",
+    adapterConfig: { env: {
+      ANTHROPIC_BASE_URL: { type: "plain", value: "https://openrouter.ai/api" },
+      ANTHROPIC_AUTH_TOKEN: { type: "secret_ref", secretId: "sec-1", version: "latest" },
+      OTHER: { type: "secret_ref", secretId: "sec-unknown" },
+    } },
+  };
+
+  it("lists the env keys that read a secret, by secret name", () => {
+    expect(fallbackOptionSecretRefs(option, [{ id: "sec-1", name: "OPENROUTER_API_KEY" }])).toEqual([
+      { envKey: "ANTHROPIC_AUTH_TOKEN", secretId: "sec-1", secretName: "OPENROUTER_API_KEY" },
+      { envKey: "OTHER", secretId: "sec-unknown", secretName: "sec-unknown" },
+    ]);
+    expect(fallbackOptionSecretRefs({ model: "x" }, [])).toEqual([]);
+  });
+
+  it("shows the secrets under the option", () => {
+    renderEditor({ options: [option] }, [{ id: "sec-1", name: "OPENROUTER_API_KEY" }]);
+    expect(document.querySelector('[data-testid="model-fallback-option-secrets"]')?.textContent)
+      .toBe("Secrets: ANTHROPIC_AUTH_TOKEN → OPENROUTER_API_KEY, OTHER → sec-unknown");
   });
 });
