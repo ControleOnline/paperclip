@@ -54,6 +54,11 @@ describePostgres("heartbeat provider usage limit wait", () => {
       type: adapterType, supportsLocalAgentJwt: false,
       execute: async input => {
         dispatched.add(input.runId);
+        // #91: a fallback option whose credential the provider rejects.
+        if (input.config.model === "broken-model") {
+          return { exitCode: 1, signal: null, timedOut: false, errorCode: "adapter_failed",
+            errorMessage: "401 Invalid or expired credentials", resultJson: {} };
+        }
         await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, String(input.context.issueId)));
         return { exitCode: 0, signal: null, timedOut: false, resultJson: {} };
       },
@@ -201,6 +206,41 @@ describePostgres("heartbeat provider usage limit wait", () => {
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
     expect(dispatched.has(retry.id)).toBe(true);
+  }, 60_000);
+
+  // #91: an option that answers 401 moves the agent to the next option; it
+  // does not leave the agent in error with its work piling up as queued runs.
+  it("moves an agent past a fallback option whose credential is rejected", async () => {
+    const primary = { adapterType, adapterConfig: { model: "primary-model" } };
+    const f = await seed([], {
+      adapterConfig: { model: "broken-model" },
+      runtimeConfig: {
+        modelFallback: { options: [{ model: "broken-model" }, { model: "fallback-model" }] },
+        modelFallbackState: { activeIndex: 0, primary, switchedAt: new Date().toISOString(),
+          restoreAt: new Date(Date.now() + 60 * 60_000).toISOString(), reason: "quota" },
+      },
+    });
+    const failed = await wake(f);
+    expect(failed).toMatchObject({ status: "failed" });
+    let [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect(agent.status).toBe("idle");
+    expect(agent.adapterConfig).toMatchObject({ model: "fallback-model" });
+    expect((agent.runtimeConfig as Record<string, unknown>).modelFallbackState).toMatchObject({ activeIndex: 1 });
+
+    // Its one retry runs on the next option instead of failing again.
+    const pending = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId));
+    expect(pending.filter(run => run.status === "queued")).toHaveLength(0);
+    const retry = pending.find(run => run.status === "scheduled_retry");
+    expect(retry).toBeDefined();
+    await heartbeat.promoteDueScheduledRetries(new Date(retry!.scheduledRetryAt!.getTime() + 1));
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId));
+    expect(runs.filter(run => run.status === "succeeded").length).toBeGreaterThanOrEqual(1);
+    expect(runs.filter(run => run.status === "failed")).toHaveLength(1);
+    expect(runs.filter(run => run.status === "queued")).toHaveLength(0);
+    [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect(agent.status).toBe("idle");
   }, 60_000);
 
   it("keeps the task lock for its retry when recovery sweeps the task right after the cancellation", async () => {

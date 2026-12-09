@@ -3,7 +3,10 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, applyPendingMigrations, closeRegisteredClients, companies, createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { applyModelFallbackAfterFailure, modelSwitchedSince, restorePrimaryModelIfDue, shouldSwitchModelAfterFailure } from "../services/model-fallback.js";
+import {
+  applyModelFallbackAfterFailure, hasNextModelOption, isBrokenOptionFailure, modelSwitchedSince, restorePrimaryModelIfDue,
+  shouldSwitchModelAfterFailure,
+} from "../services/model-fallback.js";
 
 describe("model fallback trigger", () => {
   it.each([
@@ -29,6 +32,16 @@ describe("model fallback trigger", () => {
     ["Gemini exited with code 1", "adapter_failed", null],
   ])("does not switch on %j", (errorMessage, errorCode, errorFamily) => {
     expect(shouldSwitchModelAfterFailure({ errorMessage, errorCode, errorFamily })).toBe(false);
+  });
+
+  it.each([
+    ["401 Invalid or expired credentials", "adapter_failed", true],
+    ["Error: spawn grok ENOENT", null, true],
+    [null, "grok_auth_required", true],
+    ["You have exhausted your daily quota on this model.", "provider_quota", false],
+    ["Request timed out", "adapter_failed", false],
+  ])("treats %j (code %s) as a broken option: %s", (errorMessage, errorCode, broken) => {
+    expect(isBrokenOptionFailure({ errorMessage, errorCode })).toBe(broken);
   });
 });
 
@@ -100,6 +113,37 @@ const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPos
     expect(shouldSwitchModelAfterFailure(failure)).toBe(false);
     const switched = await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...failure, longLimit: true });
     expect(switched?.label).toBe("gemini_local/gemini-flash-lite-latest");
+  });
+
+  it("leaves options that cannot run and waits on the primary once none is left (#91)", async () => {
+    const options = [{ adapterType: "grok_local", model: "grok-4" }, { adapterType: "codex_local", model: "llama" }];
+    const { load } = await seed({ modelFallback: { restoreAfterMinutes: 60, options } });
+    const t0 = new Date();
+    const denied = { errorCode: "adapter_failed", errorMessage: "401 Invalid or expired credentials" };
+    // The primary model does not move on a credential failure of its own.
+    expect(await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...denied, now: t0 })).toBeNull();
+
+    expect((await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...quota, now: t0 }))?.label)
+      .toBe("grok_local/grok-4");
+    expect((await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...denied, now: t0 }))?.label)
+      .toBe("codex_local/llama");
+    const back = await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(),
+      errorCode: "codex_auth_required", errorMessage: "Not logged in", now: t0 });
+    expect(back).toMatchObject({ label: "gemini_local/gemini-flash-latest", restored: true });
+    let agent = await load();
+    expect(agent.adapterType).toBe("gemini_local");
+    expect((agent.runtimeConfig as Record<string, unknown>).modelFallbackState).toBeUndefined();
+
+    // The primary's limit now waits instead of cycling through the broken options.
+    expect(hasNextModelOption(agent, t0)).toBe(false);
+    expect(await applyModelFallbackAfterFailure(db, { agent, runId: randomUUID(), ...quota, now: t0 })).toBeNull();
+    expect(hasNextModelOption(agent, new Date(t0.getTime() + 61 * 60_000))).toBe(true);
+
+    // An edited option list is tried again.
+    await db.update(agents).set({ runtimeConfig: { ...(agent.runtimeConfig as Record<string, unknown>),
+      modelFallback: { options: [{ model: "gemini-flash-lite-latest" }] } } }).where(eq(agents.id, agent.id));
+    agent = await load();
+    expect(hasNextModelOption(agent, t0)).toBe(true);
   });
 
   it("leaves an agent without a fallback list unchanged", async () => {
