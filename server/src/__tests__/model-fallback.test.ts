@@ -16,6 +16,8 @@ describe("model fallback trigger", () => {
     // #15: Google appends a seconds-long retry hint even to a daily quota.
     ["Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 250, model: gemini-flash-latest (quotaId: GenerateRequestsPerDayPerProjectPerModel-FreeTier). Please retry in 23.6s.", null, "transient_upstream"],
     ["You have exhausted your daily quota on this model. Please retry in 41s.", null, null],
+    // #97: the Gemini message for an exhausted (daily) quota.
+    ["You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits.", null, null],
   ])("switches on %j (code %s)", (errorMessage, errorCode, errorFamily) => {
     expect(shouldSwitchModelAfterFailure({ errorMessage, errorCode, errorFamily })).toBe(true);
   });
@@ -89,6 +91,15 @@ const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPos
     expect(agent.adapterConfig).toEqual({ model: "gemini-flash-latest", cwd: "/work" });
     expect((agent.runtimeConfig as Record<string, unknown>).modelFallbackState).toBeUndefined();
     expect((agent.runtimeConfig as Record<string, unknown>).modelFallback).toBeDefined();
+  });
+
+  it("switches on a failure already classified as a long limit, whatever its wording (#97)", async () => {
+    const { load } = await seed({ modelFallback: { options: [{ model: "gemini-flash-lite-latest" }] } });
+    const failure = { errorCode: "provider_quota", errorFamily: "provider_quota",
+      errorMessage: "You exceeded your current quota, please check your plan and billing details. Please retry in 30s." };
+    expect(shouldSwitchModelAfterFailure(failure)).toBe(false);
+    const switched = await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...failure, longLimit: true });
+    expect(switched?.label).toBe("gemini_local/gemini-flash-lite-latest");
   });
 
   it("leaves an agent without a fallback list unchanged", async () => {

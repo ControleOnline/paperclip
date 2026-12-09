@@ -1,5 +1,7 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
-import { applyModelFallbackAfterFailure, readModelFallbackPolicy, restorePrimaryModelIfDue } from "../model-fallback.js";
+import {
+  applyModelFallbackAfterFailure, readModelFallbackPolicy, restorePrimaryModelIfDue, SHORT_LIMIT_MAX_MS,
+} from "../model-fallback.js";
 import { classifyProviderLimitFailure, type ProviderLimitFailure } from "../provider-limit-failure.js";
 import { CONVERSATION_CONTINUATION_POLICY } from "../conversation-continuation.js";
 import { isContextCompactionRun } from "../context-compaction.js";
@@ -1163,6 +1165,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           errorCode: errorCode ?? finalizedRun.errorCode,
           errorFamily: readHeartbeatRunErrorFamily(finalizedRun),
           errorMessage: errorMessage ?? finalizedRun.error,
+          // #97: a quota the agent would wait out for longer than a rate limit
+          // moves it to its next option instead of waiting.
+          longLimit: providerLimit?.kind === "quota" && providerLimit.retryAt.getTime() - Date.now() > SHORT_LIMIT_MAX_MS,
         });
         if (switched && issueId) {
           await enqueueWakeup(current.id, {

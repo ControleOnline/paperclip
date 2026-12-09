@@ -34,7 +34,7 @@ export const DAILY_LIMIT_RE = /daily quota|per[s-]?day|rpd/i;
 const PER_MINUTE_LIMIT_RE =
   /per[\s-]?minute|\b(?:rpm|tpm)\b|requests? per min|tokens? per min|retry in \d+(?:\.\d+)?\s*s(?:ec(?:onds?)?)?\b|reset after \d+(?:\.\d+)?s\b/i;
 const LONG_LIMIT_RE =
-  /daily quota|per[\s-]?day|exhausted your (?:daily )?quota|quota (?:has been )?exceeded|insufficient[_\s](?:quota|credits?|balance|funds)|credit balance|out of credits|no (?:remaining )?credits|payment required|\b402\b|billing|usage limit/i;
+  /exceeded your current quota|daily quota|per[\s-]?day|exhausted your (?:daily )?quota|quota (?:has been )?exceeded|insufficient[_\s](?:quota|credits?|balance|funds)|credit balance|out of credits|no (?:remaining )?credits|payment required|\b402\b|billing|usage limit/i;
 const MODEL_UNAVAILABLE_RE =
   /model\b[^.\n]{0,60}\b(?:not found|not available|unavailable|does not exist|is not supported|not supported)/i;
 
@@ -108,11 +108,17 @@ export async function applyModelFallbackAfterFailure(db: Db, input: {
   errorCode?: string | null;
   errorFamily?: string | null;
   errorMessage?: string | null;
+  /**
+   * The failure was already classified as a long allowance limit (a quota
+   * whose reset is not minutes away), so the agent would otherwise wait for
+   * it (#97). The next option is used instead of waiting.
+   */
+  longLimit?: boolean;
   now?: Date;
 }): Promise<{ adapterType: string; adapterConfig: Record<string, unknown>; label: string } | null> {
   const { agent } = input;
   const policy = readModelFallbackPolicy(agent);
-  if (!policy || !shouldSwitchModelAfterFailure(input)) return null;
+  if (!policy || !(input.longLimit || shouldSwitchModelAfterFailure(input))) return null;
   const state = readModelFallbackState(agent);
   const nextIndex = (state?.activeIndex ?? -1) + 1;
   if (nextIndex >= policy.options.length) return null;
@@ -179,6 +185,16 @@ export async function restorePrimaryModelIfDue(db: Db, agent: Agent, now = new D
   logger.info({ agentId: agent.id, to }, "agent restored to its primary model");
   return true;
 }
+
+/** Whether the agent has a model option it has not used yet. */
+export function hasNextModelOption(agent: Pick<Agent, "runtimeConfig">): boolean {
+  const policy = readModelFallbackPolicy(agent);
+  if (!policy) return false;
+  return (readModelFallbackState(agent)?.activeIndex ?? -1) + 1 < policy.options.length;
+}
+
+/** A limit that resets within this time is a short rate limit: the agent waits on the same model. */
+export const SHORT_LIMIT_MAX_MS = 5 * 60_000;
 
 /** Whether the agent moved to another model after the given time. */
 export function modelSwitchedSince(agent: Pick<Agent, "runtimeConfig">, at: Date): boolean {

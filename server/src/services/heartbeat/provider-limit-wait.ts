@@ -5,7 +5,9 @@ import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch
 import { agentProviderLimitCooldown } from "../native-runtime/native-startup-retry.js";
 import { parseObject } from "../../adapters/utils.js";
 import { and, eq } from "drizzle-orm";
-import { modelSwitchedSince } from "../model-fallback.js";
+import {
+  applyModelFallbackAfterFailure, hasNextModelOption, modelSwitchedSince, SHORT_LIMIT_MAX_MS,
+} from "../model-fallback.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -60,9 +62,24 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     // then. An agent that moved to another model option since must not wait.
     if (await modelChangedSinceLimit(agent, cooldown.sourceRunId)) return false;
     const resetAt = cooldown.resetAt.toISOString();
-    const message = `The provider usage limit for this agent is expected to reset at ${resetAt}${
-      cooldown.resetReported ? "" : " (no reset time was reported, so Paperclip waits one hour)"
-    }. Paperclip will start this work then.`;
+    // #97: an agent with a model option left does not wait out a long limit.
+    // It moves to that option now and this work starts again on it.
+    const switched = cooldown.resetAt.getTime() - now.getTime() > SHORT_LIMIT_MAX_MS && hasNextModelOption(agent)
+      ? await applyModelFallbackAfterFailure(db, {
+        agent, runId: run.id, errorCode: "provider_quota", errorFamily: "provider_quota",
+        errorMessage: `The provider usage limit (${cooldown.category}) is expected to reset at ${resetAt}`,
+        longLimit: true, now,
+      }).catch((err: unknown) => {
+        logger.warn({ err, runId: run.id }, "failed to move the agent to its next model option");
+        return null;
+      })
+      : null;
+    const retryAt = switched ? new Date(now.getTime() + 1000) : cooldown.resetAt;
+    const message = switched
+      ? `The provider usage limit for this agent is expected to reset at ${resetAt}; the agent moved to ${switched.label} and Paperclip starts this work on it.`
+      : `The provider usage limit for this agent is expected to reset at ${resetAt}${
+        cooldown.resetReported ? "" : " (no reset time was reported, so Paperclip waits one hour)"
+      }. Paperclip will start this work then.`;
     const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
       error: message, errorCode: "provider_limit_wait", finishedAt: now,
       resultJson: {
@@ -75,7 +92,8 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
           source: "control_plane", expected: true, initiator: { type: "system" },
           reason: "Waiting for the agent's provider usage limit to reset", recordedAt: now.toISOString(),
         },
-        retryAt: resetAt,
+        retryAt: retryAt.toISOString(),
+        ...(switched ? { modelFallback: { to: switched.label } } : {}),
       },
     });
     if (!cancelled.updated) return true;
@@ -91,7 +109,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
           const retry = await scheduleBoundedRetryForRun(deferred, agent, {
             now, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
             maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
-            delayMs: Math.max(1000, cooldown.resetAt.getTime() - now.getTime() + 1000),
+            delayMs: Math.max(1000, retryAt.getTime() - now.getTime() + 1000),
           });
           scheduled = retry.outcome === "scheduled";
           if (!scheduled) break;
@@ -101,7 +119,9 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       }
       await appendRunEvent(deferred, {
         eventType: "lifecycle", stream: "system", level: "warn",
-        message: scheduled
+        message: scheduled && switched
+          ? `Moved to ${switched.label} instead of waiting for the provider usage limit to reset at ${resetAt}`
+          : scheduled
           ? `Waiting for the provider usage limit to reset at ${resetAt} before starting work`
           : `The provider usage limit resets at ${resetAt}; this wake could not schedule its retry and released the task`,
         payload: { resetAt, resetReported: cooldown.resetReported, category: cooldown.category, sourceRunId: cooldown.sourceRunId, retryScheduled: scheduled },
