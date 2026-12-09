@@ -68,7 +68,8 @@ function createFakeTeamPass(options: { installedVersion?: string; latestVersion?
         const id = state.nextId++;
         const pwd = options.escapeHtml ? String(body.password).replace(/&/g, "&amp;") : String(body.password);
         state.items.set(id, { id, label: body.label, pwd, description: body.description, id_tree: body.folder_id });
-        return json(200, { error: false, message: "Item added successfully", newId: id });
+        // TeamPass 3.2.1+ answers 201 Created (with a Location header) on item creation.
+        return json(201, { error: false, message: "Item added successfully", newId: id });
       }
       case "item/get": {
         const item = state.items.get(Number(url.searchParams.get("id")));
