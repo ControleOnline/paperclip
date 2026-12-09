@@ -178,6 +178,31 @@ describe("inbound import", () => {
     expect(await env.issues()).toHaveLength(2);
   });
 
+  it("keeps an assignee Paperclip set when a sync leaves the routing decision unchanged (#92)", async () => {
+    const env = await createEnv({
+      labels: [],
+      project: { number: 7, columns: ["Ready", "Review"] },
+      routing: { triageAgentId: "agent-triage", rules: [
+        { kind: "project_column", match: "Ready", agentId: "agent-qa" },
+        { kind: "project_column", match: "Review", agentId: "agent-dev" },
+      ] },
+    });
+    env.fake.addIssue({ number: 1, title: "task" });
+    env.fake.setColumn(1, "Ready");
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    expect(issue.assigneeAgentId).toBe("agent-qa");
+    await env.harness.ctx.issues.update(issue.id, { assigneeAgentId: "agent-triage" }, COMPANY);
+
+    env.fake.touch(1, { labels: ["urgent"] });
+    await env.sync();
+    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-triage");
+
+    env.fake.setColumn(1, "Review");
+    await env.sync();
+    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-dev");
+  });
+
   it("uses the token secret or the host-refreshed connection token", async () => {
     const env = await createEnv();
     seedIssue(env);

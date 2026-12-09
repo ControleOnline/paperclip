@@ -40,6 +40,35 @@ describe("issue link and status routing (#69)", () => {
     await env.sync();
     expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-triage");
   });
+
+  it("keeps an assignee Paperclip set when a sync leaves the routing decision unchanged (#92)", async () => {
+    const env = await createEnv({
+      routing: {
+        triageAgentId: "agent-triage",
+        rules: [
+          { kind: "state_lane", match: STATUSES.selected.id, agentId: "agent-qa" },
+          { kind: "state_lane", match: "Review", agentId: "agent-dev" },
+        ],
+      },
+    });
+    env.fake.addIssue({ id: "10001", key: "TMS-1", summary: "Task" });
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    expect(issue.assigneeAgentId).toBe("agent-qa");
+    // Paperclip hands the task to another agent (escalation, verdict, hand-off).
+    await env.updateIssue(issue.id, { assigneeAgentId: "agent-triage" });
+
+    // Jira changes something the rules read, but the decision stays the same.
+    env.fake.touch("10001", { labels: ["urgent"] });
+    await env.sync();
+    await env.sync();
+    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-triage");
+
+    // A real move to another lane still routes.
+    env.fake.setStatus("10001", STATUSES.review);
+    await env.sync();
+    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-dev");
+  });
 });
 
 describe("external link backfill (#69)", () => {
