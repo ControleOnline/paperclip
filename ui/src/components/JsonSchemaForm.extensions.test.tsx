@@ -66,7 +66,7 @@ describe("JsonSchemaForm Paperclip extensions", () => {
     });
   }
 
-  const labels = () => Array.from(container.querySelectorAll("label")).map((l) => l.textContent?.replace("*", "").trim());
+  const labels = () => Array.from(container.querySelectorAll("label")).map((l) => l.textContent?.replaceAll("*", "").trim());
   const text = () => container.textContent ?? "";
 
   const schema: JsonSchemaNode = {
