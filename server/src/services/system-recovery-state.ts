@@ -12,6 +12,12 @@ export function infrastructureRetryDelayMs(retryNumber: number, sample: number) 
 }
 /** Assumed provider limit cooldown when the provider reports no reset time. */
 export const PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS = 60 * 60_000;
+/**
+ * ControleOnline fork (#88): the longest reported provider limit Paperclip
+ * waits out in one wait. Longer than a weekly limit's reset, so a weekly limit
+ * holds the agent until its stated date instead of retrying every day.
+ */
+export const PROVIDER_LIMIT_MAX_WAIT_MS = 8 * 24 * 60 * 60_000;
 
 export const recoveryFailureCodes = [
   "historical_source_missing", "source_binding_invalid", "allocation_ownership_ambiguous",

@@ -74,11 +74,19 @@ describe("native provider limit cooldown", () => {
       .toMatchObject({ resetAt, resetReported: true, category: "quota_exhausted" });
   });
 
-  it("re-checks a dated reset days away within one day", async () => {
-    const agentId = await limitedAgent(new Date(Math.ceil((Date.now() + 3 * DAY_MS) / HOUR_MS) * HOUR_MS));
+  // ControleOnline fork (#88): one wait until the weekly reset, not a retry a day.
+  it("holds a dated reset days away until that date", async () => {
+    const resetAt = new Date(Math.ceil((Date.now() + 5 * DAY_MS) / HOUR_MS) * HOUR_MS);
+    const agentId = await limitedAgent(resetAt);
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId, now: new Date() }))
+      .toMatchObject({ resetAt, resetReported: true });
+  });
+
+  it("never holds an agent past the longest provider wait", async () => {
+    const agentId = await limitedAgent(new Date(Math.ceil((Date.now() + 20 * DAY_MS) / HOUR_MS) * HOUR_MS));
     const now = new Date();
     const cooldown = await agentProviderLimitCooldown(db, { companyId, agentId, now });
     expect(cooldown).toMatchObject({ resetReported: true });
-    expect(cooldown!.resetAt.getTime()).toBe(now.getTime() + DAY_MS);
+    expect(cooldown!.resetAt.getTime()).toBe(now.getTime() + 8 * DAY_MS);
   });
 });

@@ -533,8 +533,63 @@ function nextClockTimeInTimeZone(input: {
   return retryAt;
 }
 
+const RESET_MONTHS = [
+  "january", "february", "march", "april", "may", "june",
+  "july", "august", "september", "october", "november", "december",
+];
+/** A dated reset is never further away than this (the weekly limit is 7 days). */
+const MAX_DATED_RESET_AHEAD_MS = 45 * 24 * 60 * 60_000;
+
+/**
+ * ControleOnline fork (#88): the calendar date that opens a weekly-limit reset,
+ * "Dec 14, 12am" or "December 14 at 12:30pm". `text` is already collapsed to
+ * single spaces, so every separator below is one literal space.
+ */
+function splitClaudeResetDate(text: string): { month: number; day: number; clock: string } | null {
+  const match = text.match(/^([a-z]{3,9})\.? (\d{1,2})(?:st|nd|rd|th)?,? (?:at )?(\d.*)$/i);
+  if (!match) return null;
+  const name = (match[1] ?? "").toLowerCase();
+  // "Dec", "December" and "Sept"; never a word such as "Decide".
+  const month = RESET_MONTHS.findIndex((full) => full.startsWith(name));
+  if (month < 0) return null;
+  const day = Number.parseInt(match[2] ?? "", 10);
+  if (!Number.isInteger(day) || day < 1 || day > 31) return null;
+  return { month, day, clock: match[3] ?? "" };
+}
+
+/** The occurrence of a wall-clock date nearest `now`, in `timeZone` or local time. */
+function nearestDatedReset(input: {
+  now: Date;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  timeZone: string | null;
+}): Date | null {
+  const { now, month, day, hour, minute, timeZone } = input;
+  const year = timeZone ? readTimeZoneParts(now, timeZone).year : now.getFullYear();
+  const candidates: Date[] = [];
+  for (const candidateYear of [year - 1, year, year + 1]) {
+    let candidate: Date | null;
+    if (timeZone) {
+      candidate = dateFromTimeZoneWallClock({ year: candidateYear, month: month + 1, day, hour, minute, timeZone });
+    } else {
+      candidate = new Date(candidateYear, month, day, hour, minute, 0, 0);
+      // Reject dates that overflow, such as Nov 31.
+      if (candidate.getMonth() !== month || candidate.getDate() !== day) candidate = null;
+    }
+    if (candidate) candidates.push(candidate);
+  }
+  if (candidates.length === 0) return null;
+  const distance = (date: Date) => Math.abs(date.getTime() - now.getTime());
+  const nearest = candidates.reduce((best, candidate) => (distance(candidate) < distance(best) ? candidate : best));
+  return nearest.getTime() > now.getTime() + MAX_DATED_RESET_AHEAD_MS ? null : nearest;
+}
+
 function parseClaudeResetClockTime(clockText: string, now: Date, timeZoneHint?: string | null): Date | null {
-  const normalized = clockText.trim().replace(/\s+/g, " ");
+  const collapsed = clockText.trim().replace(/\s+/g, " ");
+  const dated = splitClaudeResetDate(collapsed);
+  const normalized = dated ? dated.clock : collapsed;
   const match = normalized.match(/^(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m\.?/i);
   if (!match) return null;
 
@@ -545,6 +600,13 @@ function parseClaudeResetClockTime(clockText: string, now: Date, timeZoneHint?: 
 
   let hour24 = hour12 % 12;
   if ((match[3] ?? "").toLowerCase() === "p") hour24 += 12;
+
+  if (dated) {
+    // A weekly limit names its reset day: read it in the stated zone when it
+    // is one, so the wait lasts until that date instead of the next clock time.
+    const timeZone = timeZoneHint ? normalizeResetTimeZone(timeZoneHint) : null;
+    return nearestDatedReset({ now, month: dated.month, day: dated.day, hour: hour24, minute, timeZone });
+  }
 
   if (timeZoneHint) {
     const explicitRetryAt = nextClockTimeInTimeZone({

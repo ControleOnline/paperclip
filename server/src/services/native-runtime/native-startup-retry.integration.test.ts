@@ -1024,7 +1024,7 @@ describe("native provider startup retry", () => {
       .toMatchObject({ resetAt: expected, resetReported: true });
   });
 
-  it("holds a startup retry for at most one day before trying again", async () => {
+  it("holds a startup retry until a weekly limit's reported reset (#88)", async () => {
     const seeded = await seedRun(await createAgent());
     const failedAt = await failStartup(seeded, sessionOpenFailure({
       providerFailure: limitFailure({
@@ -1036,8 +1036,8 @@ describe("native provider startup retry", () => {
     }));
     const state = await read(seeded);
     const cooldownAt = Date.parse(String(state.coordinator.failureDetail?.providerCooldownAt));
-    expect(cooldownAt).toBeGreaterThanOrEqual(failedAt.getTime() + 24 * 60 * 60_000);
-    expect(cooldownAt).toBeLessThanOrEqual(Date.now() + 24 * 60 * 60_000);
+    expect(cooldownAt).toBeGreaterThanOrEqual(failedAt.getTime() + 3 * 24 * 60 * 60_000 - 60_000);
+    expect(cooldownAt).toBeLessThanOrEqual(Date.now() + 3 * 24 * 60 * 60_000);
     expect(state.coordinator.nextAttemptAt!.getTime()).toBeGreaterThanOrEqual(backoffWindow(new Date(cooldownAt), 1)[0]);
   });
 

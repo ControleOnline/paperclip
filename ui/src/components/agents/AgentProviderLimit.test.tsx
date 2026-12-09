@@ -64,6 +64,16 @@ describe("AgentProviderLimitBadge", () => {
     expect(render(<AgentProviderLimitBadge agent={agent} blockingOnly />).textContent).toBe("");
   });
 
+  it("names a weekly limit's reset date instead of a countdown of days (#88)", () => {
+    const resetAt = new Date(start + 5 * 24 * 60 * 60_000).toISOString();
+    const agent = { name: "QA", providerLimit: limit({ resetAt }) };
+    const badge = render(<AgentProviderLimitBadge agent={agent} />);
+    expect(badge.textContent).toMatch(/^Weekly limit until /);
+    expect(badge.textContent).toContain(new Date(resetAt).toLocaleString(undefined, { month: "short", day: "numeric" }));
+    expect(render(<TaskAgentProviderLimitNotice agent={agent} taskStatus="todo" />).textContent)
+      .toContain("QA reached its weekly provider usage limit.");
+  });
+
   it("renders nothing without a limit", () => {
     expect(render(<AgentProviderLimitBadge agent={{ name: "QA", providerLimit: null }} />).textContent).toBe("");
   });

@@ -1,5 +1,5 @@
 import { parseProviderQuotaClockReset } from "./provider-quota-reset.js";
-import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "./system-recovery-state.js";
+import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS, PROVIDER_LIMIT_MAX_WAIT_MS } from "./system-recovery-state.js";
 
 /**
  * ControleOnline fork: a run that fails because the provider account is out of
@@ -19,8 +19,8 @@ export interface ProviderLimitFailure {
 
 /** A per-minute wait when a rate limit gives no retry time. */
 const RATE_LIMIT_DEFAULT_WAIT_MS = 60_000;
-/** Never trust a stated wait beyond a day; quota evidence expires then. */
-const MAX_WAIT_MS = 24 * 60 * 60_000;
+/** Never trust a stated wait beyond a weekly limit's reset; quota evidence expires then (#88). */
+const MAX_WAIT_MS = PROVIDER_LIMIT_MAX_WAIT_MS;
 
 const QUOTA_RE =
   /exceeded your current quota|exhausted your (?:daily )?quota|quota (?:has been )?(?:exceeded|exhausted)|daily quota|RESOURCE_EXHAUSTED|insufficient[_\s](?:quota|credits?|balance)|out of credits|credit balance is too low|usage limit|free[\s_-]?tier|payment required|\b402\b/i;

@@ -32,6 +32,27 @@ export function activeProviderLimit(
   return Number.isFinite(resetAt) && resetAt > now ? limit : null;
 }
 
+/** A reported reset more than a day after the limit began. */
+const WEEKLY_LIMIT_MIN_SPAN_MS = 24 * 60 * 60_000;
+
+/**
+ * ControleOnline fork (#88): a provider limit whose reported reset is days
+ * away is the account's weekly limit (the session limit lasts 5 hours).
+ */
+export function isWeeklyProviderLimit(limit: AgentProviderLimit | null | undefined): boolean {
+  if (!limit || limit.kind !== "provider_limit" || !limit.reported || !limit.since) return false;
+  const span = Date.parse(limit.resetAt) - Date.parse(limit.since);
+  return Number.isFinite(span) && span > WEEKLY_LIMIT_MIN_SPAN_MS;
+}
+
+/** A short reset date for a weekly limit, such as "Dec 14, 12:00 AM". */
+export function formatWeeklyLimitDate(resetAt: string): string {
+  const date = new Date(resetAt);
+  return Number.isFinite(date.getTime())
+    ? date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+    : resetAt;
+}
+
 /**
  * Current time that re-renders the caller while a countdown runs: every second
  * in the last minute, otherwise every 30 seconds. Inactive callers never tick.

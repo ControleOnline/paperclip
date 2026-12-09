@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { activeProviderLimit, formatLimitCountdown } from "./provider-limit";
+import { activeProviderLimit, formatLimitCountdown, isWeeklyProviderLimit } from "./provider-limit";
 
 const now = Date.parse("2026-12-06T12:00:00Z");
 const later = (ms: number) => new Date(now + ms).toISOString();
@@ -33,5 +33,20 @@ describe("activeProviderLimit", () => {
     expect(activeProviderLimit({ providerLimit: limit }, now + 60_000)).toBeNull();
     expect(activeProviderLimit({ providerLimit: null }, now)).toBeNull();
     expect(activeProviderLimit(null, now)).toBeNull();
+  });
+});
+
+describe("isWeeklyProviderLimit (#88)", () => {
+  const limit = {
+    kind: "provider_limit" as const, resetAt: later(5 * 86_400_000), reported: true, category: "quota_exhausted",
+    since: later(-60_000), activeModel: null, primaryModel: null, reason: null,
+  };
+  it("reads a reported reset days away as the weekly limit", () => {
+    expect(isWeeklyProviderLimit(limit)).toBe(true);
+    expect(isWeeklyProviderLimit({ ...limit, resetAt: later(5 * 3_600_000) })).toBe(false);
+    expect(isWeeklyProviderLimit({ ...limit, reported: false })).toBe(false);
+    expect(isWeeklyProviderLimit({ ...limit, since: null })).toBe(false);
+    expect(isWeeklyProviderLimit({ ...limit, kind: "model_fallback" })).toBe(false);
+    expect(isWeeklyProviderLimit(null)).toBe(false);
   });
 });
