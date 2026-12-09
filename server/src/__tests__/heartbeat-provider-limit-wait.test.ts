@@ -70,13 +70,13 @@ describePostgres("heartbeat provider usage limit wait", () => {
     if (home) await rm(home, { recursive: true, force: true });
   });
 
-  async function seed(prior: Array<Partial<typeof heartbeatRuns.$inferInsert>>) {
+  async function seed(prior: Array<Partial<typeof heartbeatRuns.$inferInsert>>, agentValues: Partial<typeof agents.$inferInsert> = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     const userId = `limit-user-${companyId}`;
     await db.insert(authUsers).values({ id: userId, name: "Limit user", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Provider limit fixture", issuePrefix: `L${companyId.slice(0, 6)}` });
     await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Limited agent", adapterType, status: "idle", adapterConfig: {} });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Limited agent", adapterType, status: "idle", adapterConfig: {}, ...agentValues });
     await db.insert(issues).values({ id: issueId, companyId, title: "Triage the next alert", status: "todo", assigneeAgentId: agentId, responsibleUserId: userId, issueNumber: 1 });
     for (const values of prior) {
       await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", triggerDetail: "system", ...values });
@@ -175,6 +175,32 @@ describePostgres("heartbeat provider usage limit wait", () => {
     // An hour later the retry is still waiting for the weekly reset.
     expect((await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 2 * 60 * 60_000))).runIds)
       .not.toContain(retries[0]!.id);
+  }, 60_000);
+
+  // #97: a long limit with a model option left moves the agent to that option
+  // and restarts the work on it, instead of waiting an hour in a loop.
+  it("moves an agent with a model option left to it instead of waiting out a long limit", async () => {
+    const quota = { ...rateLimited(5), errorCode: "provider_quota", resultJson: {} };
+    const f = await seed([quota], {
+      adapterConfig: { model: "primary-model" },
+      runtimeConfig: { modelFallback: { options: [{ model: "fallback-model" }] } },
+    });
+    const finished = await wake(f);
+    expect(dispatched.has(finished.id)).toBe(false);
+    expect(finished).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait",
+      resultJson: { modelFallback: { to: `${adapterType}/fallback-model` } } });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect(agent.adapterConfig).toMatchObject({ model: "fallback-model" });
+    expect((agent.runtimeConfig as Record<string, unknown>).modelFallbackState).toMatchObject({ activeIndex: 0 });
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, finished.id));
+    expect(retry).toMatchObject({ status: "scheduled_retry" });
+    expect(retry.scheduledRetryAt!.getTime()).toBeLessThan(Date.now() + 60_000);
+
+    // The retry runs on the new option: the old model's limit no longer holds it.
+    expect((await heartbeat.promoteDueScheduledRetries(new Date(retry.scheduledRetryAt!.getTime() + 1))).runIds).toContain(retry.id);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(dispatched.has(retry.id)).toBe(true);
   }, 60_000);
 
   it("keeps the task lock for its retry when recovery sweeps the task right after the cancellation", async () => {
