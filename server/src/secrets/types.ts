@@ -115,6 +115,11 @@ export interface SecretProviderVaultRuntimeConfig {
   provider: SecretProvider;
   status: string;
   config: Record<string, unknown>;
+  /**
+   * Reads one of the company's Paperclip-encrypted secrets, for vaults whose
+   * own login lives in Paperclip (TeamPass API key and password, fork #89).
+   */
+  resolveCredentialSecret?: (secretId: string) => Promise<string>;
 }
 
 export interface SecretProviderWriteContext {

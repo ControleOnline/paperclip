@@ -100,6 +100,14 @@ function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = p
   return loadOrCreateMasterKey(false, env);
 }
 
+/**
+ * The instance master key, base64-encoded, for an operator-requested backup
+ * to an external vault (ControleOnline fork #89). Never creates a key.
+ */
+export function readLocalEncryptedMasterKeyForBackup(env: LocalEncryptedKeyEnv = process.env): string {
+  return loadOrCreateMasterKey(false, env).toString("base64");
+}
+
 /** Derive a purpose-specific instance secret without exposing or reusing the vault key. */
 export function deriveLocalEncryptedInstanceSecret(purpose: string, env: LocalEncryptedKeyEnv = process.env, options: { allowCreate?: boolean;readOnly?:boolean } = {}): string {
   return Buffer.from(hkdfSync("sha256", loadOrCreateMasterKey(options.readOnly?false:options.allowCreate ?? true, env,{readOnly:options.readOnly}), Buffer.alloc(0),

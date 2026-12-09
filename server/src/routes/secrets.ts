@@ -20,6 +20,7 @@ import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleReso
 import { logActivity, secretService } from "../services/index.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
+import { backupInstanceKeysToTeamPass } from "../services/teampass-instance-key-backup.js";
 import { forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
 import { accessService } from "../services/access.js";
@@ -581,6 +582,61 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     });
 
     res.json(health);
+  });
+
+  // ControleOnline fork (#89): move the company's Paperclip-encrypted secrets
+  // into a TeamPass vault. `dryRun` (the default) only reports the plan.
+  router.post("/secret-provider-configs/:id/move-local-secrets", async (req, res) => {
+    assertBoard(req);
+    const id = req.params.id as string;
+    const existing = await getAccessibleResource(req, res, svc.getProviderConfigById(id), "Provider vault not found");
+    if (!existing) return;
+    const dryRun = req.body?.dryRun !== false;
+    const report = await svc.moveLocalSecretsToVault(id, {
+      dryRun,
+      actor: { userId: req.actor.userId ?? null, agentId: null },
+    });
+    if (!dryRun) {
+      await logActivity(db, {
+        companyId: existing.companyId,
+        actorType: "user",
+        actorId: req.actor.userId ?? "board",
+        action: "secret_provider_config.local_secrets_moved",
+        entityType: "secret_provider_config",
+        entityId: existing.id,
+        details: {
+          provider: existing.provider,
+          moved: report.moved.length,
+          failed: report.failed.length,
+          skipped: report.skipped.length,
+        },
+      });
+    }
+    res.json(report);
+  });
+
+  // ControleOnline fork (#89): copy the instance keys (secrets master key and
+  // decision signing key) into a TeamPass vault. Instance admins only.
+  router.post("/secret-provider-configs/:id/backup-instance-keys", async (req, res) => {
+    assertBoard(req);
+    if (!req.actor.isInstanceAdmin) {
+      throw forbidden("Instance admin required");
+    }
+    const id = req.params.id as string;
+    const existing = await getAccessibleResource(req, res, svc.getProviderConfigById(id), "Provider vault not found");
+    if (!existing) return;
+    if (existing.provider !== "teampass") throw unprocessable("Only TeamPass vaults can hold the instance keys");
+    const result = await backupInstanceKeysToTeamPass(await svc.getProviderVaultRuntimeConfig(id));
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: "user",
+      actorId: req.actor.userId ?? "board",
+      action: "secret_provider_config.instance_keys_backed_up",
+      entityType: "secret_provider_config",
+      entityId: existing.id,
+      details: { provider: existing.provider, keys: result.saved.map((entry) => entry.key), failed: result.failed.length },
+    });
+    res.json(result);
   });
 
   // Agent-readable catalog: returns only non-sensitive metadata (id, name, key, status).

@@ -1751,6 +1751,7 @@ describe("Secrets page layout", () => {
       ["AWS Secrets Manager", false],
       ["GCP Secret ManagerComing soon", true],
       ["VaultComing soon", true],
+      ["TeamPass", false],
     ]);
 
     await click(items[1]);

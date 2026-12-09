@@ -308,11 +308,52 @@ export const vaultProviderConfigSchema = z.object({
   secretPathPrefix: optionalSafeShortText,
 }).strict();
 
+const teamPassUrlSchema = z.preprocess(
+  (value) => typeof value === "string" ? value.trim() : value,
+  z.string().url().superRefine((value, ctx) => {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      return;
+    }
+    if (
+      (url.protocol !== "http:" && url.protocol !== "https:") ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "TeamPass URL must be an HTTP(S) address without credentials, query, or fragment",
+      });
+    }
+  }).transform((value) => {
+    const url = new URL(value);
+    const path = url.pathname.replace(/\/+$/, "").replace(/\/api(?:\/index\.php)?$/i, "");
+    return `${url.origin}${path}`;
+  }),
+);
+
+export const teamPassProviderConfigSchema = z.object({
+  url: teamPassUrlSchema,
+  login: z.string().trim().min(1).max(160),
+  apiKeySecretId: z.string().guid(),
+  passwordSecretId: z.string().guid(),
+  folderId: z.coerce.number().int().positive().optional().nullable(),
+  folderLabel: z.string().trim().max(500).optional().nullable(),
+  cacheTtlSeconds: z.coerce.number().int().min(0).max(3600).optional(),
+  versionCheckEnabled: z.boolean().optional(),
+  versionCheckAgentId: z.string().guid().optional().nullable(),
+}).strict();
+
 export const secretProviderConfigPayloadSchema = z.discriminatedUnion("provider", [
   z.object({ provider: z.literal("local_encrypted"), config: localEncryptedProviderConfigSchema }),
   z.object({ provider: z.literal("aws_secrets_manager"), config: awsSecretsManagerProviderConfigSchema }),
   z.object({ provider: z.literal("gcp_secret_manager"), config: gcpSecretManagerProviderConfigSchema }),
   z.object({ provider: z.literal("vault"), config: vaultProviderConfigSchema }),
+  z.object({ provider: z.literal("teampass"), config: teamPassProviderConfigSchema }),
 ]);
 
 export const createSecretProviderConfigSchema = z.object({
