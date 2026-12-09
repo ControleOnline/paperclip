@@ -64,7 +64,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     const resetAt = cooldown.resetAt.toISOString();
     // #97: an agent with a model option left does not wait out a long limit.
     // It moves to that option now and this work starts again on it.
-    const switched = cooldown.resetAt.getTime() - now.getTime() > SHORT_LIMIT_MAX_MS && hasNextModelOption(agent)
+    const switched = cooldown.resetAt.getTime() - now.getTime() > SHORT_LIMIT_MAX_MS && hasNextModelOption(agent, now)
       ? await applyModelFallbackAfterFailure(db, {
         agent, runId: run.id, errorCode: "provider_quota", errorFamily: "provider_quota",
         errorMessage: `The provider usage limit (${cooldown.category}) is expected to reset at ${resetAt}`,

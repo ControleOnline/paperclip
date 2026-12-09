@@ -1,6 +1,7 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import {
-  applyModelFallbackAfterFailure, readModelFallbackPolicy, restorePrimaryModelIfDue, SHORT_LIMIT_MAX_MS,
+  applyModelFallbackAfterFailure, isBrokenOptionFailure, readModelFallbackPolicy, readModelFallbackState,
+  restorePrimaryModelIfDue, SHORT_LIMIT_MAX_MS,
 } from "../model-fallback.js";
 import { classifyProviderLimitFailure, type ProviderLimitFailure } from "../provider-limit-failure.js";
 import { CONVERSATION_CONTINUATION_POLICY } from "../conversation-continuation.js";
@@ -823,7 +824,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ((finalizedRun
           ? readHeartbeatRunErrorFamily(finalizedRun) === "provider_quota"
           : runErrorCode === "provider_quota") ||
-          isWorkspaceSyncConflictFailure(adapterResult.errorMessage)),
+          isWorkspaceSyncConflictFailure(adapterResult.errorMessage) ||
+          // #91: a broken fallback option moves the agent on; it is not in error.
+          (Boolean(readModelFallbackState(agent)) &&
+            isBrokenOptionFailure({ errorCode: runErrorCode, errorMessage: runErrorMessage }))),
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
     });
     if (finalizedRun) {

@@ -4,6 +4,7 @@ import { modelFallbackPolicySchema, type ModelFallbackOption, type ModelFallback
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { agentService } from "./agents.js";
+import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
 
 type Agent = typeof agents.$inferSelect;
 
@@ -37,6 +38,33 @@ const LONG_LIMIT_RE =
   /exceeded your current quota|daily quota|per[\s-]?day|exhausted your (?:daily )?quota|quota (?:has been )?exceeded|insufficient[_\s](?:quota|credits?|balance|funds)|credit balance|out of credits|no (?:remaining )?credits|payment required|\b402\b|billing|usage limit/i;
 const MODEL_UNAVAILABLE_RE =
   /model\b[^.\n]{0,60}\b(?:not found|not available|unavailable|does not exist|is not supported|not supported)/i;
+
+/**
+ * A failure that says the option itself cannot run: rejected or missing
+ * credentials, or a missing command. Retrying the same option fails the same way.
+ */
+const OPTION_BROKEN_RE =
+  /\b40[13]\b|unauthori[sz]ed|forbidden|invalid (?:or expired )?(?:credentials?|api[\s_-]?key|token|x-api-key)|(?:expired|missing) (?:credentials?|api[\s_-]?key|token)|authentication (?:failed|required|error)|not (?:logged|signed) in|command not found|spawn \S+ ENOENT/i;
+
+/** Whether a failed run shows its model option cannot run at all (#91). */
+export function isBrokenOptionFailure(input: { errorCode?: string | null; errorMessage?: string | null }): boolean {
+  return isAiAuthenticationFailure(input.errorCode) || input.errorCode === "configuration_incomplete"
+    || OPTION_BROKEN_RE.test(input.errorMessage ?? "");
+}
+
+/**
+ * Set when every option after the primary failed by being broken (#91): until
+ * it expires, a primary limit waits instead of moving to those options again.
+ * It names the options it judged, so an edited option list is tried again.
+ */
+type ModelFallbackExhausted = { until: string; options: string };
+
+function readExhausted(agent: Pick<Agent, "runtimeConfig">, policy: ModelFallbackPolicy, now: Date): boolean {
+  const raw = (agent.runtimeConfig as Record<string, unknown> | null)?.modelFallbackExhausted as
+    Partial<ModelFallbackExhausted> | undefined;
+  return Boolean(raw && typeof raw.until === "string" && Date.parse(raw.until) > now.getTime()
+    && raw.options === JSON.stringify(policy.options));
+}
 
 export function readModelFallbackPolicy(agent: Pick<Agent, "runtimeConfig">): ModelFallbackPolicy | null {
   const raw = (agent.runtimeConfig as Record<string, unknown> | null)?.modelFallback;
@@ -115,19 +143,34 @@ export async function applyModelFallbackAfterFailure(db: Db, input: {
    */
   longLimit?: boolean;
   now?: Date;
-}): Promise<{ adapterType: string; adapterConfig: Record<string, unknown>; label: string } | null> {
+}): Promise<{ adapterType: string; adapterConfig: Record<string, unknown>; label: string; restored?: boolean } | null> {
   const { agent } = input;
   const policy = readModelFallbackPolicy(agent);
-  if (!policy || !(input.longLimit || shouldSwitchModelAfterFailure(input))) return null;
+  if (!policy) return null;
   const state = readModelFallbackState(agent);
+  const now = input.now ?? new Date();
+  // #91: an option that cannot run (401, missing credential or command) is
+  // left for the next one, or for the primary once none is left.
+  const optionBroken = Boolean(state) && isBrokenOptionFailure(input);
+  if (!optionBroken && !(input.longLimit || shouldSwitchModelAfterFailure(input))) return null;
+  if (!state && readExhausted(agent, policy, now)) return null;
   const nextIndex = (state?.activeIndex ?? -1) + 1;
-  if (nextIndex >= policy.options.length) return null;
+  if (nextIndex >= policy.options.length) {
+    if (!optionBroken || !state) return null;
+    const restoreAfterMinutes = policy.restoreAfterMinutes ?? DEFAULT_RESTORE_AFTER_MINUTES;
+    const exhausted: ModelFallbackExhausted = {
+      until: new Date(now.getTime() + restoreAfterMinutes * 60_000).toISOString(),
+      options: JSON.stringify(policy.options),
+    };
+    await restorePrimaryModel(db, agent, state, { modelFallbackExhausted: exhausted },
+      (input.errorMessage ?? input.errorCode ?? "option unavailable").slice(0, 300));
+    return { ...state.primary, label: describeModelConfiguration(state.primary), restored: true };
+  }
   const primary = state?.primary ?? {
     adapterType: agent.adapterType,
     adapterConfig: { ...((agent.adapterConfig as Record<string, unknown> | null) ?? {}) },
   };
   const next = configurationFor(policy.options[nextIndex]!, primary);
-  const now = input.now ?? new Date();
   const restoreAfterMinutes = policy.restoreAfterMinutes ?? DEFAULT_RESTORE_AFTER_MINUTES;
   const reason = (input.errorMessage ?? input.errorCode ?? "provider limit").slice(0, 300);
   const nextState: ModelFallbackState = {
@@ -168,7 +211,14 @@ export async function applyModelFallbackAfterFailure(db: Db, input: {
 export async function restorePrimaryModelIfDue(db: Db, agent: Agent, now = new Date()): Promise<boolean> {
   const state = readModelFallbackState(agent);
   if (!state || Date.parse(state.restoreAt) > now.getTime()) return false;
-  const runtimeConfig = { ...((agent.runtimeConfig as Record<string, unknown> | null) ?? {}) };
+  await restorePrimaryModel(db, agent, state);
+  return true;
+}
+
+async function restorePrimaryModel(
+  db: Db, agent: Agent, state: ModelFallbackState, extra: Record<string, unknown> = {}, reason?: string,
+) {
+  const runtimeConfig: Record<string, unknown> = { ...((agent.runtimeConfig as Record<string, unknown> | null) ?? {}), ...extra };
   delete runtimeConfig.modelFallbackState;
   await saveConfiguration(db, agent, { ...state.primary, runtimeConfig });
   const to = describeModelConfiguration(state.primary);
@@ -180,16 +230,16 @@ export async function restorePrimaryModelIfDue(db: Db, agent: Agent, now = new D
     action: "agent.model_fallback_restored",
     entityType: "agent",
     entityId: agent.id,
-    details: { to, switchedAt: state.switchedAt },
+    details: { to, switchedAt: state.switchedAt, ...(reason ? { reason } : {}) },
   }).catch((err: unknown) => logger.warn({ err, agentId: agent.id }, "failed to log the model fallback restore"));
   logger.info({ agentId: agent.id, to }, "agent restored to its primary model");
-  return true;
 }
 
 /** Whether the agent has a model option it has not used yet. */
-export function hasNextModelOption(agent: Pick<Agent, "runtimeConfig">): boolean {
+export function hasNextModelOption(agent: Pick<Agent, "runtimeConfig">, now = new Date()): boolean {
   const policy = readModelFallbackPolicy(agent);
   if (!policy) return false;
+  if (!readModelFallbackState(agent) && readExhausted(agent, policy, now)) return false;
   return (readModelFallbackState(agent)?.activeIndex ?? -1) + 1 < policy.options.length;
 }
 
