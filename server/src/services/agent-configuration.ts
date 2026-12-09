@@ -124,6 +124,12 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
       existing.adapterConfig,
     );
   }
+  if (isPlainRecord(normalizedPatch.runtimeConfig)) {
+    normalizedPatch.runtimeConfig = await normalizeModelFallbackSecretRefs(
+      db, existing.companyId, normalizedPatch.runtimeConfig,
+      (normalizedPatch.adapterType ?? existing.adapterType) as string,
+    );
+  }
   if(normalizedPatch.adapterType!==undefined&&normalizedPatch.adapterType!==existing.adapterType
     ||normalizedPatch.adapterConfig!==undefined&&!jsonEqual(normalizedPatch.adapterConfig,existing.adapterConfig))
     await notifyMuseContactVerification(db,{companyId:existing.companyId,agentId:existing.id});
@@ -179,17 +185,23 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
       .where(and(eq(agentRuntimeState.companyId, existing.companyId), eq(agentRuntimeState.agentId, id)));
   }
 
-  if (Object.prototype.hasOwnProperty.call(normalizedPatch, "adapterConfig")) {
+  const patchesAdapterConfig = Object.prototype.hasOwnProperty.call(normalizedPatch, "adapterConfig");
+  if (patchesAdapterConfig) {
     await agentCredentialService(txDb).enforceClaudeOAuthBindingClaim(txDb, {
       companyId: existing.companyId, consume: false, environmentId: null,
       childAdapterConfig: updated.adapterConfig, claudeLogin: options?.claudeLogin,
       decision: assertClaudeOAuthBindingInvariant({ adapterType: updated.adapterType,
         nextConfig: updated.adapterConfig, priorConfig: existing.adapterConfig }),
     });
+  }
+  // ControleOnline fork (#84): the model fallback options carry secret refs
+  // too, so a runtimeConfig change syncs the bindings as well.
+  if (patchesAdapterConfig || Object.prototype.hasOwnProperty.call(normalizedPatch, "runtimeConfig")) {
     await agentCredentialService(txDb).syncAgentSecretBindings(
       updated, txDb,
       existing.adapterConfig,
       options?.recordRevision,
+      existing.runtimeConfig,
     );
   }
 
@@ -238,4 +250,25 @@ function changedConfigurationText(next: unknown, previous: unknown): string[] {
     return Object.entries(next).flatMap(([key, value]) => changedConfigurationText(value, prior[key]));
   }
   return [];
+}
+
+/**
+ * ControleOnline fork (#84): each model fallback option's adapterConfig goes
+ * through the same secret normalization as the agent's adapterConfig, so a
+ * secret_ref there names a secret of the company and is stored canonically.
+ */
+async function normalizeModelFallbackSecretRefs(
+  db: Db, companyId: string, runtimeConfig: Record<string, unknown>, primaryAdapterType: string,
+): Promise<Record<string, unknown>> {
+  const policy = runtimeConfig.modelFallback;
+  if (!isPlainRecord(policy) || !Array.isArray(policy.options)) return runtimeConfig;
+  const options = await Promise.all(policy.options.map(async (option: unknown) => {
+    if (!isPlainRecord(option) || !isPlainRecord(option.adapterConfig)) return option;
+    const adapterType = typeof option.adapterType === "string" ? option.adapterType : primaryAdapterType;
+    return {
+      ...option,
+      adapterConfig: await secretService(db).normalizeAdapterConfigForPersistence(companyId, option.adapterConfig, { adapterType }),
+    };
+  }));
+  return { ...runtimeConfig, modelFallback: { ...policy, options } };
 }

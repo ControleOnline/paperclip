@@ -2383,6 +2383,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               environmentId={currentDefaultEnvironmentId || null}
               disabledTypes={adapterPickerDisabledTypes}
               nativeRunnerEnabled={experimentalSettings?.enableNativeRunner === true}
+              secrets={availableSecrets}
             />
           </div>
         </div>
@@ -4512,6 +4513,24 @@ export function writeModelFallbackDraft(draft: FallbackPolicyDraft): FallbackPol
   };
 }
 
+/**
+ * ControleOnline fork (#84): the secrets a fallback option's env reads, as
+ * `KEY → secret name` (the id when the secret is not in the list).
+ */
+export function fallbackOptionSecretRefs(
+  option: FallbackOptionDraft,
+  secrets: ReadonlyArray<{ id: string; name: string }>,
+): Array<{ envKey: string; secretId: string; secretName: string }> {
+  const env = option.adapterConfig?.env;
+  if (!env || typeof env !== "object" || Array.isArray(env)) return [];
+  return Object.entries(env as Record<string, unknown>).flatMap(([envKey, binding]) => {
+    const ref = binding as { type?: unknown; secretId?: unknown } | null;
+    if (!ref || ref.type !== "secret_ref" || typeof ref.secretId !== "string") return [];
+    const secretId = ref.secretId;
+    return [{ envKey, secretId, secretName: secrets.find((secret) => secret.id === secretId)?.name ?? secretId }];
+  });
+}
+
 function FallbackModelPicker({
   adapterType,
   primaryAdapterType,
@@ -4568,7 +4587,9 @@ export function ModelFallbackEditor({
   environmentId,
   disabledTypes,
   nativeRunnerEnabled,
+  secrets = [],
 }: {
+  secrets?: ReadonlyArray<{ id: string; name: string }>;
   value: unknown;
   onChange: (next: FallbackPolicyDraft | undefined) => void;
   primaryAdapterType: string;
@@ -4602,6 +4623,7 @@ export function ModelFallbackEditor({
         <ol className="space-y-2">
           {draft.options.map((option, index) => {
             const optionAdapterType = option.adapterType ?? primaryAdapterType;
+            const secretRefs = fallbackOptionSecretRefs(option, secrets);
             return (
               <li key={index} data-testid="model-fallback-option" className="flex flex-wrap items-center gap-2">
                 <span className="w-5 shrink-0 text-right font-mono text-xs text-muted-foreground">{index + 1}.</span>
@@ -4642,6 +4664,11 @@ export function ModelFallbackEditor({
                     <X />
                   </Button>
                 </div>
+                {secretRefs.length > 0 ? (
+                  <p data-testid="model-fallback-option-secrets" className="basis-full pl-7 text-xs text-muted-foreground">
+                    Secrets: {secretRefs.map((ref) => `${ref.envKey} → ${ref.secretName}`).join(", ")}
+                  </p>
+                ) : null}
               </li>
             );
           })}

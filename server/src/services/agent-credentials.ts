@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { agents, type Db } from "@paperclipai/db";
 import { agentHarnessType } from "@paperclipai/shared";
-import { collectSecretRefs, collectUserSecretRefs, syncAgentAdapterEnvBindings } from "./agent-secret-bindings.js";
+import { collectAgentSecretRefs, collectUserSecretRefs, syncAgentAdapterEnvBindings } from "./agent-secret-bindings.js";
 import { logActivity } from "./activity-log.js";
 import { claudeOAuthBindingsMatchExactly, claudeOAuthClaimRejectedError,
   CLAUDE_LOCAL_ADAPTER_TYPE, readClaudeOAuthBinding, secretService, type ClaudeOAuthBindingInvariantDecision } from "./secrets.js";
@@ -11,24 +11,31 @@ import type { ClaudeLoginContext, RevisionMetadata } from "../lib/agent-records.
 export function agentCredentialService(db: Db) {
   const secretsSvc = secretService(db);
   async function syncAgentSecretBindings(
-    agent: { id: string; companyId: string; adapterConfig: unknown },
+    agent: { id: string; companyId: string; adapterConfig: unknown; runtimeConfig?: unknown },
     dbClient: Db = db,
     previousAdapterConfig: unknown = null,
     actor: RevisionMetadata = {},
+    previousRuntimeConfig: unknown = null,
   ) {
     const scopedSecretsSvc = dbClient === db ? secretsSvc : secretService(dbClient);
+    // The model fallback options' refs are bound too (#84); a caller that
+    // passes no runtimeConfig must not drop their bindings.
+    const runtimeConfig = "runtimeConfig" in agent
+      ? agent.runtimeConfig
+      : (await dbClient.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(eq(agents.id, agent.id)))[0]?.runtimeConfig;
     await syncAgentAdapterEnvBindings({
       secretsSvc: scopedSecretsSvc,
       companyId: agent.companyId,
       agentId: agent.id,
       adapterConfig: agent.adapterConfig,
+      runtimeConfig,
     });
     const previousRefs = new Set([
-      ...collectSecretRefs(previousAdapterConfig).map((ref) => `secret:${ref.secretId}:${ref.configPath}`),
+      ...collectAgentSecretRefs(previousAdapterConfig, previousRuntimeConfig).map((ref) => `secret:${ref.secretId}:${ref.configPath}`),
       ...collectUserSecretRefs(previousAdapterConfig).map((ref) => `user:${ref.definitionKey}:${ref.configPath}`),
     ]);
     const createdRefs = [
-      ...collectSecretRefs(agent.adapterConfig).map((ref) => ({
+      ...collectAgentSecretRefs(agent.adapterConfig, runtimeConfig).map((ref) => ({
         key: `secret:${ref.secretId}:${ref.configPath}`,
         configPath: ref.configPath,
         bindingType: "secret_ref",

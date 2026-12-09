@@ -1,3 +1,4 @@
+import { backfillModelFallbackSecretBindings } from "./services/agent-secret-bindings.js";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { closeProcessRunAdmission, isProcessRunAdmissionClosed } from "./services/heartbeat/run-admission.js";
@@ -862,6 +863,13 @@ async function startServerWithDatabaseTeardown(
   const toolOAuthBackfill = await backfillLegacyToolOAuthTokens(db as any);
   if (toolOAuthBackfill.sanitizedConnections > 0 || toolOAuthBackfill.migratedConnections > 0) {
     logger.info(toolOAuthBackfill, "Backfilled legacy tool OAuth credentials into company secrets");
+  }
+  // ControleOnline fork (#84): bind the secrets model fallback options use.
+  try {
+    const fallbackBindings = await backfillModelFallbackSecretBindings(db as any);
+    if (fallbackBindings.inserted > 0) logger.info(fallbackBindings, "Backfilled model fallback secret bindings");
+  } catch (err) {
+    logger.warn({ err }, "model fallback secret binding backfill failed");
   }
   const confirmationSweep = await issueThreadInteractionService(db as any)
     .sweepSupersededPendingRequestConfirmations();
