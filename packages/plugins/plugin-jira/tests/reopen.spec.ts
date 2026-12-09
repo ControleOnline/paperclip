@@ -125,3 +125,36 @@ describe("external state transitions (full body)", () => {
     expect(env.wake).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("Jira task open while its issue is closed (#94)", () => {
+  it("reopens a cancelled issue once and reports a done one, without a Jira move", async () => {
+    const env = await createEnv();
+    env.fake.addIssue({ id: "10001", key: "TMS-1", summary: "Task" });
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.updateIssue(issue.id, { status: "cancelled" });
+    env.wake.mockClear();
+
+    env.fake.touch("10001", { summary: "Task" });
+    await env.sync();
+    expect((await env.issues())[0]!.status).toBe("todo");
+    expect(env.wake).toHaveBeenCalled();
+    expect((await env.comments(issue.id)).some((c) => c.body.includes("TMS-1"))).toBe(true);
+
+    // Cancelled again by Paperclip: reported, not reopened in a loop.
+    await env.updateIssue(issue.id, { status: "cancelled" });
+    env.fake.touch("10001", { summary: "Task" });
+    await env.sync();
+    expect((await env.issues())[0]!.status).toBe("cancelled");
+    let data = await env.harness.getData<{ health: { warnings: string[] } }>("health", { companyId: COMPANY });
+    expect(data.health.warnings.join("\n")).toContain('TMS-1: Jira is "Selected for Development"');
+
+    // Done work is not reopened: the panel shows that Jira did not follow.
+    await env.updateIssue(issue.id, { status: "done" });
+    env.fake.touch("10001", { summary: "Task" });
+    await env.sync();
+    expect((await env.issues())[0]!.status).toBe("done");
+    data = await env.harness.getData<{ health: { warnings: string[] } }>("health", { companyId: COMPANY });
+    expect(data.health.warnings.join("\n")).toContain("is done");
+  });
+});

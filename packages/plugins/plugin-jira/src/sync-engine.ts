@@ -552,7 +552,9 @@ export class SyncEngine {
 
     if (!observer) issue = await this.syncFields(link, issue, task);
     if (!observer) issue = await this.syncRouting(link, issue, task);
+    const moved = link.baseSnapshot.stateName !== task.state.name;
     if (!observer) issue = await this.syncState(link, issue, task, fresh);
+    if (!observer && !moved) issue = await this.alignClosedMirror(link, issue, task);
     const reopened = this.reopenedLinks.delete(link.id);
     if (!observer && !reopened) issue = await this.reactToComments(link, issue, task, fresh);
 
@@ -697,6 +699,26 @@ export class SyncEngine {
       return issue;
     }
     return issue;
+  }
+
+  /**
+   * #94: the Jira task sits in an open status (no move) while its Paperclip
+   * issue is closed, so neither side would ever act. A cancelled issue is
+   * reopened once by the reopen policy; a done issue whose Jira status did
+   * not follow (protected status, closure left to Jira users, no transition)
+   * is reported on the panel instead of reopening finished work.
+   */
+  private async alignClosedMirror(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
+    if (task.state.category !== "active" || !CLOSED.has(issue.status) || link.status === "conflict") return issue;
+    const key = `${link.id}:realign:${issue.id}:${task.state.name.trim().toLowerCase()}`;
+    const stalled = `${link.externalKey}: Jira is "${task.state.name}" while ${issueLabel(issue)} is ${issue.status}`;
+    if (issue.status === "done" || this.deps.config.runMode !== "symphony_compatible" || link.outboundKeys.includes(key)) {
+      if (!this.health.warnings.includes(stalled)) this.health.warnings.push(stalled);
+      return issue;
+    }
+    link.outboundKeys.push(key);
+    return this.reopen(link, issue, task, [],
+      `Jira ${link.externalKey} is in "${task.state.name}", an open status, while this issue was cancelled`);
   }
 
   /** todo, and the delivery agent when the task still holds a default route. */
