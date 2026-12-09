@@ -2,7 +2,9 @@ import type { Agent } from "@paperclipai/shared";
 import { Clock, Shuffle } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
-import { activeProviderLimit, formatLimitCountdown, useCountdownNow } from "@/lib/provider-limit";
+import {
+  activeProviderLimit, formatLimitCountdown, formatWeeklyLimitDate, isWeeklyProviderLimit, useCountdownNow,
+} from "@/lib/provider-limit";
 
 // ControleOnline fork (#14, #18): the provider limit countdown shown next to an
 // agent and its tasks, and the model the agent uses right now.
@@ -24,7 +26,8 @@ function limitTitle(agent: LimitAgent): string {
       `The primary model returns at ${exactTime(limit.resetAt)}.`,
     ].filter(Boolean).join(" ");
   }
-  return `${agent.name} reached its provider usage limit. New work starts at ${exactTime(limit.resetAt)}${
+  const weekly = isWeeklyProviderLimit(limit) ? "weekly " : "";
+  return `${agent.name} reached its ${weekly}provider usage limit. New work starts at ${exactTime(limit.resetAt)}${
     limit.reported ? "" : " (no reset time was reported, so Paperclip waits a default period)"
   }.`;
 }
@@ -49,13 +52,16 @@ export function AgentProviderLimitBadge({
   const countdown = formatLimitCountdown(limit.resetAt, now);
   if (!countdown) return null;
   const blocking = limit.kind === "provider_limit";
+  // ControleOnline fork (#88): a weekly limit names its date, not a countdown of days.
+  const weekly = isWeeklyProviderLimit(limit);
   return (
     <Badge
       variant="outline"
       data-testid="agent-provider-limit"
       data-kind={limit.kind}
       title={limitTitle(agent)}
-      aria-label={blocking ? `Provider limit, back in ${countdown}` : `Fallback model, primary in ${countdown}`}
+      aria-label={weekly ? `Weekly limit until ${formatWeeklyLimitDate(limit.resetAt)}`
+        : blocking ? `Provider limit, back in ${countdown}` : `Fallback model, primary in ${countdown}`}
       className={cn(
         "px-1.5 text-(length:--text-nano)",
         blocking
@@ -65,7 +71,8 @@ export function AgentProviderLimitBadge({
       )}
     >
       {blocking ? <Clock /> : <Shuffle />}
-      <span className="font-mono">{blocking ? `Back in ${countdown}` : `Fallback · primary in ${countdown}`}</span>
+      <span className="font-mono">{weekly ? `Weekly limit until ${formatWeeklyLimitDate(limit.resetAt)}`
+        : blocking ? `Back in ${countdown}` : `Fallback · primary in ${countdown}`}</span>
     </Badge>
   );
 }
@@ -98,7 +105,8 @@ export function AgentModelStatus({ agent }: { agent: Pick<Agent, "providerLimit"
               ? `Fallback for a provider limit${limit.since ? ` since ${exactTime(limit.since)}` : ""}${
                 limit.primaryModel ? `; returns to ${limit.primaryModel} at ${exactTime(limit.resetAt)}` : `; primary returns at ${exactTime(limit.resetAt)}`
               }.`
-              : `Provider limit${limit.since ? ` since ${exactTime(limit.since)}` : ""}; new work starts at ${exactTime(limit.resetAt)}.`}
+              : `${isWeeklyProviderLimit(limit) ? "Weekly limit" : "Provider limit"}${
+                limit.since ? ` since ${exactTime(limit.since)}` : ""}; new work starts at ${exactTime(limit.resetAt)}.`}
           </span>
         </>
       ) : null}
@@ -128,7 +136,7 @@ export function TaskAgentProviderLimitNotice({
     >
       <Clock className="h-3.5 w-3.5 shrink-0" />
       <span>
-        {agent.name} reached its provider usage limit. Work on this task resumes in{" "}
+        {agent.name} reached its {isWeeklyProviderLimit(limit) ? "weekly " : ""}provider usage limit. Work on this task resumes in{" "}
         <span className="font-mono">{countdown}</span> ({exactTime(limit.resetAt)}).
       </span>
     </div>

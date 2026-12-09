@@ -496,6 +496,41 @@ describe("extractClaudeRetryNotBefore", () => {
     expect(extracted?.toISOString()).toBe("2026-04-23T03:15:00.000Z");
   });
 
+  // ControleOnline fork (#88): the weekly limit names its reset date.
+  it("parses the weekly 'resets Dec 14, 12am' hint as that date in its timezone", () => {
+    const now = new Date("2026-12-08T14:00:00.000Z");
+    const extracted = extractClaudeRetryNotBefore(
+      { errorMessage: "You've hit your weekly limit · resets Dec 14, 12am (America/Sao_Paulo)" },
+      now,
+    );
+    expect(extracted?.toISOString()).toBe("2026-12-14T03:00:00.000Z");
+  });
+
+  it("parses the 5-hour 'resets 4am' hint as the next 4am in its timezone", () => {
+    const now = new Date("2026-12-08T14:00:00.000Z");
+    const extracted = extractClaudeRetryNotBefore(
+      { errorMessage: "You've hit your 5-hour limit · resets 4pm (America/Sao_Paulo)" },
+      now,
+    );
+    expect(extracted?.toISOString()).toBe("2026-12-08T19:00:00.000Z");
+  });
+
+  it("reads a weekly reset date across the new year and with minutes", () => {
+    const now = new Date("2026-12-30T12:00:00.000Z");
+    expect(extractClaudeRetryNotBefore(
+      { errorMessage: "You've hit your weekly limit · resets January 2 at 9:30am (UTC)" },
+      now,
+    )?.toISOString()).toBe("2027-01-02T09:30:00.000Z");
+    expect(extractClaudeRetryNotBefore(
+      { errorMessage: "You've hit your weekly limit · resets Nov 31, 9am (UTC)" },
+      now,
+    )).toBeNull();
+    expect(extractClaudeRetryNotBefore(
+      { errorMessage: "You've hit your weekly limit · resets Decide 14, 9am (UTC)" },
+      now,
+    )).toBeNull();
+  });
+
   it("returns null when no reset hint is present", () => {
     expect(
       extractClaudeRetryNotBefore({ errorMessage: "Overloaded. Try again later." }, new Date()),

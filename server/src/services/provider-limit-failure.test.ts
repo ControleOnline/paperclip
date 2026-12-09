@@ -39,6 +39,16 @@ describe("classifyProviderLimitFailure", () => {
     expect(limit!.retryAt.toISOString()).toBe("2030-04-22T21:00:00.000Z");
   });
 
+  it("waits until a weekly limit's stated date, beyond a day (#88)", () => {
+    const limit = classifyProviderLimitFailure({
+      errorCode: "provider_quota",
+      errorMessage: "You've hit your weekly limit · resets Dec 14, 12am (America/Sao_Paulo)",
+      now,
+    });
+    expect(limit).toMatchObject({ kind: "quota", reported: true });
+    expect(limit!.retryAt.toISOString()).toBe("2026-12-14T03:00:00.000Z");
+  });
+
   it("ignores failures that are not allowance limits", () => {
     expect(classifyProviderLimitFailure({ errorMessage: "Command failed: tests did not pass", now })).toBeNull();
   });

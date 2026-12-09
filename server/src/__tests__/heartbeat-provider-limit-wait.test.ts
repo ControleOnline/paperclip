@@ -149,6 +149,34 @@ describePostgres("heartbeat provider usage limit wait", () => {
     expect(resumed.status).toBe("succeeded");
   }, 60_000);
 
+  // ControleOnline fork (#88): a weekly limit is one wait until its stated date.
+  it("waits once until a weekly limit's stated reset instead of retrying every hour", async () => {
+    const resetAt = new Date(Math.ceil((Date.now() + 5 * 24 * 60 * 60_000) / 60_000) * 60_000);
+    const f = await seed([{
+      status: "failed",
+      startedAt: new Date(Date.now() - 12 * 60_000),
+      finishedAt: new Date(Date.now() - 10 * 60_000),
+      errorCode: "provider_quota",
+      error: "You've hit your weekly limit · resets Dec 14, 12am (America/Sao_Paulo)",
+      resultJson: { errorFamily: "provider_quota", retryNotBefore: resetAt.toISOString() },
+    }]);
+    const finished = await wake(f);
+
+    expect(dispatched.has(finished.id)).toBe(false);
+    expect(finished).toMatchObject({
+      status: "cancelled", errorCode: "provider_limit_wait",
+      resultJson: { providerLimitWait: { resetAt: resetAt.toISOString(), resetReported: true } },
+    });
+    const retries = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId)))
+      .filter(run => run.status === "scheduled_retry");
+    expect(retries).toHaveLength(1);
+    expect(retries[0]!.scheduledRetryAt!.getTime()).toBeGreaterThanOrEqual(resetAt.getTime());
+    expect(retries[0]!.scheduledRetryAt!.getTime()).toBeLessThan(resetAt.getTime() + 5 * 60_000);
+    // An hour later the retry is still waiting for the weekly reset.
+    expect((await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 2 * 60 * 60_000))).runIds)
+      .not.toContain(retries[0]!.id);
+  }, 60_000);
+
   it("keeps the task lock for its retry when recovery sweeps the task right after the cancellation", async () => {
     const f = await seed([rateLimited(16)]);
     const sweeps: Array<Awaited<ReturnType<typeof heartbeat.sweepStaleIssueLocks>>> = [];

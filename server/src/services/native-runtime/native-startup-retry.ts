@@ -3,15 +3,18 @@ import { and, desc, eq, gte, inArray, lte, ne, or, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
-import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
+import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS, PROVIDER_LIMIT_MAX_WAIT_MS } from "../system-recovery-state.js";
 import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 
 /** Categories that report an exhausted account or request allowance. */
 const PROVIDER_LIMIT_CATEGORIES = ["rate_limit", "quota_exhausted"];
 /** Run errors that record an exhausted allowance without a typed provider failure. */
 const PROVIDER_LIMIT_ERROR_CODES = ["native_provider_usage_limit", "provider_quota"];
-/** Limit evidence older than this is ignored, and no limit holds a retry longer. */
-const NATIVE_PROVIDER_LIMIT_WINDOW_MS = 24 * 60 * 60_000;
+/**
+ * Limit evidence older than this is ignored, and no limit holds a retry longer.
+ * ControleOnline fork (#88): a weekly limit's reset fits, so it is one wait.
+ */
+const NATIVE_PROVIDER_LIMIT_WINDOW_MS = PROVIDER_LIMIT_MAX_WAIT_MS;
 const LIMIT_EVIDENCE_ROWS = 20;
 
 type ProviderLimitEvidence = {

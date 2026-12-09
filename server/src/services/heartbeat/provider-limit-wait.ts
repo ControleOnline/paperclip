@@ -87,7 +87,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       // Scheduling is idempotent per source run, so one more attempt is safe.
       for (let attempt = 1; attempt <= 2 && !scheduled; attempt += 1) {
         try {
-          // Each wait is one retry at the reset; evidence expires within a day.
+          // Each wait is one retry at the reset, even a weekly limit's (#88).
           const retry = await scheduleBoundedRetryForRun(deferred, agent, {
             now, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
             maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
