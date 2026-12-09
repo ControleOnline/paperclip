@@ -230,7 +230,9 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     if (!config.apiToken) errors.push("apiToken must reference the company secret that holds the Trello API token");
     if (!config.board) errors.push("board is required");
     if (config.openStatuses.length === 0) errors.push("openStatuses needs at least one Trello list");
-    if (!config.triageAgentId) errors.push("routing.triageAgentId is required so every import has an assignee");
+    if (!config.deliveryAgent && !config.defaultAgentId && !config.triageAgentId) {
+      errors.push("routing.deliveryAgent is required so every import has an assignee");
+    }
   }
   const overlap = config.openStatuses.filter((s) => config.reopenStatuses.includes(s));
   if (overlap.length > 0) warnings.push(`Lists in both openStatuses and reopenStatuses: ${overlap.join(", ")}`);

@@ -323,7 +323,9 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     if (!config.owner || !NAME.test(config.owner)) errors.push("owner (GitHub organization or user) is required");
     if (config.authMode === "token" && !config.token) errors.push("token must reference the company secret that holds a GitHub token");
     if (config.authMode === "connection" && !config.connectionId) errors.push("connectionId is required for connection auth");
-    if (!config.triageAgentId) errors.push("routing.triageAgentId is required so every import has an assignee");
+    if (!config.deliveryAgent && !config.defaultAgentId && !config.triageAgentId) {
+      errors.push("routing.deliveryAgent is required so every import has an assignee");
+    }
     if (config.labels.length === 0 && !config.project?.columns.length) {
       warnings.push("No labels or project columns filter the candidates: every open issue of the selected repositories is imported");
     }

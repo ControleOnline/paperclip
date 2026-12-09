@@ -33,15 +33,15 @@ describe("manifest and config", () => {
     expect(errors.join(" ")).toContain("apiToken must be a Paperclip secret reference");
   });
 
-  it("requires a board, credentials, an open list, and a triage agent when enabled", () => {
+  it("requires a board, credentials, and an open list when enabled; the legacy triage agent is optional", () => {
     const { errors } = parseConfig({ enabled: true, openStatuses: [] });
     expect(errors).toEqual(expect.arrayContaining([
       expect.stringContaining("apiKey"),
       expect.stringContaining("apiToken"),
       "board is required",
       "openStatuses needs at least one Trello list",
-      expect.stringContaining("triageAgentId"),
     ]));
+    expect(errors.join(" ")).not.toContain("triageAgentId");
   });
 });
 

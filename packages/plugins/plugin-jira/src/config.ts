@@ -267,7 +267,9 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     if (config.authMode === "basic" && !config.email) errors.push("email is required for basic auth");
     if (config.authMode === "basic" && !config.apiToken) errors.push("apiToken must be a Paperclip secret reference for basic auth");
     if (!config.jql) errors.push("jql is required");
-    if (!config.triageAgentId) errors.push("routing.triageAgentId is required so every import has an assignee");
+    if (!config.deliveryAgent && !config.defaultAgentId && !config.triageAgentId) {
+      errors.push("routing.deliveryAgent is required so every import has an assignee");
+    }
   }
   if (config.openStatuses.length === 0) {
     warnings.push("\"Status that open a task\" is empty: statuses of Jira's In Progress category open a task");

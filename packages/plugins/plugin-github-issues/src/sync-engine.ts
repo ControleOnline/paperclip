@@ -472,7 +472,7 @@ export class SyncEngine {
 
   async importTask(task: ExternalTask): Promise<ApplyOutcome> {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
-    if (!route.agentId) throw new GitHubError("config_invalid", `no routing target for ${task.externalKey}; configure routing.triageAgentId`);
+    if (!route.agentId) throw new GitHubError("config_invalid", `no routing target for ${task.externalKey}; configure routing.deliveryAgent`);
     const comments = await this.fetchComments(task);
     const existing = await this.findExistingIssue(task);
     const description = await this.renderBody(task, route.ruleKind, comments);
