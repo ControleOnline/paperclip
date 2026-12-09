@@ -197,7 +197,10 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
               return { ...result, lastError: engine.health.lastError?.message ?? null };
             });
             if (stats) ctx.logger.info("jira sync finished", { companyId, ...stats });
-            if (stats && stats.errors > 0) failures.push(`${companyId}: ${stats.errors} error(s)${stats.lastError ? `, last: ${stats.lastError}` : ""}`);
+            // A failed poll fails the run (#49); issues that failed in a sync
+            // that ran are logged as warnings and retried next cycle (#82).
+            if (stats?.failed) failures.push(`${companyId}: ${stats.errors} error(s)${stats.lastError ? `, last: ${stats.lastError}` : ""}`);
+            else if (stats && stats.errors > 0) ctx.logger.warn("jira sync finished with issue errors", { companyId, errors: stats.errors, lastError: stats.lastError });
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             ctx.logger.error("jira sync failed", { companyId, error: message });

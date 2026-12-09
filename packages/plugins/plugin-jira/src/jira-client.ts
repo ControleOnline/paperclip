@@ -87,6 +87,31 @@ export const BASE_FIELDS = [
   "project",
 ];
 
+const ERROR_DETAIL_MAX_CHARS = 500;
+
+/**
+ * ControleOnline fork (#82): the reason Jira gives for a rejected request
+ * (`errorMessages` and the per-field `errors`), so a 400 says why.
+ */
+export async function jiraErrorDetail(response: Response): Promise<string> {
+  const text = await response.text().catch(() => "");
+  if (!text) return "";
+  let detail = text;
+  try {
+    const body = JSON.parse(text) as { errorMessages?: unknown; errors?: unknown };
+    const parts: string[] = [];
+    if (Array.isArray(body.errorMessages)) parts.push(...body.errorMessages.map(String));
+    if (body.errors && typeof body.errors === "object") {
+      for (const [field, message] of Object.entries(body.errors as Record<string, unknown>)) parts.push(`${field}: ${String(message)}`);
+    }
+    if (parts.length > 0) detail = parts.join("; ");
+  } catch {
+    // Not JSON: keep the raw text.
+  }
+  detail = detail.replace(/\s+/g, " ").trim();
+  return detail.length > ERROR_DETAIL_MAX_CHARS ? `${detail.slice(0, ERROR_DETAIL_MAX_CHARS)}…` : detail;
+}
+
 /**
  * ControleOnline fork (#81): a read that fails to arrive (timeout, network) or
  * gets a 5xx is retried this many times, waiting TRANSIENT_RETRY_BASE_MS, then
@@ -155,7 +180,8 @@ export class JiraClient {
       throw new JiraError("provider_rate_limited", "Jira rate limit reached", 429, Number.isFinite(retry) ? retry : null);
     }
     if (!response.ok) {
-      throw new JiraError("provider_status", `Jira ${method} ${path.split("?")[0]} returned ${response.status}`, response.status);
+      const detail = await jiraErrorDetail(response);
+      throw new JiraError("provider_status", `Jira ${method} ${path.split("?")[0]} returned ${response.status}${detail ? `: ${detail}` : ""}`, response.status);
     }
     if (response.status === 204) return undefined as T;
     const text = await response.text();

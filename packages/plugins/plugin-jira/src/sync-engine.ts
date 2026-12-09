@@ -131,6 +131,11 @@ export class SyncEngine {
   }
 
   private async updateIssue(issueId: string, patch: Parameters<PluginContext["issues"]["update"]>[1]): Promise<Issue> {
+    // ControleOnline fork (#82): an issue has one assignee, so setting the
+    // agent clears the user and setting the user clears the agent; otherwise
+    // the host rejects the update ("Issue can only have one assignee").
+    if (patch.assigneeAgentId && patch.assigneeUserId === undefined) patch = { ...patch, assigneeUserId: null };
+    else if (patch.assigneeUserId && patch.assigneeAgentId === undefined) patch = { ...patch, assigneeAgentId: null };
     const updated = await this.deps.ctx.issues.update(issueId, patch, this.deps.companyId);
     this.issueCache.set(issueId, updated);
     return updated;
@@ -225,14 +230,18 @@ export class SyncEngine {
     return key && this.deps.config.siteUrl ? `${this.deps.config.siteUrl.replace(/\/+$/, "")}/browse/${key}` : null;
   }
 
-  async poll(full: boolean): Promise<{ created: number; updated: number; reconciled: number; errors: number }> {
+  /**
+   * `errors` counts issues that failed; `failed` (#82) is set only when the
+   * poll itself could not run (the search failed), which fails the job.
+   */
+  async poll(full: boolean): Promise<{ created: number; updated: number; reconciled: number; errors: number; failed: boolean }> {
     try {
       const backfilled = await this.backfillExternalUrls();
       if (backfilled > 0) this.deps.ctx.logger.info("external links backfilled", { companyId: this.deps.companyId, issues: backfilled });
     } catch (error) {
       this.health.warnings.push(`external link backfill failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const stats = { created: 0, updated: 0, reconciled: 0, errors: 0 };
+    const stats = { created: 0, updated: 0, reconciled: 0, errors: 0, failed: false };
     const startedAt = this.deps.now();
     if (!inboundAllowed(this.deps.config)) {
       this.health.warnings.push(`syncMode ${this.deps.config.syncMode} skips inbound polling`);
@@ -251,6 +260,7 @@ export class SyncEngine {
     } catch (error) {
       recordError(this.health, { ...errorOf(error), at: this.nowIso() });
       stats.errors += 1;
+      stats.failed = true;
       return stats;
     }
     const seen = new Set<string>();
