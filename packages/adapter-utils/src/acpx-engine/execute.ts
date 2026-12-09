@@ -1,4 +1,5 @@
 import { managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
+import { isAcpxStartupTimeoutWithCredentials } from "./startup-timeout.js";
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { prepareAcpxCodexObservabilityHome } from "../codex-observability-home.js";
@@ -3639,6 +3640,12 @@ function classifyError(
   if (isAcpxHandshakeTransportLostError(err)) {
     return {
       errorCode: "acpx_handshake_transport_lost",
+      errorMeta: { category: "runtime", ...baseMeta },
+    };
+  }
+  if (isAcpxStartupTimeoutWithCredentials(message)) {
+    return {
+      errorCode: "acpx_handshake_timeout",
       errorMeta: { category: "runtime", ...baseMeta },
     };
   }
