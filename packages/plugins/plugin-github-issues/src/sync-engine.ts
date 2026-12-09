@@ -690,6 +690,10 @@ export class SyncEngine {
     link.routing.fingerprint = route.fingerprint;
     for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
     if (route.ruleKind === "default_route" || route.ruleKind === "triage_fallback") return issue;
+    // #92: the same decision as before is not a new routing. A change that
+    // leaves the rule's agent as it was (another label, an assignee, a field)
+    // keeps whoever Paperclip assigned since (verdict, escalation, hand-off).
+    if (route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind) return issue;
     return this.applyAssignment(link, issue, route);
   }
 
