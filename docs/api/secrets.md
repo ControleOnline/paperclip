@@ -310,6 +310,25 @@ expected AWS SDK credential source; coming-soon vaults always return
 `status: "coming_soon"` with `code: "runtime_locked"` and never call into
 provider modules.
 
+### TeamPass Vault Actions
+
+```
+POST /api/secret-provider-configs/{id}/move-local-secrets
+```
+
+Moves the company's Paperclip-encrypted secrets into a `teampass` vault. Body
+`{ "dryRun": true }` (the default) only returns the plan; `{ "dryRun": false }`
+moves them. The report lists `planned`, `moved`, `failed` and `skipped`
+secrets by id, name and key, never values. Board only.
+
+```
+POST /api/secret-provider-configs/{id}/backup-instance-keys
+```
+
+Writes the secrets master key and the decision signing key as new, dated items
+in a `teampass` vault. Instance admins only. Returns the saved item labels and
+any failures.
+
 ### Selecting A Vault When Creating Or Rotating Secrets
 
 `POST /api/companies/{companyId}/secrets` and

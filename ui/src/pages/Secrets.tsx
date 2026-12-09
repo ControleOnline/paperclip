@@ -3889,7 +3889,8 @@ export function ProviderVaultsTab({
                 <DropdownMenuItem key={providerId} disabled={comingSoon} onSelect={() => onCreate(providerId)}>
                   {providerId === "local_encrypted"
                     ? "Paperclip-encrypted vault"
-                    : providerMap.get(providerId)?.label ?? providerId.replaceAll("_", " ")}
+                    : providerMap.get(providerId)?.label ??
+                      (providerId === "teampass" ? "TeamPass" : providerId.replaceAll("_", " "))}
                   {comingSoon ? <span className="ml-auto pl-4 text-xs text-muted-foreground">Coming soon</span> : null}
                 </DropdownMenuItem>
               );
