@@ -170,7 +170,8 @@ describe("intake", () => {
 
   it("fails the job run when a poll fails, and records the error in health", async () => {
     const env = await createEnv();
-    env.fake.failures = [{ status: 500 }];
+    // A read is retried twice on a 5xx (#81); the third failure fails the poll.
+    env.fake.failures = [{ status: 500 }, { status: 500 }, { status: 500 }];
     env.clock.advance(5 * 60_000);
     await expect(env.harness.runJob("trello-sync", { trigger: "schedule" })).rejects.toThrow(/trello sync failed for co-1: 1 error/);
     const health = await env.harness.getData<{ health: { status: string; lastError: { category: string } } }>("health", { companyId: COMPANY });

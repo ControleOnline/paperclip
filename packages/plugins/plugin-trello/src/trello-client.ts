@@ -9,6 +9,13 @@ export const TOKEN_LIMIT = 90;
 export const TOKEN_WINDOW_MS = 10_000;
 const MAX_RATE_LIMIT_RETRIES = 2;
 const MAX_RETRY_WAIT_MS = 30_000;
+/**
+ * ControleOnline fork (#81): a read that times out or gets a 5xx is retried
+ * this many times, waiting TRANSIENT_RETRY_BASE_MS, then twice that, so one
+ * slow Trello response does not fail the whole sync cycle.
+ */
+export const MAX_TRANSIENT_READ_RETRIES = 2;
+export const TRANSIENT_RETRY_BASE_MS = 500;
 
 export function trimTrailingSlashes(value: string): string {
   let end = value.length;
@@ -159,6 +166,13 @@ export class TrelloClient {
 
   private async request<T>(method: string, path: string, body?: Record<string, unknown>, allow404 = false): Promise<T | null> {
     const url = `${this.baseUrl}${path}`;
+    let transientRetries = 0;
+    const retryTransient = async () => {
+      if (method !== "GET" || transientRetries >= MAX_TRANSIENT_READ_RETRIES) return false;
+      await this.sleep(TRANSIENT_RETRY_BASE_MS * 2 ** transientRetries);
+      transientRetries += 1;
+      return true;
+    };
     for (let attempt = 0; ; attempt += 1) {
       await this.limiter.acquire();
       let response: Response;
@@ -173,6 +187,7 @@ export class TrelloClient {
           body: body ? JSON.stringify(body) : undefined,
         });
       } catch (error) {
+        if (await retryTransient()) continue;
         throw new TrelloError("provider_request", `${method} ${path} failed: ${error instanceof Error ? error.message : String(error)}`);
       }
       if (response.status === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
@@ -186,6 +201,7 @@ export class TrelloClient {
         throw new TrelloError("provider_auth", `Trello rejected the API key or token (${response.status}) on ${method} ${path}`, response.status);
       }
       if (response.status === 404 && allow404) return null;
+      if (response.status >= 500 && await retryTransient()) continue;
       if (!response.ok) {
         const text = await response.text().catch(() => "");
         throw new TrelloError("provider_status", `${method} ${path} returned ${response.status}${text ? `: ${text.slice(0, 200)}` : ""}`, response.status);
