@@ -2639,6 +2639,47 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(plain.errorMeta?.rpcCode).toBeUndefined();
   });
 
+  it("classifies the Gemini ACP startup timeout as a handshake timeout, not an auth failure", async () => {
+    const root = await makeTempRoot();
+    class FakeGeminiAcpStartupTimeoutError extends Error {
+      readonly outputCode = "TIMEOUT";
+      readonly detailCode = "GEMINI_ACP_STARTUP_TIMEOUT";
+      constructor(message: string) {
+        super(message);
+        this.name = "GeminiAcpStartupTimeoutError";
+      }
+    }
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ensureSession: async () => {
+          throw new FakeGeminiAcpStartupTimeoutError(
+            "Gemini CLI ACP startup timed out before initialize completed. This usually means the local Gemini CLI is waiting on interactive OAuth or has incompatible ACP subprocess behavior.",
+          );
+        },
+        startTurn: () => ({
+          events: (async function* () {})(),
+          result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+          cancel: async () => {},
+        }),
+        close: async () => {},
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "run-gemini-timeout",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state") },
+      context: {},
+      onLog: async () => {},
+      onMeta: async () => {},
+    } as never);
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.errorCode).toBe("acpx_handshake_timeout");
+    expect(result.errorMeta?.category).toBe("runtime");
+  });
+
   it("enriches acpx.error diagnostics and child stderr when ensureSession rejects", async () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");
