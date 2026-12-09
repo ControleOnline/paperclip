@@ -248,6 +248,7 @@ import {
   type SupervisedEmbeddedPostgres,
 } from "./embedded-postgres-supervisor.js";
 import { recoverAgentsFromProviderLimitErrors } from "./services/provider-limit-recovery.js";
+import { startTeamPassVersionCheck } from "./services/teampass-vault-work.js";
 const PROVIDER_LIMIT_RECOVERY_INTERVAL_MS = 5 * 60_000;
 
 type BetterAuthSessionUser = {
@@ -1500,6 +1501,11 @@ async function startServerWithDatabaseTeardown(
     providerLimitRecovery.unref?.();
     server.on("close", () => clearInterval(providerLimitRecovery));
   }
+  // ControleOnline fork (#89): TeamPass vaults check for a newer TeamPass
+  // release and open one upgrade task per version.
+  const stopTeamPassVersionCheck = startTeamPassVersionCheck(db as any,
+    () => !heartbeatSchedulerStopped && !isWarmStandby());
+  server.on("close", stopTeamPassVersionCheck);
   const runEvidenceMigrationWork = registerRunEvidenceMigrationWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(), { storageProvider: config.storageProvider });
   if (runEvidenceMigrationWork) trackHeartbeatSchedulerWork(runEvidenceMigrationWork.ready);

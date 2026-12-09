@@ -32,6 +32,7 @@ import {
   ShieldCheck,
   Star,
   Trash2,
+  Upload,
   X,
   Filter,
   Info,
@@ -150,6 +151,16 @@ import {
 } from "./secrets/secret-path";
 import { SetMyUserSecretDialog } from "./secrets/SetMyUserSecretDialog";
 import {
+  EMPTY_TEAMPASS_FORM_FIELDS,
+  TeamPassBackupKeysDialog,
+  TeamPassMoveSecretsDialog,
+  TeamPassVaultFields,
+  buildTeamPassConfig,
+  teamPassFormError,
+  teamPassFormFieldsFromConfig,
+  type TeamPassVaultFormFields,
+} from "./secrets/TeamPassVaultParts";
+import {
   coverageSummaryLabel,
   UserSecretChip,
 } from "./secrets/user-secret-presentation";
@@ -202,7 +213,7 @@ type ProviderVaultForm = {
   address: string;
   mountPath: string;
   secretPathPrefix: string;
-};
+} & TeamPassVaultFormFields;
 
 type SafeProviderErrorDetails = {
   code?: string;
@@ -229,6 +240,7 @@ const PROVIDER_ORDER: SecretProvider[] = [
   "aws_secrets_manager",
   "gcp_secret_manager",
   "vault",
+  "teampass",
 ];
 
 function defaultProviderVaultStatus(provider: SecretProvider): SecretProviderConfigStatus {
@@ -253,6 +265,7 @@ function emptyProviderVaultForm(provider: SecretProvider = "local_encrypted"): P
     address: "",
     mountPath: "",
     secretPathPrefix: "",
+    ...EMPTY_TEAMPASS_FORM_FIELDS,
   };
 }
 
@@ -307,6 +320,7 @@ function providerVaultFormFromConfig(config: CompanySecretProviderConfig): Provi
     address: providerConfigValue(config.config, "address"),
     mountPath: providerConfigValue(config.config, "mountPath"),
     secretPathPrefix: providerConfigValue(config.config, "secretPathPrefix"),
+    ...(config.provider === "teampass" ? teamPassFormFieldsFromConfig(config.config) : EMPTY_TEAMPASS_FORM_FIELDS),
   };
 }
 
@@ -695,6 +709,8 @@ function buildProviderVaultConfig(form: ProviderVaultForm): Record<string, unkno
         mountPath: compact(form.mountPath),
         secretPathPrefix: compact(form.secretPathPrefix),
       };
+    case "teampass":
+      return buildTeamPassConfig(form);
     default:
       return {};
   }
@@ -802,6 +818,8 @@ export function Secrets() {
   const [vaultForm, setVaultForm] = useState<ProviderVaultForm>(() => emptyProviderVaultForm());
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [vaultAttempted, setVaultAttempted] = useState(false);
+  const [teamPassMoveConfig, setTeamPassMoveConfig] = useState<CompanySecretProviderConfig | null>(null);
+  const [teamPassBackupConfig, setTeamPassBackupConfig] = useState<CompanySecretProviderConfig | null>(null);
   const [vaultAdvancedOpen, setVaultAdvancedOpen] = useState(false);
   const [vaultDiscovery, setVaultDiscovery] =
     useState<SecretProviderConfigDiscoveryPreviewResult | null>(null);
@@ -1038,6 +1056,7 @@ export function Secrets() {
     vaultForm.provider === "aws_secrets_manager" && !vaultForm.region.trim()
       ? "Enter the AWS region, such as us-east-1."
       : null;
+  const vaultTeamPassError = vaultForm.provider === "teampass" ? teamPassFormError(vaultForm, true) : null;
 
   const unifiedRows = useMemo<UnifiedSecretRow[]>(
     () => [
@@ -2523,6 +2542,8 @@ export function Secrets() {
             onSetDefault={(config) => defaultVaultMutation.mutate(config.id)}
             onHealthCheck={(config) => healthVaultMutation.mutate(config.id)}
             onImportSecrets={openImportFromVault}
+            onMoveLocalSecrets={(config) => setTeamPassMoveConfig(config)}
+            onBackupInstanceKeys={(config) => setTeamPassBackupConfig(config)}
             pendingActionId={pendingVaultActionId}
           />
         </TabsContent>
@@ -2792,6 +2813,19 @@ export function Secrets() {
         </SheetContent>
       </Sheet>
 
+      <TeamPassMoveSecretsDialog
+        config={teamPassMoveConfig}
+        onOpenChange={(open) => {
+          if (!open) setTeamPassMoveConfig(null);
+        }}
+        onMoved={() => invalidateAll()}
+      />
+      <TeamPassBackupKeysDialog
+        config={teamPassBackupConfig}
+        onOpenChange={(open) => {
+          if (!open) setTeamPassBackupConfig(null);
+        }}
+      />
       {selectedCompanyId && (
         <ImportFromVaultDialog
           open={importOpen}
@@ -3267,7 +3301,9 @@ export function Secrets() {
             <DialogDescription>
               {vaultForm.provider === "aws_secrets_manager"
                 ? "Paperclip connects with the AWS role its server runs as. No access keys are stored."
-                : "Only settings are saved here. Credentials stay with Paperclip's server."}
+                : vaultForm.provider === "teampass"
+                  ? "Secrets saved in this vault live in your TeamPass. Paperclip keeps only a reference to each item."
+                  : "Only settings are saved here. Credentials stay with Paperclip's server."}
             </DialogDescription>
           </DialogHeader>
           <form
@@ -3276,7 +3312,7 @@ export function Secrets() {
             onSubmit={(event) => {
               event.preventDefault();
               setVaultAttempted(true);
-              if (saveVaultMutation.isPending || vaultNameError || vaultRegionError) return;
+              if (saveVaultMutation.isPending || vaultNameError || vaultRegionError || vaultTeamPassError) return;
               setVaultError(null);
               saveVaultMutation.mutate();
             }}
@@ -3359,6 +3395,19 @@ export function Secrets() {
                 </button>
                 {vaultAdvancedOpen ? <ProviderVaultFields form={vaultForm} onChange={setVaultForm} /> : null}
               </div>
+            ) : vaultForm.provider === "teampass" && selectedCompanyId ? (
+              <>
+                <TeamPassVaultFields
+                  companyId={selectedCompanyId}
+                  form={vaultForm}
+                  onChange={(patch) => setVaultForm((current) => ({ ...current, ...patch }))}
+                  secrets={secrets}
+                  agents={agentsQuery.data ?? EMPTY_AGENTS}
+                />
+                {vaultAttempted && vaultTeamPassError ? (
+                  <p className="text-xs text-destructive" role="alert">{vaultTeamPassError}</p>
+                ) : null}
+              </>
             ) : (
               <ProviderVaultFields form={vaultForm} onChange={setVaultForm} />
             )}
@@ -3757,6 +3806,8 @@ export function ProviderVaultsTab({
   onSetDefault,
   onHealthCheck,
   onImportSecrets,
+  onMoveLocalSecrets,
+  onBackupInstanceKeys,
   pendingActionId,
   retrying = false,
 }: {
@@ -3777,6 +3828,10 @@ export function ProviderVaultsTab({
   onSetDefault: (config: CompanySecretProviderConfig) => void;
   onHealthCheck: (config: CompanySecretProviderConfig) => void;
   onImportSecrets: (config: CompanySecretProviderConfig) => void;
+  /** TeamPass vaults (fork #89): move Paperclip-encrypted secrets into the vault. */
+  onMoveLocalSecrets?: (config: CompanySecretProviderConfig) => void;
+  /** TeamPass vaults (fork #89): back up the instance keys into the vault. */
+  onBackupInstanceKeys?: (config: CompanySecretProviderConfig) => void;
   pendingActionId: string | null;
 }) {
   const secretCounts = useMemo(() => {
@@ -3874,6 +3929,8 @@ export function ProviderVaultsTab({
             onSetDefault={() => onSetDefault(config)}
             onHealthCheck={() => onHealthCheck(config)}
             onImportSecrets={() => onImportSecrets(config)}
+            onMoveLocalSecrets={onMoveLocalSecrets ? () => onMoveLocalSecrets(config) : undefined}
+            onBackupInstanceKeys={onBackupInstanceKeys ? () => onBackupInstanceKeys(config) : undefined}
           />
         ))}
       </ul>
@@ -3894,6 +3951,8 @@ function ProviderVaultCard({
   onSetDefault,
   onHealthCheck,
   onImportSecrets,
+  onMoveLocalSecrets,
+  onBackupInstanceKeys,
 }: {
   config: CompanySecretProviderConfig;
   providerName: string;
@@ -3908,6 +3967,8 @@ function ProviderVaultCard({
   onSetDefault: () => void;
   onHealthCheck: () => void;
   onImportSecrets: () => void;
+  onMoveLocalSecrets?: () => void;
+  onBackupInstanceKeys?: () => void;
 }) {
   const blockReason = getProviderConfigBlockReason(config);
   const details = config.healthDetails;
@@ -3962,7 +4023,11 @@ function ProviderVaultCard({
             ) : (
               <CheckCircle2 className="h-3.5 w-3.5" aria-hidden />
             )}
-            {config.healthStatus === "warning" ? config.healthMessage ?? "Working, with a warning" : "Working"} · checked{" "}
+            {config.healthStatus === "warning"
+              ? config.healthMessage ?? "Working, with a warning"
+              : config.provider === "teampass" && config.healthMessage
+                ? config.healthMessage
+                : "Working"} · checked{" "}
             {formatRelative(config.healthCheckedAt)}
           </p>
         ) : (
@@ -4000,6 +4065,20 @@ function ProviderVaultCard({
               data-testid={`provider-vault-refresh-secrets-${config.id}`}
             >
               <Cloud className="h-4 w-4" /> Import secrets from it
+            </DropdownMenuItem>
+          ) : null}
+          {config.provider === "teampass" && onMoveLocalSecrets ? (
+            <DropdownMenuItem
+              onSelect={onMoveLocalSecrets}
+              disabled={Boolean(blockReason)}
+              data-testid={`provider-vault-move-local-secrets-${config.id}`}
+            >
+              <Upload className="h-4 w-4" /> Move Paperclip secrets here
+            </DropdownMenuItem>
+          ) : null}
+          {config.provider === "teampass" && onBackupInstanceKeys ? (
+            <DropdownMenuItem onSelect={onBackupInstanceKeys} disabled={Boolean(blockReason)}>
+              <KeyRound className="h-4 w-4" /> Back up instance keys
             </DropdownMenuItem>
           ) : null}
           {config.isDefault || blockReason ? null : (

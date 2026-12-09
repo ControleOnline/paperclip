@@ -105,6 +105,28 @@ export const SANDBOX_CLEANUP_CONSUMER_ID = "environment-sandbox-cleanup";
 // trail marks the read as a same-account idempotency check, not a normal
 // runtime bind.
 export const DEVICE_LOGIN_SECRET_CHECK_CONSUMER_ID = "device-login-secret-check";
+// System consumer id for a vault login read: a TeamPass vault resolves its API
+// key and password secrets under this id (ControleOnline fork #89).
+export const VAULT_CREDENTIAL_CONSUMER_ID = "secret-vault-credential";
+// System consumer id for the read that moves a local secret into a vault.
+export const VAULT_MIGRATION_CONSUMER_ID = "secret-vault-migration";
+
+export interface LocalSecretMoveEntry {
+  secretId: string;
+  name: string;
+  key: string;
+}
+
+export interface LocalSecretMoveReport {
+  dryRun: boolean;
+  providerConfigId: string;
+  vaultName: string;
+  /** Secrets that go (dry run) or were attempted. */
+  planned: LocalSecretMoveEntry[];
+  moved: LocalSecretMoveEntry[];
+  failed: Array<LocalSecretMoveEntry & { reason: string }>;
+  skipped: Array<LocalSecretMoveEntry & { reason: string }>;
+}
 const SENSITIVE_ENV_KEY_RE =
   /(api[-_]?key|access[-_]?token|auth(?:_?token)?|authorization|bearer|secret|passwd|password|credential|jwt|private[-_]?key|cookie|connectionstring)/i;
 const REDACTED_SENTINEL = "***REDACTED***";
@@ -1265,16 +1287,51 @@ export function secretService(db: Db | DbTransaction) {
     return providerConfig;
   }
 
+  // ControleOnline fork (#89): a TeamPass vault logs in with an API key and a
+  // password kept as Paperclip-encrypted secrets of the same company. Only
+  // those bootstrap secrets are readable here, so a vault can never point at
+  // a secret stored in itself.
+  async function resolveVaultCredentialSecret(companyId: string, secretId: string): Promise<string> {
+    const secret = await getById(secretId);
+    if (
+      !secret ||
+      secret.companyId !== companyId ||
+      secret.provider !== "local_encrypted" ||
+      secret.scope !== "company" ||
+      secret.status !== "active"
+    ) {
+      throw unprocessable("Vault credentials must be active Paperclip-encrypted secrets of the same company");
+    }
+    return (
+      await resolveSecretValueInternal(companyId, secretId, "latest", {
+        accessContext: {
+          consumerType: "system",
+          consumerId: VAULT_CREDENTIAL_CONSUMER_ID,
+          actorType: "system",
+          actorId: null,
+        },
+      })
+    ).value;
+  }
+
+  function withVaultCredentialResolver(
+    companyId: string,
+    runtime: SecretProviderVaultRuntimeConfig,
+  ): SecretProviderVaultRuntimeConfig {
+    if (runtime.provider !== "teampass") return runtime;
+    return { ...runtime, resolveCredentialSecret: (secretId) => resolveVaultCredentialSecret(companyId, secretId) };
+  }
+
   function toProviderVaultRuntimeConfig(
     providerConfig: Awaited<ReturnType<typeof getProviderConfigById>> | null,
   ): SecretProviderVaultRuntimeConfig | null {
     if (!providerConfig) return null;
-    return {
+    return withVaultCredentialResolver(providerConfig.companyId, {
       id: providerConfig.id,
       provider: providerConfig.provider as SecretProvider,
       status: providerConfig.status,
       config: providerConfig.config ?? {},
-    };
+    });
   }
 
   async function getSelectableRuntimeProviderConfig(input: {
@@ -1306,12 +1363,12 @@ export function secretService(db: Db | DbTransaction) {
     provider: SecretProvider;
     config: Record<string, unknown>;
   }): SecretProviderVaultRuntimeConfig {
-    return {
+    return withVaultCredentialResolver(input.companyId, {
       id: `discovery-preview-${input.companyId}`,
       provider: input.provider,
       status: "ready",
       config: validateProviderConfigPayload(input.provider, input.config),
-    };
+    });
   }
 
   function providerConfigHealth(input: {
@@ -2685,6 +2742,152 @@ export function secretService(db: Db | DbTransaction) {
       }
       throw error;
     }
+  }
+
+  // ControleOnline fork (#89): move the company's Paperclip-encrypted secrets
+  // into a TeamPass vault. Each value is written to TeamPass as a new version;
+  // the earlier, locally encrypted versions stay in Paperclip as "previous", so
+  // nothing local is destroyed by the move. A dry run only lists the plan.
+  async function moveLocalSecretsToVaultInternal(
+    providerConfigId: string,
+    options: { dryRun: boolean; actor?: { userId?: string | null; agentId?: string | null } },
+  ): Promise<LocalSecretMoveReport> {
+    const providerConfig = await getProviderConfigById(providerConfigId);
+    if (!providerConfig) throw notFound("Provider vault not found");
+    if (providerConfig.provider !== "teampass") {
+      throw unprocessable("Only TeamPass vaults can receive moved secrets");
+    }
+    assertSelectableProviderConfig(providerConfig, providerConfig.companyId, "teampass");
+    const runtime = toProviderVaultRuntimeConfig(providerConfig)!;
+    const config = (providerConfig.config ?? {}) as Record<string, unknown>;
+    const credentialIds = new Set(
+      [config.apiKeySecretId, config.passwordSecretId].filter((value): value is string => typeof value === "string"),
+    );
+    const rows = await db
+      .select()
+      .from(companySecrets)
+      .where(and(
+        eq(companySecrets.companyId, providerConfig.companyId),
+        eq(companySecrets.provider, "local_encrypted"),
+        eq(companySecrets.status, "active"),
+        isNull(companySecrets.deletedAt),
+      ))
+      .orderBy(companySecrets.name);
+    const report: LocalSecretMoveReport = {
+      dryRun: options.dryRun,
+      providerConfigId: providerConfig.id,
+      vaultName: providerConfig.displayName,
+      planned: [],
+      moved: [],
+      failed: [],
+      skipped: [],
+    };
+    for (const secret of rows) {
+      const entry = { secretId: secret.id, name: secret.name, key: secret.key };
+      if (credentialIds.has(secret.id)) {
+        report.skipped.push({ ...entry, reason: "Holds this vault's own TeamPass login, so it stays in Paperclip." });
+        continue;
+      }
+      if (secret.scope !== "company") {
+        report.skipped.push({ ...entry, reason: "Personal and instance secrets stay in Paperclip." });
+        continue;
+      }
+      if (secret.systemPurpose) {
+        report.skipped.push({ ...entry, reason: "Used by Paperclip itself, so it stays in Paperclip." });
+        continue;
+      }
+      if (secret.managedMode !== "paperclip_managed") {
+        report.skipped.push({ ...entry, reason: "Already a reference to another vault." });
+        continue;
+      }
+      report.planned.push(entry);
+    }
+    if (options.dryRun) return report;
+
+    const provider = getSecretProvider("teampass");
+    for (const entry of report.planned) {
+      try {
+        await withAccountHomeSecretMutationLock(undefined, providerConfig.companyId, async () => {
+          const secret = await getById(entry.secretId);
+          if (!secret || secret.provider !== "local_encrypted" || secret.status !== "active") {
+            throw unprocessable("The secret changed before it could move");
+          }
+          const value = (
+            await resolveSecretValueInternal(secret.companyId, secret.id, "latest", {
+              accessContext: {
+                consumerType: "system",
+                consumerId: VAULT_MIGRATION_CONSUMER_ID,
+                actorType: options.actor?.userId ? "user" : "system",
+                actorId: options.actor?.userId ?? null,
+              },
+            })
+          ).value;
+          const nextVersion = secret.latestVersion + 1;
+          const context = {
+            companyId: secret.companyId,
+            secretKey: secret.key,
+            secretName: secret.name,
+            version: nextVersion,
+          };
+          const prepared = await provider.createSecret({ value, providerConfig: runtime, context });
+          try {
+            await db.transaction(async (tx) => {
+              await tx.insert(companySecretVersions).values({
+                secretId: secret.id,
+                version: nextVersion,
+                material: prepared.material,
+                valueSha256: prepared.valueSha256,
+                fingerprintSha256: prepared.fingerprintSha256 ?? prepared.valueSha256,
+                providerVersionRef: prepared.providerVersionRef ?? null,
+                status: "current",
+                createdByAgentId: options.actor?.agentId ?? null,
+                createdByUserId: options.actor?.userId ?? null,
+              });
+              const updated = await tx
+                .update(companySecrets)
+                .set({
+                  provider: "teampass",
+                  providerConfigId: providerConfig.id,
+                  externalRef: prepared.externalRef,
+                  latestVersion: nextVersion,
+                  updatedAt: new Date(),
+                })
+                .where(and(
+                  eq(companySecrets.id, secret.id),
+                  eq(companySecrets.provider, "local_encrypted"),
+                  eq(companySecrets.latestVersion, secret.latestVersion),
+                ))
+                .returning({ id: companySecrets.id });
+              if (updated.length === 0) throw conflict("The secret changed before it could move");
+              await tx
+                .update(companySecretVersions)
+                .set({ status: "previous" })
+                .where(and(
+                  eq(companySecretVersions.secretId, secret.id),
+                  ne(companySecretVersions.version, nextVersion),
+                ));
+            });
+          } catch (error) {
+            await cleanupPreparedProviderWrite({
+              provider,
+              prepared,
+              providerConfig: runtime,
+              context,
+              mode: "archive",
+              operation: "move_to_vault.rollback",
+            });
+            throw error;
+          }
+        });
+        report.moved.push(entry);
+      } catch (error) {
+        report.failed.push({
+          ...entry,
+          reason: error instanceof Error ? error.message : "The secret could not be moved.",
+        });
+      }
+    }
+    return report;
   }
 
   // The body of `update:` below, unchanged. Extracted to a named function so
@@ -4779,6 +4982,14 @@ export function secretService(db: Db | DbTransaction) {
     // company for the lock; `rotateUnlocked` re-reads the secret under the
     // lock, so a rotation that lost a race between the pre-check and the lock
     // still sees current state, not the pre-check's stale read.
+    /** Vault settings plus its credential reader, for TeamPass vault work (fork #89). */
+    getProviderVaultRuntimeConfig: async (id: string) => toProviderVaultRuntimeConfig(await getProviderConfigById(id)),
+
+    moveLocalSecretsToVault: (
+      providerConfigId: string,
+      options: { dryRun: boolean; actor?: { userId?: string | null; agentId?: string | null } },
+    ) => moveLocalSecretsToVaultInternal(providerConfigId, options),
+
     rotate: async (
       secretId: string,
       input: {

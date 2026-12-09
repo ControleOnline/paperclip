@@ -147,6 +147,27 @@ export interface SecretProviderConfigDiscoveryPreviewInput {
   pageSize?: number;
 }
 
+export interface LocalSecretMoveEntry {
+  secretId: string;
+  name: string;
+  key: string;
+}
+
+export interface LocalSecretMoveReport {
+  dryRun: boolean;
+  providerConfigId: string;
+  vaultName: string;
+  planned: LocalSecretMoveEntry[];
+  moved: LocalSecretMoveEntry[];
+  failed: Array<LocalSecretMoveEntry & { reason: string }>;
+  skipped: Array<LocalSecretMoveEntry & { reason: string }>;
+}
+
+export interface InstanceKeyBackupResult {
+  saved: Array<{ key: string; itemId: number; label: string }>;
+  failed: Array<{ key: string; reason: string }>;
+}
+
 export const secretsApi = {
   list: (companyId: string) => api.get<CompanySecret[]>(`/companies/${companyId}/secrets`),
   providers: (companyId: string) =>
@@ -175,6 +196,10 @@ export const secretsApi = {
     api.post<CompanySecretProviderConfig>(`/secret-provider-configs/${id}/default`, {}),
   checkProviderConfigHealth: (id: string) =>
     api.post<SecretProviderConfigHealthResponse>(`/secret-provider-configs/${id}/health`, {}),
+  moveLocalSecretsToVault: (id: string, dryRun: boolean) =>
+    api.post<LocalSecretMoveReport>(`/secret-provider-configs/${id}/move-local-secrets`, { dryRun }),
+  backupInstanceKeys: (id: string) =>
+    api.post<InstanceKeyBackupResult>(`/secret-provider-configs/${id}/backup-instance-keys`, {}),
   create: (companyId: string, data: CreateSecretInput) =>
     api.post<CompanySecret>(`/companies/${companyId}/secrets`, data),
   update: (id: string, data: UpdateSecretInput) =>

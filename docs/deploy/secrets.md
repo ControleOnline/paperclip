@@ -295,6 +295,12 @@ task role), `AWS_PROFILE` / SSO / shared config for local runs, an orchestrator
 secret store that boots the server, or short-lived shell credentials for local
 development. Do not paste long-lived API keys into the vault config.
 
+TeamPass vaults are the one exception to where the login lives: TeamPass has no
+workload identity, so its API key and service user password are kept as two
+Paperclip-encrypted company secrets and the vault config only names them
+(`apiKeySecretId`, `passwordSecretId`). Those two secrets cannot be moved into
+the TeamPass vault they unlock.
+
 ### Vault Status
 
 Each vault carries a status that drives what the runtime can do with it:
@@ -372,6 +378,47 @@ metadata so the company is ready to flip them on when the provider modules
 ship. Vault `address` values must be origin-only `http(s)://host[:port]` URLs;
 addresses with embedded credentials, paths, query strings, or fragments are
 rejected.
+
+**TeamPass vaults** keep secret values in a company's own TeamPass 3 server
+(REST API with JWT). Each company adds its own TeamPass vault from
+Settings > Secrets > Vaults > Add vault > TeamPass and fills in:
+
+- **TeamPass address**: the URL TeamPass is opened at (`/api/index.php` is
+  added by Paperclip).
+- **Service user**: a TeamPass user with API access and rights to create,
+  update and delete items in the chosen folder.
+- **API key** and **Service user password**: two Paperclip-encrypted secrets of
+  the same company. They are the only TeamPass credentials that stay in
+  Paperclip; the vault config stores only which secrets hold them.
+- **Folder for this company's secrets**: picked from the folders the service
+  user can see (Load folders).
+- **Keep values in memory for**: the cache TTL in seconds (0 reads TeamPass on
+  every use).
+- **Keep TeamPass up to date** and **Upgrade tasks go to**: see below.
+
+Writing a secret creates a TeamPass item (label = secret name, folder = the
+vault's folder, password = value, description = origin); a rotation updates
+that item. Paperclip stores only the item id. Values are read through the API
+at runtime and cached in memory for the TTL; when TeamPass is unreachable and
+the cache entry has expired the read fails closed. Values TeamPass would
+HTML-escape are stored base64-encoded (the item description says so).
+
+The vault's menu adds two actions:
+
+- **Move Paperclip secrets here** lists, then moves, the company's
+  Paperclip-encrypted secrets into TeamPass. Each value becomes a new version
+  backed by a TeamPass item; the earlier local versions stay in Paperclip as
+  previous versions. The vault's own login secrets, personal secrets and
+  Paperclip's system secrets stay in Paperclip.
+- **Back up instance keys** (instance admins) writes the secrets master key and
+  the decision signing key as new, dated items in the vault's folder.
+
+With **Keep TeamPass up to date** on, the server compares the installed
+TeamPass version (read from its login page) with the newest stable release of
+`nilsteampassnet/TeamPass` every six hours. A newer release opens one task per
+vault and version, never twice, assigned to the chosen agent (the DevOps agent
+when empty), with upgrade steps and the changelog. The vault's status line
+shows the installed version and whether an upgrade is available.
 
 ### Remote Import From AWS Vaults
 

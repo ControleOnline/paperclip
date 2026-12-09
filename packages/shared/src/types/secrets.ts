@@ -160,11 +160,38 @@ export interface VaultProviderConfig {
   secretPathPrefix?: string | null;
 }
 
+/**
+ * TeamPass vault (ControleOnline fork #89). Each company points at its own
+ * TeamPass. The API key and the service user's password never live here: the
+ * config only names the Paperclip-encrypted secrets that hold them.
+ */
+export interface TeamPassProviderConfig {
+  /** TeamPass base URL, e.g. https://pass.example.com (the API lives under /api/index.php). */
+  url: string;
+  /** TeamPass service user login used for API access. */
+  login: string;
+  /** Paperclip-encrypted secret holding the TeamPass API key. */
+  apiKeySecretId: string;
+  /** Paperclip-encrypted secret holding the service user's password. */
+  passwordSecretId: string;
+  /** TeamPass folder that receives this company's secrets. */
+  folderId?: number | null;
+  /** Folder path shown in the panel; informational. */
+  folderLabel?: string | null;
+  /** In-memory cache for resolved values, in seconds (0 disables it). */
+  cacheTtlSeconds?: number;
+  /** Open a task when a newer stable TeamPass release exists. */
+  versionCheckEnabled?: boolean;
+  /** Agent that receives the upgrade task; empty picks the DevOps agent. */
+  versionCheckAgentId?: string | null;
+}
+
 export type SecretProviderConfigPayload =
   | LocalEncryptedProviderConfig
   | AwsSecretsManagerProviderConfig
   | GcpSecretManagerProviderConfig
-  | VaultProviderConfig;
+  | VaultProviderConfig
+  | TeamPassProviderConfig;
 
 export interface SecretProviderConfigHealthDetails {
   code: string;
