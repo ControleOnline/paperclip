@@ -1,6 +1,7 @@
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
-import { heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";
+import { existsSync } from "node:fs";
+import { executionWorkspaces, heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { readGitCacheExpiration } from "../git-workspace-restoration.js";
 import type { ExecutionWorkspace, InstanceSettings, IssueExecutionWorkspaceSettings, ProjectExecutionWorkspacePolicy } from "@paperclipai/shared";
@@ -102,6 +103,21 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+/**
+ * A local isolated execution workspace is stale when it is still open but its
+ * directory is gone from this host.
+ */
+export function isStaleLocalIsolatedWorkspace(
+  workspace: Pick<ExecutionWorkspace, "status" | "mode" | "providerType" | "cwd"> | null | undefined,
+  pathExists: (path: string) => boolean = existsSync,
+): boolean {
+  if (!workspace) return false;
+  if (workspace.status === "archived" || workspace.status === "cleanup_failed") return false;
+  if (workspace.mode !== "isolated_workspace" || workspace.providerType !== "local_fs") return false;
+  const cwd = readNonEmptyString(workspace.cwd);
+  return cwd !== null && !pathExists(cwd);
+}
+
 export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnvironmentSelectionInput) {
   const { run, agent } = input;
   const { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace, hasSelectedWorkspaceSource, taskWorkspaceIntent, responsibleUserId } = input.task;
@@ -171,6 +187,23 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       workspaceValidation: { reason: retainedDirectory ? "isolated_task_directory_binding_mismatch"
         : retainedWorkspace.mode === "reuse_issue_workspace" ? "retry_workspace_binding_mismatch" : "stopped_native_workspace_binding_mismatch", issueId },
     });
+  }
+  // A local isolated workspace whose directory no longer exists (a removed
+  // attempt folder) can never run again: reusing it fails every dispatch with
+  // workspace_validation_failed and strands the issue. Archive it so the
+  // normal path provisions a fresh workspace from the project workspace. Exact
+  // Retry/native bindings keep their own validation above.
+  if (!controllerOnly && !retainedWorkspace && !persistedNativeExecutionInput
+      && isStaleLocalIsolatedWorkspace(existingExecutionWorkspace)) {
+    const staleWorkspace = existingExecutionWorkspace!;
+    const closedAt = new Date();
+    await db.update(executionWorkspaces)
+      .set({ status: "archived", closedAt, cleanupReason: "missing_cwd", updatedAt: closedAt })
+      .where(and(eq(executionWorkspaces.id, staleWorkspace.id), eq(executionWorkspaces.companyId, agent.companyId),
+        eq(executionWorkspaces.status, staleWorkspace.status)));
+    logger.warn({ runId: run.id, issueId, executionWorkspaceId: staleWorkspace.id, cwd: staleWorkspace.cwd },
+      "archived stale isolated execution workspace whose cwd no longer exists");
+    existingExecutionWorkspace = { ...staleWorkspace, status: "archived", closedAt, cleanupReason: "missing_cwd" };
   }
   const nativeRecoveryExecutionWorkspaceId =
     resolveNativeRecoveryExecutionWorkspaceBinding({
