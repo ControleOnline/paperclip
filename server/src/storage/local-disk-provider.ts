@@ -37,6 +37,27 @@ async function statOrNull(filePath: string) {
   }
 }
 
+const LIST_PAGE_SIZE = 500;
+const TEMP_FILE_PATTERN = /\.tmp-\d+-[a-z0-9]+$/;
+
+async function walkFiles(root: string, dir: string, out: string[]): Promise<void> {
+  let entries: import("node:fs").Dirent[];
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return;
+    throw error;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) await walkFiles(root, full, out);
+    else if (entry.isFile() && !TEMP_FILE_PATTERN.test(entry.name)) {
+      out.push(path.relative(root, full).split(path.sep).join("/"));
+    }
+  }
+}
+
 export function createLocalDiskStorageProvider(baseDir: string): StorageProvider {
   const root = path.resolve(baseDir);
 
@@ -95,6 +116,20 @@ export function createLocalDiskStorageProvider(baseDir: string): StorageProvider
         const code = (error as NodeJS.ErrnoException | null)?.code;
         if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
       }
+    },
+
+    async listObjects(input) {
+      const keys: string[] = [];
+      await walkFiles(root, root, keys);
+      keys.sort();
+      const after = input.continuationToken;
+      const page = keys
+        .filter((key) => key.startsWith(input.prefix) && (after === undefined || key > after))
+        .slice(0, LIST_PAGE_SIZE);
+      return {
+        keys: page,
+        ...(page.length === LIST_PAGE_SIZE ? { continuationToken: page[page.length - 1] } : {}),
+      };
     },
   };
 }

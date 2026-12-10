@@ -28,6 +28,14 @@ export function storageCheck(config: PaperclipConfig, configPath?: string): Chec
     }
   }
 
+  if (config.storage.provider === "database") {
+    return {
+      name: "Storage",
+      status: "pass",
+      message: "Files are stored in the Paperclip database (covered by database backups)",
+    };
+  }
+
   const bucket = config.storage.s3.bucket.trim();
   const region = config.storage.s3.region.trim();
   if (!bucket || !region) {
