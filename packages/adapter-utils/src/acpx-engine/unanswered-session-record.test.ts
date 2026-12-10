@@ -135,3 +135,38 @@ describe("a saved ACPX record whose provider session never answered", () => {
     }
   });
 });
+
+describe("a saved record whose only agent message is a provider retry notice", () => {
+  type Saved = Record<string, unknown> & { acpx?: Record<string, unknown> };
+  const memoryStore = (record: Saved) => {
+    let current: Saved | undefined = record;
+    return {
+      store: {
+        load: async () => current,
+        save: async (next: Saved) => { current = next; },
+      } as unknown as Parameters<typeof resetUnansweredSessionRecord>[0],
+      current: () => current,
+    };
+  };
+  const notice = "[Retry 1/10] {\"error\":{\"code\":503,\"status\":\"Service Unavailable\"}}. Retrying in 4s...";
+
+  it("is reset like a record with no reply", async () => {
+    const { store, current } = memoryStore({
+      messages: [{ User: { content: [] } }, { Agent: { content: [{ Thinking: { text: notice } }] } }],
+      acpx: { session_origin: "new" },
+    });
+    expect(await resetUnansweredSessionRecord(store, "key")).toBe(true);
+    expect(current()?.acpx).toMatchObject({ session_origin: "new", reset_on_next_ensure: true });
+  });
+
+  it("is kept when the agent also replied", async () => {
+    for (const content of [
+      [{ Thinking: { text: notice } }, { Text: "done" }],
+      [{ Thinking: { text: "Planning the change" } }],
+    ]) {
+      const { store, current } = memoryStore({ messages: [{ Agent: { content } }], acpx: {} });
+      expect(await resetUnansweredSessionRecord(store, "key")).toBe(false);
+      expect(current()?.acpx).toEqual({});
+    }
+  });
+});
