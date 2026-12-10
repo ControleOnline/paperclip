@@ -194,7 +194,7 @@ export function createTeamPassClient(credentials: TeamPassCredentials, fetchImpl
       result = await send(operation, method, path, { ...options, token });
     }
     if (result.status === 204) return null;
-    if (result.status !== 200) {
+    if (result.status < 200 || result.status >= 300) {
       const raw = safeErrorText(result.body);
       throw teamPassError(statusToCode(result.status), operation, `TeamPass ${operation} failed (HTTP ${result.status}).`, {
         rawMessage: raw,
