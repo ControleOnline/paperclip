@@ -2,11 +2,29 @@ import type { AcpSessionStore } from "acpx/runtime";
 
 type SavedRecord = NonNullable<Awaited<ReturnType<AcpSessionStore["load"]>>>;
 
+// Gemini streams its own retry notices ("[Retry 1/10] {...503...}") as thought
+// chunks while the provider refuses the request. They are not a reply: the
+// turn still dies without the CLI storing the conversation.
+const RETRY_NOTICE = /^\s*\[Retry \d+\/\d+\]/;
+
+function isRetryNotice(block: unknown): boolean {
+  if (typeof block !== "object" || block === null) return false;
+  const thinking = (block as { Thinking?: unknown }).Thinking;
+  if (typeof thinking !== "object" || thinking === null) return false;
+  const text = (thinking as { text?: unknown }).text;
+  return typeof text === "string" && RETRY_NOTICE.test(text);
+}
+
+function isAgentReply(message: unknown): boolean {
+  if (typeof message !== "object" || message === null || !("Agent" in message)) return false;
+  const content = (message as { Agent?: { content?: unknown } }).Agent?.content;
+  if (!Array.isArray(content) || content.length === 0) return true;
+  return !content.every(isRetryNotice);
+}
+
 function hasAgentMessage(record: SavedRecord): boolean {
   const messages = (record as { messages?: unknown }).messages;
-  return Array.isArray(messages) && messages.some(
-    (message) => typeof message === "object" && message !== null && "Agent" in message,
-  );
+  return Array.isArray(messages) && messages.some(isAgentReply);
 }
 
 /**
@@ -18,7 +36,8 @@ function hasAgentMessage(record: SavedRecord): boolean {
  * ACPX's same-session policy turns that into SESSION_RESUME_REQUIRED on every
  * following run. Mark such a record so ACPX opens a new provider session on the
  * next ensure. A record with any agent message is left unchanged, so a real
- * conversation is never dropped.
+ * conversation is never dropped; an agent message made only of the provider's
+ * own retry notices does not count as a reply.
  *
  * Returns true when the record was marked for reset.
  */
