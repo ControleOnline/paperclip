@@ -1545,9 +1545,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const failedRun = failedRunWrite.run;
     const settleAgent = () => finalizeAgentStatus(agent.id, "failed", message, {
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
+      // #95: a workspace validation failure belongs to that issue's workspace;
+      // the agent stays idle so its other issues keep running.
       keepIdleOnFailure:
         Boolean(nonRetryablePreflightFailureCode(err)) ||
-        isWorkspaceSyncConflictFailure(thrownMessage),
+        isWorkspaceSyncConflictFailure(thrownMessage) ||
+        workspaceValidationFailure !== null,
     });
     await setWakeupStatus(run.wakeupRequestId, "failed", {
       finishedAt: new Date(),
@@ -2048,7 +2051,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost,
+        // #95: a workspace validation failure is scoped to the issue's
+        // workspace, not the agent's health.
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost ||
+          workspaceValidationSetupFailure !== null,
       }).catch(() => undefined);
     }
   }
