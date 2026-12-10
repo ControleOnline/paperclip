@@ -50,6 +50,14 @@ export interface TrelloConnectorConfig {
   importBody: ImportBody;
   maxImportedComments: number;
   routingRules: RoutingRuleConfig[];
+  /**
+   * Labels act like lists (#131): a label rule (or a pc:agent label) that picks
+   * the agent assigns the task, makes it todo (reopening a finished round) and
+   * wakes the agent. Removing or switching the label hands the task to the
+   * agent the remaining rules pick. Off by default: boards that route by list
+   * keep their flow.
+   */
+  labelsWake: boolean;
   defaultAgentId: string | null;
   triageAgentId: string | null;
   deliveryAgent: string | null;
@@ -199,6 +207,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     importBody: pick(input.importBody, ["pointer", "full"] as const, "pointer"),
     maxImportedComments: num(input.maxImportedComments, 20, 0, 100),
     routingRules,
+    labelsWake: bool(routingRaw.labelsWake, false),
     defaultAgentId: optStr(routingRaw.defaultAgentId),
     triageAgentId: optStr(routingRaw.triageAgentId),
     deliveryAgent: deliveryAgent(routingRaw),

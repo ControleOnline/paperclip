@@ -35,6 +35,12 @@ const FINISHED = new Set(["done", "in_review"]);
 const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
 const WAKEABLE = new Set(["todo", "in_progress"]);
 const RULE_ROUTES = new Set(["label", "list", "member"]);
+// Statuses a label route activates to todo; a finished round is reopened (#131).
+const LABEL_ACTIVATES = new Set(["backlog", "blocked"]);
+
+function labelsKey(card: ExternalCard): string {
+  return [...card.labels].sort().join(",");
+}
 const INACTIVE_LINKS = new Set(["paused", "unlinked"]);
 
 export function hash(value: string): string {
@@ -57,6 +63,9 @@ export class SyncEngine {
   private issueCache = new Map<string, Issue>();
   /** Links reopened during the current inbound pass. */
   private reopenedLinks = new Set<string>();
+  // Links inside an updateLinked pass, and those already woken in it (#131).
+  private passLinks = new Set<string>();
+  private wokenInPass = new Set<string>();
 
   private constructor(private readonly deps: EngineDeps) {
     this.instanceId = connectorInstanceId(deps.companyId, deps.config);
@@ -312,8 +321,14 @@ export class SyncEngine {
   async applyCard(card: ExternalCard, comments: ExternalComment[]): Promise<ApplyOutcome> {
     const link = await this.links.get(card.cardId);
     if (link) return this.updateLinked(link, card, comments);
-    if (!this.isOpenList(card)) return "skipped";
+    if (!this.isOpenList(card) && !(await this.labelOpens(card))) return "skipped";
     return this.importCard(card);
+  }
+
+  /** #131: a card a label rule routes opens a task, like one in an open list. */
+  private async labelOpens(card: ExternalCard): Promise<boolean> {
+    if (!this.deps.config.labelsWake || card.closed) return false;
+    return resolveRoute(card, this.deps.config, await this.agentList()).ruleKind === "label";
   }
 
   private async findExistingIssue(card: ExternalCard): Promise<Issue | null> {
@@ -378,7 +393,7 @@ export class SyncEngine {
       status: "healthy",
       statusBeforePause: null,
       statusDetail: null,
-      routing: { ruleKind: route.ruleKind, agentId: route.agentId },
+      routing: { ruleKind: route.ruleKind, agentId: route.agentId, labels: labelsKey(card) },
       importedCommentIds: comments.map((c) => c.externalCommentId),
       outboundKeys: [],
       transitions: [{ at: now, from: "healthy", to: "healthy", cause: existing ? "dedupe_linked_existing_issue" : "import" }],
@@ -416,6 +431,8 @@ export class SyncEngine {
 
   private async wake(link: CardLink, issue: Issue, reason: string): Promise<void> {
     if (!issue.assigneeAgentId || !WAKEABLE.has(issue.status)) return;
+    // One wake per sync pass of a link, whatever moved (label, list, comment).
+    if (this.wokenInPass.has(link.id)) return;
     const now = this.deps.now().getTime();
     if (link.lastWakeAt && now - new Date(link.lastWakeAt).getTime() < this.deps.config.wakeDebounceSeconds * 1000) return;
     try {
@@ -425,12 +442,23 @@ export class SyncEngine {
         idempotencyKey: `trello:${link.id}:${reason}:${link.lastInboundAt ?? ""}`,
       });
       link.lastWakeAt = new Date(now).toISOString();
+      if (this.passLinks.has(link.id)) this.wokenInPass.add(link.id);
     } catch (error) {
       this.warn(`wake ${link.cardKey} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
   async updateLinked(link: CardLink, card: ExternalCard, comments: ExternalComment[]): Promise<ApplyOutcome> {
+    this.passLinks.add(link.id);
+    try {
+      return await this.updateLinkedPass(link, card, comments);
+    } finally {
+      this.passLinks.delete(link.id);
+      this.wokenInPass.delete(link.id);
+    }
+  }
+
+  private async updateLinkedPass(link: CardLink, card: ExternalCard, comments: ExternalComment[]): Promise<ApplyOutcome> {
     if (INACTIVE_LINKS.has(link.status)) return "skipped";
     let issue = await this.issue(link.issueId);
     if (!issue) {
@@ -443,6 +471,7 @@ export class SyncEngine {
     issue = (await this.issue(link.issueId)) ?? issue;
     issue = await this.syncExternalUrl(issue, card.url);
     issue = await this.syncFields(link, issue, card);
+    issue = await this.syncLabels(link, issue, card);
     issue = await this.syncList(link, issue, card, fresh);
     if (!this.reopenedLinks.delete(link.id)) issue = await this.reactToComments(link, issue, card, fresh);
     link.lastInboundAt = now;
@@ -546,7 +575,7 @@ export class SyncEngine {
     if (issue.assigneeAgentId !== link.routing.agentId && !isAgentUnavailable(agents, issue.assigneeAgentId)) return patch;
     patch.assigneeAgentId = delivery;
     patch.reviewerAgentId = await this.reviewerFor(delivery);
-    link.routing = { ruleKind: "default_route", agentId: delivery };
+    link.routing = { ...link.routing, ruleKind: "default_route", agentId: delivery };
     return patch;
   }
 
@@ -555,10 +584,53 @@ export class SyncEngine {
     const route = resolveRoute(card, this.deps.config, await this.agentList());
     route.warnings.forEach((w) => this.warn(`${link.cardKey}: ${w}`));
     if (route.agentId && RULE_ROUTES.has(route.ruleKind)) {
-      link.routing = { ruleKind: route.ruleKind, agentId: route.agentId };
+      link.routing = { ...link.routing, ruleKind: route.ruleKind, agentId: route.agentId };
       return route.agentId;
     }
     return current ?? link.routing.agentId;
+  }
+
+  /**
+   * #131: a label added, removed, or switched routes like a list move. A label
+   * route assigns the task to the label's agent, activates it (backlog/blocked
+   * to todo, a finished round reopened) and wakes the agent. A route that
+   * replaces a removed label only reassigns, and wakes the new agent when the
+   * task is already open. A task in progress keeps its agent.
+   */
+  private async syncLabels(link: CardLink, issue: Issue, card: ExternalCard): Promise<Issue> {
+    if (!this.deps.config.labelsWake) return issue;
+    const key = labelsKey(card);
+    const seen = link.routing.labels;
+    link.routing.labels = key;
+    // A link from before #131 records its labels first; that is no move.
+    if (seen === undefined || seen === key) return issue;
+    const route = resolveRoute(card, this.deps.config, await this.agentList());
+    route.warnings.forEach((w) => this.warn(`${link.cardKey}: ${w}`));
+    if (!route.agentId || (route.ruleKind !== "label" && link.routing.ruleKind !== "label")) return issue;
+    if (route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind) return issue;
+    const agentId = route.agentId;
+    const name = (await this.agentList()).find((a) => a.id === agentId)?.name ?? agentId;
+    if (issue.status === "in_progress" && issue.assigneeAgentId !== agentId) {
+      await this.comment(issue.id, `Trello routing (${route.ruleKind}) now points to ${name}. The current owner should hand off this issue.`);
+      return issue;
+    }
+    link.routing = { ruleKind: route.ruleKind, agentId, labels: key };
+    let updated = issue;
+    if (issue.assigneeAgentId !== agentId) {
+      updated = await this.updateIssue(issue.id, { assigneeAgentId: agentId, reviewerAgentId: await this.reviewerFor(agentId) });
+      await this.comment(issue.id, `Trello ${link.cardKey} labels (${route.ruleKind}) route this issue to ${name}.`);
+    }
+    if (route.ruleKind !== "label") {
+      await this.wake(link, updated, "trello_label_routed");
+      return updated;
+    }
+    if (FINISHED.has(updated.status)) return this.reopen(link, updated, card, [], `Trello ${link.cardKey} labels route it to ${name}`);
+    if (LABEL_ACTIVATES.has(updated.status)) {
+      updated = await this.updateIssue(updated.id, { status: "todo" });
+      link.baseSnapshot.paperclipStatus = "todo";
+    }
+    await this.wake(link, updated, "trello_label_routed");
+    return updated;
   }
 
   private async reopen(link: CardLink, issue: Issue, card: ExternalCard, fresh: ExternalComment[], move: string): Promise<Issue> {

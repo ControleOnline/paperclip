@@ -69,6 +69,13 @@ export interface JiraConnectorConfig {
   /** Jira statuses (name or ID) that reopen a task already done or in review. Normalized. */
   reopenStatuses: string[];
   routingRules: RoutingRuleConfig[];
+  /**
+   * Labels act like statuses (#131): a label rule that picks the agent assigns
+   * the task, makes it todo (reopening a finished round) and wakes the agent.
+   * Removing or switching the label hands the task to the agent the remaining
+   * rules pick. Off by default: boards that route by status keep their flow.
+   */
+  labelsWake: boolean;
   defaultAgentId: string | null;
   triageAgentId: string | null;
   /** Agent (name, URL key, or ID) that receives imported tasks no rule routes elsewhere. */
@@ -234,6 +241,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     openStatuses: statuses.open,
     reopenStatuses: statuses.reopen,
     routingRules,
+    labelsWake: bool(routingRaw.labelsWake, false),
     defaultAgentId: optStr(routingRaw.defaultAgentId),
     triageAgentId: optStr(routingRaw.triageAgentId),
     deliveryAgent: deliveryAgent(routingRaw),

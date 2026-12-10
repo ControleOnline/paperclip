@@ -28,6 +28,10 @@ const FINISHED = new Set(["done", "in_review"]);
 const WAKEABLE = new Set(["todo", "in_progress"]);
 const NOT_STARTED = new Set(["backlog", "todo"]);
 const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
+// Routes a label picked (#131).
+const LABEL_ROUTES = new Set(["label"]);
+// Statuses a label route activates to todo; a finished round is reopened.
+const LABEL_ACTIVATES = new Set(["backlog", "blocked"]);
 
 function reviewerIds(issue: Issue): string[] {
   return (issue.executionPolicy?.stages ?? [])
@@ -56,6 +60,9 @@ export class SyncEngine {
   private issueCache = new Map<string, Issue>();
   /** Links reopened during the current inbound pass. */
   private reopenedLinks = new Set<string>();
+  // Links inside an updateLinked pass, and those already woken in it (#131).
+  private passLinks = new Set<string>();
+  private wokenInPass = new Set<string>();
 
   private constructor(private readonly deps: EngineDeps) {
     this.instanceId = connectorInstanceId(deps.companyId, deps.config);
@@ -331,8 +338,9 @@ export class SyncEngine {
     const task = this.normalize(raw);
     const link = await this.links.get(task.externalId);
     if (link) return this.updateLinked(link, task);
-    // Only a status that opens a task creates one.
-    if (!fromCandidates || task.state.category !== "active") return "skipped";
+    // Only a status that opens a task creates one, or a label rule (#131).
+    if (!fromCandidates) return "skipped";
+    if (task.state.category !== "active" && !(await this.labelOpens(task))) return "skipped";
     if (this.deps.config.syncMode === "observer") return "skipped";
     return this.importTask(task);
   }
@@ -350,8 +358,16 @@ export class SyncEngine {
     return found[0] ?? null;
   }
 
-  private initialStatus(task: ExternalTask): Issue["status"] {
-    return task.state.category === "active" && this.deps.config.runMode === "symphony_compatible" ? "todo" : "backlog";
+  /** #131: a task a label rule routes opens like one in an open status. */
+  private async labelOpens(task: ExternalTask): Promise<boolean> {
+    if (!this.deps.config.labelsWake || task.state.category === "terminal") return false;
+    return LABEL_ROUTES.has(resolveRoute(task, this.deps.config, await this.agentList()).ruleKind);
+  }
+
+  private initialStatus(task: ExternalTask, route?: RoutingDecision): Issue["status"] {
+    if (this.deps.config.runMode !== "symphony_compatible") return "backlog";
+    if (task.state.category === "active") return "todo";
+    return this.deps.config.labelsWake && route && LABEL_ROUTES.has(route.ruleKind) && task.state.category !== "terminal" ? "todo" : "backlog";
   }
 
   /**
@@ -430,7 +446,7 @@ export class SyncEngine {
       goalId: this.deps.config.goalId ?? undefined,
       title: renderTitle(task),
       description,
-      status: this.initialStatus(task),
+      status: this.initialStatus(task, route),
       priority: toPaperclipPriority(task.priority),
       assigneeAgentId: route.agentId,
       reviewerAgentId: await this.reviewerFor(route.agentId),
@@ -492,7 +508,7 @@ export class SyncEngine {
     }
     transitionLink(link, "healthy", "first_sync_ok", now);
     await this.links.save(link);
-    if (task.state.category === "active") await this.wake(link, issue, "jira_task_imported");
+    if (task.state.category === "active" || (this.deps.config.labelsWake && LABEL_ROUTES.has(route.ruleKind))) await this.wake(link, issue, "jira_task_imported");
     await this.deps.ctx.activity.log({
       companyId: this.deps.companyId,
       message: `Imported Jira ${task.externalKey} as ${issueLabel(issue)}`,
@@ -521,6 +537,8 @@ export class SyncEngine {
 
   private async wake(link: TaskLink, issue: Issue, reason: string): Promise<void> {
     if (this.deps.config.runMode !== "symphony_compatible" || !issue.assigneeAgentId || !WAKEABLE.has(issue.status)) return;
+    // One wake per sync pass of a link, whatever moved (label, status, comment).
+    if (this.wokenInPass.has(link.id)) return;
     const now = this.deps.now().getTime();
     if (link.lastWakeAt && now - new Date(link.lastWakeAt).getTime() < this.deps.config.wakeDebounceSeconds * 1000) return;
     try {
@@ -530,12 +548,23 @@ export class SyncEngine {
         idempotencyKey: `jira:${link.id}:${reason}:${link.lastExternalRevision ?? ""}`,
       });
       link.lastWakeAt = new Date(now).toISOString();
+      if (this.passLinks.has(link.id)) this.wokenInPass.add(link.id);
     } catch (error) {
       this.health.warnings.push(`wake ${link.externalKey} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
   async updateLinked(link: TaskLink, task: ExternalTask): Promise<ApplyOutcome> {
+    this.passLinks.add(link.id);
+    try {
+      return await this.updateLinkedPass(link, task);
+    } finally {
+      this.passLinks.delete(link.id);
+      this.wokenInPass.delete(link.id);
+    }
+  }
+
+  private async updateLinkedPass(link: TaskLink, task: ExternalTask): Promise<ApplyOutcome> {
     if (link.status === "paused" || link.status === "unlinked") return "skipped";
     if (!inboundAllowed(this.deps.config)) return "skipped";
     let issue = await this.issue(link.issueId);
@@ -631,12 +660,48 @@ export class SyncEngine {
     if (route.fingerprint === link.routing.fingerprint || !route.agentId) return issue;
     link.routing.fingerprint = route.fingerprint;
     for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
-    if (route.ruleKind === "default_route" || route.ruleKind === "triage_fallback") return issue;
+    // #131: a label added, removed, or switched routes like a status move.
+    const labelDriven = this.deps.config.labelsWake && (LABEL_ROUTES.has(route.ruleKind) || LABEL_ROUTES.has(link.routing.ruleKind));
+    if (!labelDriven && (route.ruleKind === "default_route" || route.ruleKind === "triage_fallback")) return issue;
     // #92: the same decision as before is not a new routing. A change that
     // leaves the rule's agent as it was (another label, an assignee, a field)
     // keeps whoever Paperclip assigned since (verdict, escalation, hand-off).
     if (route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind) return issue;
+    if (labelDriven) return this.applyLabelRoute(link, issue, task, route);
     return this.applyAssignment(link, issue, route);
+  }
+
+  /**
+   * #131: a label route assigns the task to the label's agent, activates it
+   * (backlog/blocked to todo, a finished round reopened) and wakes the agent.
+   * A route that replaces a removed label only reassigns, and wakes the new
+   * agent when the task is already open. A task in progress keeps its agent.
+   */
+  private async applyLabelRoute(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): Promise<Issue> {
+    const agentId = route.agentId!;
+    const activate = this.deps.config.runMode === "symphony_compatible" && LABEL_ROUTES.has(route.ruleKind);
+    const name = (await this.agentList()).find((a) => a.id === agentId)?.name ?? agentId;
+    if (issue.status === "in_progress" && issue.assigneeAgentId !== agentId) {
+      await this.comment(issue.id, `Jira routing (${route.ruleKind}) now points to ${name}. The current owner should hand off this issue.`);
+      return issue;
+    }
+    link.routing = { ruleKind: route.ruleKind, agentId, fingerprint: link.routing.fingerprint };
+    let updated = issue;
+    if (issue.assigneeAgentId !== agentId) {
+      updated = await this.updateIssue(issue.id, { assigneeAgentId: agentId, reviewerAgentId: await this.reviewerFor(agentId) });
+      await this.comment(issue.id, `Jira ${link.externalKey} labels (${route.ruleKind}) route this issue to ${name}.`);
+    }
+    if (!activate) {
+      await this.wake(link, updated, "jira_label_routed");
+      return updated;
+    }
+    if (FINISHED.has(updated.status)) return this.reopen(link, updated, task, [], `Jira ${link.externalKey} labels route it to ${name}`);
+    if (LABEL_ACTIVATES.has(updated.status)) {
+      updated = await this.updateIssue(updated.id, { status: "todo" });
+      link.baseSnapshot.paperclipStatus = "todo";
+    }
+    await this.wake(link, updated, "jira_label_routed");
+    return updated;
   }
 
   private async applyAssignment(link: TaskLink, issue: Issue, route: RoutingDecision): Promise<Issue> {

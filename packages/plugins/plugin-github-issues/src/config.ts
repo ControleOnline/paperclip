@@ -78,6 +78,13 @@ export interface GitHubConnectorConfig {
   reopenStatuses: string[];
   routingRules: RoutingRuleConfig[];
   agentLabelPrefix: string;
+  /**
+   * Labels act like columns (#131): a label rule or an agent: label that picks
+   * the agent assigns the task, makes it todo (reopening a finished round) and
+   * wakes the agent. Removing or switching the label hands the task to the
+   * agent the remaining rules pick.
+   */
+  labelsWake: boolean;
   defaultAgentId: string | null;
   triageAgentId: string | null;
   /** Agent (name, URL key, or ID) that receives imported tasks no rule routes elsewhere. */
@@ -295,6 +302,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     reopenStatuses: statuses.reopen,
     routingRules,
     agentLabelPrefix: typeof routingRaw.agentLabelPrefix === "string" ? normalizeName(routingRaw.agentLabelPrefix) : "agent:",
+    labelsWake: bool(routingRaw.labelsWake, true),
     defaultAgentId: optStr(routingRaw.defaultAgentId),
     triageAgentId: optStr(routingRaw.triageAgentId),
     deliveryAgent: deliveryAgent(routingRaw),

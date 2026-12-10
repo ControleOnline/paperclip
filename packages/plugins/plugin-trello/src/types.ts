@@ -103,7 +103,8 @@ export interface CardLink {
   status: LinkStatus;
   statusBeforePause: LinkStatus | null;
   statusDetail: string | null;
-  routing: { ruleKind: RoutingRuleKind; agentId: string };
+  /** labels: the card's labels the last routing saw (#131), normalized and sorted. */
+  routing: { ruleKind: RoutingRuleKind; agentId: string; labels?: string };
   importedCommentIds: string[];
   outboundKeys: string[];
   transitions: Array<{ at: string; from: LinkStatus; to: LinkStatus; cause: string }>;

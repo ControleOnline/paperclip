@@ -236,6 +236,12 @@ const manifest: PaperclipPluginManifestV1 = {
               required: ["kind", "match", "agentId"],
             },
           },
+          labelsWake: {
+            type: "boolean",
+            title: "Labels wake agents",
+            default: false,
+            description: "On: labels work like statuses. When a label rule picks the agent, the task is assigned to it, becomes todo (a finished round is reopened) and the agent is woken. Removing or switching the label hands the task to the agent the remaining rules pick, and wakes it when the task is open. Precedence: custom field, label, status, assignee mapping, delivery agent. A task in progress is not taken from its current agent: it gets a hand-off comment instead.",
+          },
         },
       },
       writeBack: {
