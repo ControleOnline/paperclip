@@ -236,6 +236,11 @@ describe("inbound import", () => {
     const data = await env.harness.getData<{ health: { lastError: { category: string } } }>("health", { companyId: COMPANY });
     expect(data.health.lastError.category).toBe("provider_auth");
     expect(await env.issues()).toHaveLength(1);
+    env.fake.fetch = original;
+    await env.sync();
+    const after = await env.harness.getData<{ health: { status: string; lastError: unknown } }>("health", { companyId: COMPANY });
+    expect(after.health.status).toBe("healthy");
+    expect(after.health.lastError).toBeNull();
   });
 
   it("rejects webhooks with a bad signature, accepts signed ones, and ignores other owners", async () => {

@@ -177,8 +177,9 @@ describe("intake", () => {
     const health = await env.harness.getData<{ health: { status: string; lastError: { category: string } } }>("health", { companyId: COMPANY });
     expect(health.health.lastError.category).toBe("provider_status");
     await env.sync();
-    const after = await env.harness.getData<{ health: { status: string } }>("health", { companyId: COMPANY });
+    const after = await env.harness.getData<{ health: { status: string; lastError: unknown } }>("health", { companyId: COMPANY });
     expect(after.health.status).toBe("healthy");
+    expect(after.health.lastError).toBeNull();
   });
 
   it("records an invalid config in health instead of polling", async () => {

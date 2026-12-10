@@ -337,7 +337,11 @@ export class SyncEngine {
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
     stats.reconciled = await this.reconcile(seen);
-    if (stats.errors === 0 && this.health.status !== "paused") this.health.status = "healthy";
+    if (stats.errors === 0) {
+      // A clean sync clears the error the last failure left behind, as the Jira connector does.
+      this.health.lastError = null;
+      if (this.health.status !== "paused") this.health.status = "healthy";
+    }
     return stats;
   }
 
