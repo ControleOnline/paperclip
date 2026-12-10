@@ -3667,7 +3667,7 @@ function classifyError(
     };
   }
   const lower = message.toLowerCase();
-  const authLike =lower.includes("auth") || lower.includes("login") || lower.includes("credential");
+  const authLike = lower.includes("auth") || lower.includes("login") || lower.includes("credential");
   if (authLike) {
     return {
       errorCode: "acpx_auth_required",
