@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { restoreRedactedModelFallbackEnv } from "./model-fallback-redacted-env.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
@@ -126,7 +127,8 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
   }
   if (isPlainRecord(normalizedPatch.runtimeConfig)) {
     normalizedPatch.runtimeConfig = await normalizeModelFallbackSecretRefs(
-      db, existing.companyId, normalizedPatch.runtimeConfig,
+      db, existing.companyId,
+      restoreRedactedModelFallbackEnv(normalizedPatch.runtimeConfig, existing.runtimeConfig, existing.adapterConfig),
       (normalizedPatch.adapterType ?? existing.adapterType) as string,
     );
   }
