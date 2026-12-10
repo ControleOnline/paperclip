@@ -3611,6 +3611,12 @@ function describeErrorDiagnostics(err: unknown): {
   return { errorName, acpCode, causeMessage, retryable, stackPreview };
 }
 
+function isGeminiAcpStartupTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const { detailCode, name } = err as { detailCode?: unknown; name?: unknown };
+  return detailCode === "GEMINI_ACP_STARTUP_TIMEOUT" || name === "GeminiAcpStartupTimeoutError";
+}
+
 function classifyError(
   err: unknown,
   phase?: AcpxExecutionPhase,
@@ -3644,6 +3650,17 @@ function classifyError(
     };
   }
   if (isAcpxStartupTimeoutWithCredentials(message)) {
+    return {
+      errorCode: "acpx_handshake_timeout",
+      errorMeta: { category: "runtime", ...baseMeta },
+    };
+  }
+  // acpx raises a typed error when the Gemini CLI does not finish `initialize`
+  // in time. Its message hints at "interactive OAuth", which the text
+  // heuristic below would read as an auth failure; auth failures are never
+  // retried automatically, so the run's issue would stay stranded. Classify
+  // it by its code as the startup timeout it is.
+  if (isGeminiAcpStartupTimeoutError(err)) {
     return {
       errorCode: "acpx_handshake_timeout",
       errorMeta: { category: "runtime", ...baseMeta },
