@@ -1,4 +1,5 @@
 import { backfillModelFallbackSecretBindings } from "./services/agent-secret-bindings.js";
+import { initStorageBackend } from "./services/storage-backend.js";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { closeProcessRunAdmission, isProcessRunAdmissionClosed } from "./services/heartbeat/run-admission.js";
@@ -1036,6 +1037,9 @@ async function startServerWithDatabaseTeardown(
   if (cloudQualification && !cloudQualification.configurationPackagesEligible) {
     logger.warn({ scope: cloudQualification.scope, blockerCodes: cloudQualification.blockers.map((blocker) => blocker.code) }, "Cloud configuration and package qualification has blockers");
   }
+  // Registers the database for the `database` storage provider and the admin
+  // storage-backend choice, and resumes a migration a restart interrupted.
+  await initStorageBackend(db as any);
   const idleDeadlineOwners: IdleDeadlineOwners = {};
   // createApp fills the chat Retry callback; the continuation and
   // provider-limit Retry workers read it.

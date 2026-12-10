@@ -1653,6 +1653,8 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/plugins/install",
   "POST /api/instance/database-backups",
   "GET /api/instance/server-metrics",
+  "GET /api/instance/storage",
+  "POST /api/instance/storage/migration",
   "POST /api/admin/users/{userId}/promote-instance-admin",
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
@@ -1713,6 +1715,7 @@ const CREATED_OPERATIONS = new Set([
 ]);
 
 const ACCEPTED_OPERATIONS = new Set([
+  "POST /api/instance/storage/migration",
   "POST /api/companies/{companyId}/email/send",
   "POST /api/companies/import",
   "POST /api/health/dev-server/restart",
@@ -10495,6 +10498,29 @@ registry.registerPath({
   summary: "Get this server process's load metrics",
   description: "Instance admins only: agent credentials and company members receive 403. Returns numbers for the one server process that answers: CPU, event-loop utilization and delay, statements per second, run event lateness and agent API pre-handler p99, missed lease renewals and dedicated database connection use, over about the last minute (windowMs). It returns 404 unless the operator set PAPERCLIP_SERVER_METRICS=true.",
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+// ─── Instance storage ─────────────────────────────────────────────────────────
+
+registry.registerPath({
+  method: "get",
+  path: "/api/instance/storage",
+  tags: ["instance"],
+  summary: "Get where stored objects live",
+  description: "Instance admins only. Returns the active storage provider for attachments and assets (local_disk, s3 or database), object counts per provider and the state of any running migration between providers.",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/instance/storage/migration",
+  tags: ["instance"],
+  summary: "Move stored objects to another storage provider",
+  description: "Instance admins only. Starts a background copy of every stored object to the chosen provider (for example from local disk to the database or back) and switches the active provider when the copy completes. Set removeSource to delete the copies left in the old provider afterwards. Poll GET /api/instance/storage for progress.",
+  request: {
+    body: jsonBody(z.object({ provider: z.enum(["local_disk", "s3", "database"]), removeSource: z.boolean().optional() })),
+  },
+  responses: { 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict },
 });
 
 // ─── LLM text endpoints ───────────────────────────────────────────────────────

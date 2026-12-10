@@ -20,6 +20,7 @@ import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "../lib/utils";
 import { useSignOut } from "@/hooks/useSignOut";
 import { InstanceMaintenanceSettings } from "@/components/InstanceMaintenanceSettings";
+import { InstanceStorageSettings } from "@/components/InstanceStorageSettings";
 
 const FEEDBACK_TERMS_URL = import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() || "https://paperclip.ing/tos";
 
@@ -90,6 +91,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
   const showAutoUpdate = !hiddenSettings.has("instance.general.autoUpdate");
   const showSignOut = !hiddenSettings.has("instance.general.signOut");
+  const showFileStorage = !hiddenSettings.has("instance.general.fileStorage");
   const visibleTopics = [
     ...(showCensorUsernameInLogs ? ["log display"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
@@ -370,6 +372,8 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
       </section>
 
       )}
+
+      {showFileStorage && <InstanceStorageSettings />}
 
       {showSignOut && (
       <section>

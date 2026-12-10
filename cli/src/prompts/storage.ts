@@ -38,6 +38,11 @@ export async function promptStorage(current?: StorageConfig): Promise<StorageCon
         label: "S3 compatible",
         hint: "for cloud/object storage backends",
       },
+      {
+        value: "database" as const,
+        label: "Database",
+        hint: "files live in Postgres and share its backups",
+      },
     ],
     initialValue: base.provider,
   });
@@ -45,6 +50,10 @@ export async function promptStorage(current?: StorageConfig): Promise<StorageCon
   if (p.isCancel(provider)) {
     p.cancel("Setup cancelled.");
     process.exit(0);
+  }
+
+  if (provider === "database") {
+    return { provider: "database", localDisk: base.localDisk, s3: base.s3 };
   }
 
   if (provider === "local_disk") {

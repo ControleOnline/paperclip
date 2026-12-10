@@ -7,10 +7,16 @@ import type {
   PatchInstanceSettings,
   PatchInstanceGeneralSettings,
   PatchInstanceExperimentalSettings,
+  StartStorageMigrationRequest,
+  StorageBackendStatus,
 } from "@paperclipai/shared";
 import { api } from "./client";
 
 export const instanceSettingsApi = {
+  getStorage: () =>
+    api.get<StorageBackendStatus>("/instance/storage"),
+  startStorageMigration: (input: StartStorageMigrationRequest) =>
+    api.post<StorageBackendStatus>("/instance/storage/migration", input),
   get: () =>
     api.get<InstanceSettings>("/instance/settings"),
   update: (patch: PatchInstanceSettings) =>
