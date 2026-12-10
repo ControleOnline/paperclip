@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(/home/paperclip/maintainer/paperclip/packages/adapter-utils/scripts/paperclip-issue-update.sh:*)",
+      "Bash(/home/paperclip/maintainer/paperclip/packages/adapter-utils/scripts/paperclip:*)",
+      "Bash(curl:*)",
+      "Bash(env)",
+      "Bash(env:*)"
+    ],
+    "additionalDirectories": [
+      "/home/paperclip/.paperclip/instances/default/companies/company-1",
+      "/home/paperclip/.paperclip/instances/default/companies/company-1/acp-engine/agents/agent-1",
+      "/tmp/paperclip-acpx-skills-BNqPHF/state",
+      "/tmp/paperclip-acpx-skills-Lc3eJM/state",
+      "/tmp/paperclip-acpx-skills-Ob9KWE/state",
+      "/tmp/paperclip-acpx-skills-PCVS3H/state",
+      "/tmp/paperclip-acpx-skills-fPHRCz/state",
+      "/tmp/paperclip-acpx-skills-k5m0EB/state",
+      "/tmp/paperclip-acpx-skills-p7YHNq/state",
+      "/tmp/paperclip-acpx-skills-pqQtjI/state",
+      "/tmp/paperclip-acpx-skills-qIRnNB/state",
+      "/tmp/paperclip-acpx-skills-v4lwwe/state"
+    ],
+    "defaultMode": "default"
+  }
+}
