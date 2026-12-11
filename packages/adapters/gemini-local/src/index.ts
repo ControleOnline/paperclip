@@ -57,6 +57,7 @@ Core fields:
 
 Operational fields:
 - timeoutSec (number, optional): run timeout in seconds
+- turnInactivityTimeoutSec (number, optional, default 2700): end the turn as failed ("acpx_turn_stalled") when the agent sends no ACP update at all for this many seconds; 0 disables it
 - graceSec (number, optional): SIGTERM grace period in seconds
 
 Notes:
