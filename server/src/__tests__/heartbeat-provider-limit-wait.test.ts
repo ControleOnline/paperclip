@@ -324,4 +324,15 @@ describePostgres("heartbeat provider usage limit wait", () => {
       retryability: "unknown", message: "ACP agent reported a terminal limit failure." } } }]);
     expect(dispatched.has((await wake(unrelated)).id)).toBe(true);
   }, 60_000);
+
+  // ControleOnline fork (#156): an operator moved the agent to another adapter.
+  it("does not hold work for a limit another adapter reported", async () => {
+    const other = await seed([{ ...rateLimited(5), runnerProfileJson: { adapterDispatch: { adapterType: "gemini_local" } } }]);
+    expect(dispatched.has((await wake(other)).id)).toBe(true);
+
+    const same = await seed([{ ...rateLimited(5), runnerProfileJson: { adapterDispatch: { adapterType } } }]);
+    const held = await wake(same);
+    expect(dispatched.has(held.id)).toBe(false);
+    expect(held).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait" });
+  }, 60_000);
 });

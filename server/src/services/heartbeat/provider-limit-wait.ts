@@ -139,15 +139,42 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
   }
 
   async function modelChangedSinceLimit(agent: Agent, sourceRunId: string | null | undefined): Promise<boolean> {
-    if (!sourceRunId || !parseObject(agent.runtimeConfig).modelFallbackState) return false;
+    if (!sourceRunId) return false;
     const [source] = await db
-      .select({ finishedAt: heartbeatRuns.finishedAt, updatedAt: heartbeatRuns.updatedAt })
+      .select({
+        finishedAt: heartbeatRuns.finishedAt, updatedAt: heartbeatRuns.updatedAt,
+        runnerProfileJson: heartbeatRuns.runnerProfileJson,
+      })
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, sourceRunId), eq(heartbeatRuns.companyId, agent.companyId)))
       .limit(1);
-    const observedAt = source?.finishedAt ?? source?.updatedAt;
+    if (!source) return false;
+    // #156: an operator who moves the agent to another adapter (for example
+    // from a Gemini option back to Claude) leaves no fallback state, but the
+    // limit belonged to the adapter the source run used.
+    if (limitBelongsToOtherModel(agent, source)) return true;
+    if (!parseObject(agent.runtimeConfig).modelFallbackState) return false;
+    const observedAt = source.finishedAt ?? source.updatedAt;
     return Boolean(observedAt && modelSwitchedSince(agent, observedAt));
   }
 
   return { deferRunForProviderLimit };
+}
+
+/**
+ * True when the run that reported the limit was dispatched to an adapter other
+ * than the one the agent is configured with now. Model names are not compared:
+ * providers report resolved names that differ from configured aliases, and a
+ * real limit must still hold. An unknown adapter never counts as a change.
+ */
+export function limitBelongsToOtherModel(
+  agent: Pick<Agent, "adapterType">,
+  source: { runnerProfileJson: unknown },
+): boolean {
+  const sourceAdapter = text(parseObject(parseObject(source.runnerProfileJson).adapterDispatch).adapterType);
+  return Boolean(sourceAdapter && agent.adapterType && sourceAdapter !== agent.adapterType);
+}
+
+function text(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
