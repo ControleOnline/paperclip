@@ -55,7 +55,7 @@ const taskRetryIntentSchema = z.object({
   actorId: z.string().min(1), actorSource: z.enum(["local_implicit", "session", "board_key", "cloud_tenant"]).default("session"), strategy: z.enum(["evaluate", "continue", "fresh_isolated_workspace", "finalize_result"]),
   chatActionId: z.string().uuid().optional(), canonicalIntentId: z.string().uuid().optional(),
   queuedChatRequestId: z.string().uuid().optional(),
-  initiatedBy: z.enum(["restart_recovery", "provider_limit_reset"]).optional(),
+  initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "reviewer_recovered"]).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
 });
 export type TaskRetryIntent = z.infer<typeof taskRetryIntentSchema>;
@@ -244,8 +244,9 @@ type TaskRetryRequest = {
   idempotencyKey: string; observedRunId: string | null; actorSource?: string;
   retryAction?: "move_forward";
   /** Paperclip requests the user's Retry itself: after a restart lost an
-   * unstarted turn, or once a provider usage limit it waited on has reset. */
-  initiatedBy?: "restart_recovery" | "provider_limit_reset";
+   * unstarted turn, once a provider usage limit it waited on has reset, or
+   * once the reviewer a review escalation waited on can run again. */
+  initiatedBy?: "restart_recovery" | "provider_limit_reset" | "reviewer_recovered";
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
     failedRunId: string; initiatedByUserId: string; retryIntentId?: string }) => Promise<{ actionId: string }>;
 };
@@ -254,7 +255,8 @@ type TaskRetryRequest = {
 function automaticRetryActor(input: Pick<TaskRetryRequest, "initiatedBy" | "actorId">) {
   if (!input.initiatedBy) return { actorType: "user" as const, actorId: input.actorId };
   return { actorType: "system" as const,
-    actorId: input.initiatedBy === "restart_recovery" ? "restart-recovery" : "provider-limit-reset" };
+    actorId: input.initiatedBy === "restart_recovery" ? "restart-recovery"
+      : input.initiatedBy === "reviewer_recovered" ? "reviewer-recovered" : "provider-limit-reset" };
 }
 
 const TASK_RETRY_CONTENTION_ATTEMPTS = 10;

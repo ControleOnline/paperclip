@@ -1041,6 +1041,8 @@ export function heartbeatService(
   const budgets = budgetService(db, budgetHooks);
   const recovery = recoveryService(db, {
     enqueueWakeup,
+    // Bound at call time: run control is created below.
+    resumeTaskRetry: (companyId, requestId) => runControl.resumeTaskRetry(companyId, requestId),
     liveRunExecutions,
     // Bound at call time: the heartbeat recovery module is created below.
     settleLostRunProcess: scope => recoverActiveExecutions(scope),
