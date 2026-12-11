@@ -15,6 +15,8 @@ describe("model fallback trigger", () => {
     ["HTTP 402 Payment Required", null, null],
     ["The model grok-5 does not exist or you do not have access to it", null, null],
     ["", "model_not_found", null],
+    // Claude Code with a model it cannot use (an option that names another provider's model).
+    ["ACP agent reported a terminal request failure.\nThere's an issue with the selected model (gemini-3.8-flash). It may not exist or you may not have access to it.", "acpx_turn_failed", null],
     ["Claude usage limit reached", "provider_quota", "provider_quota"],
     // #15: Google appends a seconds-long retry hint even to a daily quota.
     ["Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 250, model: gemini-flash-latest (quotaId: GenerateRequestsPerDayPerProjectPerModel-FreeTier). Please retry in 23.6s.", null, "transient_upstream"],
@@ -40,6 +42,7 @@ describe("model fallback trigger", () => {
     [null, "grok_auth_required", true],
     ["You have exhausted your daily quota on this model.", "provider_quota", false],
     ["Request timed out", "adapter_failed", false],
+    ["ACP agent reported a terminal request failure.\nThere's an issue with the selected model (gemini-3.8-flash). It may not exist or you may not have access to it.", "acpx_turn_failed", true],
   ])("treats %j (code %s) as a broken option: %s", (errorMessage, errorCode, broken) => {
     expect(isBrokenOptionFailure({ errorMessage, errorCode })).toBe(broken);
   });
