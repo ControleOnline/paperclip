@@ -90,7 +90,7 @@ export async function readNativeUsageLimitReset(
 }
 
 /** The user whose authority Retry uses: the requester, else the run's accountable user. */
-async function accountableUser(db: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect) {
+export async function accountableUser(db: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect) {
   const [wake] = run.wakeupRequestId ? await db.select({ type: agentWakeupRequests.requestedByActorType,
     id: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, run.wakeupRequestId))) : [];

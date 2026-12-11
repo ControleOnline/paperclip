@@ -193,6 +193,7 @@ import { currentRunFailureText } from "../native-runtime/native-exact-resume-fai
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import { rehomeStrandedLegacyWorkspaceTasks } from "./legacy-workspace-rehome.js";
 import { continueTasksAfterWorkspaceWriterReleased } from "./released-writer-escalation.js";
+import { retryReviewsAfterReviewerRecovered } from "./reviewer-recovered-retry.js";
 import {
   collectDispositionRepairSourceState,
   readDispositionRepairDurableWaitingState,
@@ -999,6 +1000,8 @@ export function recoveryService(
   db: Db,
   deps: {
     enqueueWakeup: RecoveryWakeup;
+    /** Admits a Retry the recovery sweep requested (the route's own admission). */
+    resumeTaskRetry?: (companyId: string, requestId: string) => Promise<unknown>;
     scheduleRecoveryRetry?: (
       runId: string,
       outcome?: StrandedRecoveryOutcome,
@@ -3746,6 +3749,10 @@ export function recoveryService(
     // active recovery action, so this company-scoped sweep reaches it).
     const releasedWriter = await continueTasksAfterWorkspaceWriterReleased(db, deps.enqueueWakeup, { companyId: opts?.companyId })
       .catch(error => { logger.warn({ err: error }, "Released-writer continuation deferred to the next sweep"); return null; });
+    // A review escalated because its reviewer could not run is retried once
+    // that reviewer is repaired, instead of waiting for a person's Retry.
+    await retryReviewsAfterReviewerRecovered(db, deps.resumeTaskRetry ?? null, { companyId: opts?.companyId })
+      .catch(error => { logger.warn({ err: error }, "Recovered-reviewer Retry deferred to the next sweep"); });
     const rows = await db
       .select({
         action: issueRecoveryActions,
