@@ -200,15 +200,20 @@ export async function advanceStaleProviderLimitRetries(
       if (!sourceRunId) continue;
       const [agent] = await db.select().from(agents).where(eq(agents.id, retry.agentId)).limit(1);
       if (!agent || !(await modelChangedSinceLimit(db, agent, sourceRunId))) continue;
-      const updated = await db
-        .update(heartbeatRuns)
-        .set({ scheduledRetryAt: now, updatedAt: now })
-        .where(and(
-          eq(heartbeatRuns.id, retry.id),
-          eq(heartbeatRuns.status, "scheduled_retry"),
-          gt(heartbeatRuns.scheduledRetryAt, now),
-        ))
-        .returning({ id: heartbeatRuns.id });
+      // The schedule change and its dispatch signal must share a transaction.
+      const updated = await db.transaction(async (tx) => {
+        const rows = await tx
+          .update(heartbeatRuns)
+          .set({ scheduledRetryAt: now, updatedAt: now })
+          .where(and(
+            eq(heartbeatRuns.id, retry.id),
+            eq(heartbeatRuns.status, "scheduled_retry"),
+            gt(heartbeatRuns.scheduledRetryAt, now),
+          ))
+          .returning({ id: heartbeatRuns.id });
+        if (rows.length > 0) await notifyScheduledRetryDispatch(tx, { companyId: agent.companyId, runId: retry.id });
+        return rows;
+      });
       if (updated.length > 0) {
         advanced.push(retry.id);
         logger.info({ runId: retry.id, sourceRunId }, "provider limit wait no longer holds; retry brought forward");
@@ -217,7 +222,6 @@ export async function advanceStaleProviderLimitRetries(
       logger.warn({ err, runId: retry.id }, "failed to re-check a provider limit wait retry");
     }
   }
-  if (advanced.length > 0) await notifyScheduledRetryDispatch(db, scope.companyId ? { companyId: scope.companyId } : undefined);
   return advanced;
 }
 
