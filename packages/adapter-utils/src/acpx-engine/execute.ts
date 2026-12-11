@@ -128,6 +128,8 @@ import {
   ACPX_STALLED_TOOL_MARGIN_MS,
   ACPX_STALLED_TOOL_TIMEOUT_MS,
   ACPX_TOOL_STALLED_ERROR_CODE,
+  ACPX_TURN_INACTIVITY_TIMEOUT_MS,
+  ACPX_TURN_STALLED_ERROR_CODE,
   DEFAULT_ACP_ENGINE_AGENT,
   DEFAULT_ACP_ENGINE_MODE,
   DEFAULT_ACP_ENGINE_NON_INTERACTIVE_PERMISSIONS,
@@ -419,6 +421,11 @@ export interface AcpxEngineExecutorOptions {
    */
   stalledToolTimeoutMs?: number;
   stalledToolCheckIntervalMs?: number;
+  /**
+   * Overrides {@link resolveTurnInactivityTimeoutMs}. The turn-inactivity
+   * watchdog shares `stalledToolCheckIntervalMs`.
+   */
+  turnInactivityTimeoutMs?: number;
   warmHandles?: Map<string, RuntimeCacheEntry>;
   /**
    * Per-session staged-runtime cache for the remote runner-backed lane (PR 3).
@@ -1543,6 +1550,20 @@ export function resolveStalledToolTimeoutMs(
     .map((value) => Number(value))
     .filter((value) => Number.isFinite(value) && value > 0);
   return Math.max(ACPX_STALLED_TOOL_TIMEOUT_MS, ...toolBounds.map((value) => value + ACPX_STALLED_TOOL_MARGIN_MS));
+}
+
+/**
+ * How long a turn may go without any ACP update before the host ends it; 0
+ * disables the watchdog. `turnInactivityTimeoutSec` in the adapter config wins
+ * (0 or less disables it); otherwise every ACP agent gets
+ * `ACPX_TURN_INACTIVITY_TIMEOUT_MS`.
+ */
+export function resolveTurnInactivityTimeoutMs(config: Record<string, unknown>): number {
+  const configured = config.turnInactivityTimeoutSec;
+  if (typeof configured === "number" && Number.isFinite(configured)) {
+    return configured > 0 ? Math.round(configured * 1000) : 0;
+  }
+  return ACPX_TURN_INACTIVITY_TIMEOUT_MS;
 }
 
 function normalizeRequestedThinkingEffort(config: Record<string, unknown>): string {
@@ -4319,6 +4340,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       settledSameKindPermissionRequested: number;
     } | null = null;
     let stalledToolTimer: ReturnType<typeof setInterval> | undefined;
+    // Set when the turn-inactivity watchdog ends a turn that emitted no ACP
+    // update for too long; it follows the stalled-tool path otherwise.
+    let stalledTurn: { silentMs: number } | null = null;
+    let turnInactivityTimer: ReturnType<typeof setInterval> | undefined;
     let forcedStop = false;
     let runtimeStopConfirmed = false;
     let safeInterruptedSession = false;
@@ -5324,6 +5349,35 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           }, stalledToolCheckIntervalMs);
           stalledToolTimer.unref?.();
         }
+        // A turn whose agent emits nothing at all (no tool call, no message,
+        // no status) never arms the stalled-tool watchdog. Any ACP agent can
+        // sit there silently, for example in its own provider backoff, until
+        // the wall-clock backstop, which may be disabled. End it after a
+        // generous bound. Pending tool calls stay with the stalled-tool
+        // watchdog when it is armed, since its bound follows the tool bounds.
+        const turnInactivityTimeoutMs = deps.turnInactivityTimeoutMs
+          ?? resolveTurnInactivityTimeoutMs(ctx.config);
+        if (turnInactivityTimeoutMs > 0) {
+          const turnArmedAt = now();
+          turnInactivityTimer = setInterval(() => {
+            if (stalledTool !== null || stalledTurn !== null || turnStopRequestedAt !== null) return;
+            const checkedAt = now();
+            const silentMs = checkedAt - (lastRuntimeEventAt ?? turnArmedAt);
+            if (silentMs < turnInactivityTimeoutMs) return;
+            if (stalledToolTimeoutMs > 0 && [...interruptionTools.values()].some(isPendingAcpTool)) return;
+            clearInterval(turnInactivityTimer);
+            stalledTurn = { silentMs };
+            turnStopRequestedAt = checkedAt;
+            pendingToolsAtStop = [...interruptionTools.values()].filter(isPendingAcpTool);
+            void ctx.onLog(
+              "stderr",
+              `[paperclip] The agent sent no update for ${Math.round(silentMs / 1000)}s; ending the turn.\n`,
+            ).catch(() => {});
+            void turn.cancel({ reason: "paperclip turn inactivity watchdog" }).catch(() => {});
+            armCancelDeadline();
+          }, stalledToolCheckIntervalMs);
+          turnInactivityTimer.unref?.();
+        }
         // ACP can resolve the turn before its provider exits. Keep the Stop
         // deadline armed through settlement, including provider cleanup.
         const armStopDeadline = () => {
@@ -5357,7 +5411,11 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       // to build the reported failure and its message.
       const cancelDeadlineTerminal = (): AcpRuntimeTurnResult => ({
         status: "cancelled",
-        stopReason: stalledTool ? "paperclip_stalled_tool_deadline" : "paperclip_duplex_loss_deadline",
+        stopReason: stalledTool
+          ? "paperclip_stalled_tool_deadline"
+          : stalledTurn
+            ? "paperclip_stalled_turn_deadline"
+            : "paperclip_duplex_loss_deadline",
       });
       const stepEventRelay = async (): Promise<AcpRuntimeTurnResult> => {
         const turn = activeTurn as AcpRuntimeTurn;
@@ -5417,7 +5475,13 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           // both the close call and the drain it unblocks before this step
           // returns, so no late runtime event can still mutate shared state
           // (output segments, tool inventory) after finalization reads it.
-          await turn.closeStream({ reason: stalledTool ? "paperclip stalled tool cancel deadline" : "paperclip duplex loss cancel deadline" }).catch(() => {});
+          await turn.closeStream({
+            reason: stalledTool
+              ? "paperclip stalled tool cancel deadline"
+              : stalledTurn
+                ? "paperclip stalled turn cancel deadline"
+                : "paperclip duplex loss cancel deadline",
+          }).catch(() => {});
           await drainEvents.catch(() => {});
           flushOutputSegment();
           return cancelDeadlineTerminal();
@@ -5436,6 +5500,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       ): Promise<TurnCompletion> => {
         // The turn has ended; tools left pending now cannot stall it.
         clearInterval(stalledToolTimer);
+        clearInterval(turnInactivityTimer);
         // Capture runtime activity before usage reads, error logs, or cleanup
         // make an otherwise silent turn look active at its execution deadline.
         const lastEventAgeMs = lastRuntimeEventAt === null ? undefined : now() - lastRuntimeEventAt;
@@ -5483,10 +5548,13 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // explains the outcome first, and a turn that completed anyway (its
         // completion raced the cancel) keeps its success. The message carries
         // only the closed ACP tool kind and the silent time.
-        const toolStalled = stalledTool !== null && !timedOut && !channelLost && terminal.status !== "completed";
+        const turnStalled = stalledTurn !== null && !timedOut && !channelLost && terminal.status !== "completed";
+        const toolStalled = (stalledTool !== null || turnStalled) && !timedOut && !channelLost && terminal.status !== "completed";
         const toolStalledMessage = stalledTool
           ? `A pending tool call (kind ${stalledTool.kind}) received no update for ${Math.round(stalledTool.silentMs / 60_000)} minutes, so Paperclip ended the turn instead of waiting for the execution timeout.`
-          : null;
+          : stalledTurn
+            ? `The agent sent no update for ${Math.round(stalledTurn.silentMs / 60_000)} minutes, so Paperclip ended the turn instead of waiting for the execution timeout.`
+            : null;
         // A completed, non-timed-out turn whose channel stayed live is the one
         // success path. Every other outcome — a failed, cancelled, or timed-out
         // terminal, or a completed terminal with a lost channel — is a failure.
@@ -5565,7 +5633,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           : null;
         await emitAcpxLog(ctx, {
           type: turnSucceeded ? "acpx.result" : "acpx.error",
-          summary: channelLost ? "duplex_channel_lost" : toolStalled ? "tool_stalled" : terminal.status,
+          summary: channelLost ? "duplex_channel_lost" : toolStalled ? (stalledTool ? "tool_stalled" : "turn_stalled") : terminal.status,
           stopReason: terminalStopReason,
           message: errorMessage,
         });
@@ -5583,7 +5651,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             : channelLost
               ? DUPLEX_CHANNEL_LOST_ERROR_CODE
               : toolStalled
-                ? ACPX_TOOL_STALLED_ERROR_CODE
+                ? (stalledTool ? ACPX_TOOL_STALLED_ERROR_CODE : ACPX_TURN_STALLED_ERROR_CODE)
                 : terminal.status === "failed"
                   ? classifiedFailure?.errorCode ?? "acpx_turn_failed"
                   : null,
@@ -5611,6 +5679,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                   acpSettledSameKindToolPermissionRequestedCount: stalledTool.settledSameKindPermissionRequested,
                 }
               : {}),
+            ...(turnStalled && !stalledTool && stalledTurn ? { acpStalledTurnSilentMs: stalledTurn.silentMs } : {}),
             ...(failureDiagnostic ? { terminalSessionFailure: failureDiagnostic } : {}),
             ...(classifiedFailure?.errorFamily ? { errorFamily: classifiedFailure.errorFamily } : {}),
             ...(classifiedFailure?.retryNotBefore

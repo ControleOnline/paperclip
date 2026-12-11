@@ -49,6 +49,12 @@ export const ACPX_STALLED_TOOL_TIMEOUT_MS = 30 * 60 * 1000;
 export const ACPX_STALLED_TOOL_MARGIN_MS = 15 * 60 * 1000;
 export const ACPX_STALLED_TOOL_CHECK_INTERVAL_MS = 60_000;
 export const ACPX_TOOL_STALLED_ERROR_CODE = "acpx_tool_stalled";
+// A turn whose agent emits no ACP update at all for this long is stalled (for
+// example, a CLI stuck in its own silent provider backoff). Applies to every
+// ACP agent; `turnInactivityTimeoutSec` in the adapter config overrides it and
+// 0 disables it.
+export const ACPX_TURN_INACTIVITY_TIMEOUT_MS = 45 * 60 * 1000;
+export const ACPX_TURN_STALLED_ERROR_CODE = "acpx_turn_stalled";
 
 // The closed ACP `ToolKind` enum. Run diagnostics may report these labels for
 // pending tool calls; tool titles, names, and inputs never leave the run.

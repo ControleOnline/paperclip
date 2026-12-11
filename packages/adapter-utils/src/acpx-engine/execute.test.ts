@@ -38,6 +38,7 @@ import {
   parseGeminiVersionParts,
   referencedSourceContentSignature,
   resolveStalledToolTimeoutMs,
+  resolveTurnInactivityTimeoutMs,
   rewriteGeminiAcpFlagForVersion,
   summarizeAcpProcessTerminal,
   summarizeAcpStopActivity,
@@ -3897,6 +3898,84 @@ describe("ACP activity diagnostics", () => {
     });
   }, 15_000);
 
+  it("ends a turn whose agent sends no update at all", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    let currentNow = 1000;
+    let releaseTurn: (() => void) | null = null;
+    const turnCancelled = new Promise<void>((resolve) => { releaseTurn = resolve; });
+    const cancelReasons: Array<string | undefined> = [];
+    const execute = createAcpxEngineExecutor({
+      now: () => currentNow,
+      stalledToolCheckIntervalMs: 5,
+      turnInactivityTimeoutMs: 5000,
+      createRuntime: () => ({
+        ...buildRuntime(),
+        startTurn: () => {
+          return {
+            events: (async function* () {
+              currentNow = 9000;
+              await turnCancelled;
+            })(),
+            result: turnCancelled.then(() => ({ status: "cancelled", stopReason: "cancelled" })),
+            cancel: async ({ reason }: { reason?: string }) => {
+              cancelReasons.push(reason);
+              releaseTurn?.();
+            },
+          };
+        },
+      }) as never,
+    });
+    const result = await execute({
+      runId: "stalled-turn-silent-agent", agent: { id: "agent-1", companyId: "company-1" }, runtime: {},
+      config: { agent: "gemini", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd },
+      context: {}, onMeta: async () => {}, onLog: async () => {},
+    } as never);
+    expect(cancelReasons).toEqual(["paperclip turn inactivity watchdog"]);
+    expect(result.timedOut).toBe(false);
+    expect(result.errorCode).toBe("acpx_turn_stalled");
+    expect(result.resultJson).toMatchObject({ status: "failed", acpStalledTurnSilentMs: 8000 });
+  }, 15_000);
+
+  it("leaves a silent pending tool call to the stalled-tool watchdog when it is armed", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    let currentNow = 1000;
+    let releaseTurn: (() => void) | null = null;
+    const turnCancelled = new Promise<void>((resolve) => { releaseTurn = resolve; });
+    const cancelReasons: Array<string | undefined> = [];
+    const execute = createAcpxEngineExecutor({
+      now: () => currentNow,
+      stalledToolCheckIntervalMs: 5,
+      stalledToolTimeoutMs: 20_000,
+      turnInactivityTimeoutMs: 5000,
+      createRuntime: () => ({
+        ...buildRuntime(),
+        startTurn: () => ({
+          events: (async function* () {
+            yield { type: "tool_call", toolCallId: "call-1", kind: "execute", status: "pending" };
+            currentNow = 30_000;
+            await turnCancelled;
+          })(),
+          result: turnCancelled.then(() => ({ status: "cancelled", stopReason: "cancelled" })),
+          cancel: async ({ reason }: { reason?: string }) => {
+            cancelReasons.push(reason);
+            releaseTurn?.();
+          },
+        }),
+      }) as never,
+    });
+    const result = await execute({
+      runId: "stalled-tool-before-turn", agent: { id: "agent-1", companyId: "company-1" }, runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd },
+      context: {}, onMeta: async () => {}, onLog: async () => {},
+    } as never);
+    expect(cancelReasons).toEqual(["paperclip stalled tool watchdog"]);
+    expect(result.errorCode).toBe("acpx_tool_stalled");
+  }, 15_000);
+
   it("records that a stalled tool call's permission request reached the host", async () => {
     const root = await makeTempRoot();
     const cwd = path.join(root, "worktree");
@@ -4059,7 +4138,7 @@ describe("ACP activity diagnostics", () => {
       runId: "stall-watchdog-off", agent: { id: "agent-1", companyId: "company-1" }, runtime: {},
       config: {
         agent: "claude", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd,
-        stalledToolTimeoutSec: 0, timeoutSec: 1,
+        stalledToolTimeoutSec: 0, turnInactivityTimeoutSec: 0, timeoutSec: 1,
       },
       context: {}, onMeta: async () => {}, onLog: async () => {},
     } as never);
@@ -4069,6 +4148,15 @@ describe("ACP activity diagnostics", () => {
     expect(result.timedOut).toBe(true);
     expect(result.errorCode).toBe("acpx_timeout");
   }, 15_000);
+});
+
+describe("resolveTurnInactivityTimeoutMs", () => {
+  it("watches every ACP agent by default and honours the adapter config", () => {
+    expect(resolveTurnInactivityTimeoutMs({})).toBe(45 * 60 * 1000);
+    expect(resolveTurnInactivityTimeoutMs({ turnInactivityTimeoutSec: 600 })).toBe(600_000);
+    expect(resolveTurnInactivityTimeoutMs({ turnInactivityTimeoutSec: 0 })).toBe(0);
+    expect(resolveTurnInactivityTimeoutMs({ turnInactivityTimeoutSec: -1 })).toBe(0);
+  });
 });
 
 describe("resolveStalledToolTimeoutMs", () => {
