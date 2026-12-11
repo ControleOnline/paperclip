@@ -36,8 +36,10 @@ const PER_MINUTE_LIMIT_RE =
   /per[\s-]?minute|\b(?:rpm|tpm)\b|requests? per min|tokens? per min|retry in \d+(?:\.\d+)?\s*s(?:ec(?:onds?)?)?\b|reset after \d+(?:\.\d+)?s\b/i;
 const LONG_LIMIT_RE =
   /exceeded your current quota|daily quota|per[\s-]?day|exhausted your (?:daily )?quota|quota (?:has been )?exceeded|insufficient[_\s](?:quota|credits?|balance|funds)|credit balance|out of credits|no (?:remaining )?credits|payment required|\b402\b|billing|usage limit/i;
+// Claude Code: "There's an issue with the selected model (x). It may not exist or you may not have access to it."
+const SELECTED_MODEL_REJECTED_RE = /issue with the selected model\b/i;
 const MODEL_UNAVAILABLE_RE =
-  /model\b[^.\n]{0,60}\b(?:not found|not available|unavailable|does not exist|is not supported|not supported)/i;
+  /model\b[^.\n]{0,60}\b(?:not found|not available|unavailable|does not exist|is not supported|not supported)|issue with the selected model\b/i;
 
 /**
  * A failure that says the option itself cannot run: rejected or missing
@@ -49,7 +51,7 @@ const OPTION_BROKEN_RE =
 /** Whether a failed run shows its model option cannot run at all (#91). */
 export function isBrokenOptionFailure(input: { errorCode?: string | null; errorMessage?: string | null }): boolean {
   return isAiAuthenticationFailure(input.errorCode) || input.errorCode === "configuration_incomplete"
-    || OPTION_BROKEN_RE.test(input.errorMessage ?? "");
+    || OPTION_BROKEN_RE.test(input.errorMessage ?? "") || SELECTED_MODEL_REJECTED_RE.test(input.errorMessage ?? "");
 }
 
 /**
