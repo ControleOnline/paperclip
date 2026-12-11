@@ -39,15 +39,18 @@ function hasAgentMessage(record: SavedRecord): boolean {
  * conversation is never dropped; an agent message made only of the provider's
  * own retry notices does not count as a reply.
  *
- * Returns true when the record was marked for reset.
+ * Returns true while the record is marked for reset, including when an earlier
+ * run marked it but died before opening the new session (for example on an ACP
+ * startup timeout): the caller must then still drop the stored resume id, or
+ * the next run asks the provider to load the same unstored session again.
  */
 export async function resetUnansweredSessionRecord(
   store: AcpSessionStore,
   sessionKey: string,
 ): Promise<boolean> {
   const record = await store.load(sessionKey);
-  if (!record || record.acpx?.reset_on_next_ensure === true) return false;
-  if (hasAgentMessage(record)) return false;
+  if (!record || hasAgentMessage(record)) return false;
+  if (record.acpx?.reset_on_next_ensure === true) return true;
   await store.save({ ...record, acpx: { ...record.acpx, reset_on_next_ensure: true } });
   return true;
 }

@@ -104,8 +104,10 @@ describe("a saved ACPX record whose provider session never answered", () => {
     try {
       await failFirstTurn(dir);
       expect(await resetUnansweredSessionRecord(store(dir), "paperclip-session-key")).toBe(true);
-      // Already marked: a second call changes nothing.
-      expect(await resetUnansweredSessionRecord(store(dir), "paperclip-session-key")).toBe(false);
+      // Already marked by a run that died before opening the new session: the
+      // record still needs a fresh session, so the caller must still drop the
+      // stored resume id.
+      expect(await resetUnansweredSessionRecord(store(dir), "paperclip-session-key")).toBe(true);
       await withRuntime(dir, "retry-", false, async ({ runtime, methods }) => {
         const handle = await runtime.ensureSession({ sessionKey: "paperclip-session-key", agent: "gemini", mode: "persistent", cwd: dir });
         expect(handle.backendSessionId).toBe("retry-0");
@@ -157,6 +159,16 @@ describe("a saved record whose only agent message is a provider retry notice", (
     });
     expect(await resetUnansweredSessionRecord(store, "key")).toBe(true);
     expect(current()?.acpx).toMatchObject({ session_origin: "new", reset_on_next_ensure: true });
+  });
+
+  it("still asks for a fresh session when an earlier run marked it but died first", async () => {
+    const record = {
+      messages: [{ User: { content: [] } }, { Agent: { content: [{ Thinking: { text: notice } }] } }],
+      acpx: { session_origin: "new", reset_on_next_ensure: true },
+    };
+    const { store, current } = memoryStore(record);
+    expect(await resetUnansweredSessionRecord(store, "key")).toBe(true);
+    expect(current()).toBe(record);
   });
 
   it("is kept when the agent also replied", async () => {
