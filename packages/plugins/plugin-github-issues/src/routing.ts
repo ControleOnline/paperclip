@@ -57,6 +57,60 @@ export function findAgentByName(agents: RoutableAgent[], name: string): Routable
     ?? null;
 }
 
+/** Old Design and UX agent names, routed to the single Design/UX agent (agents-mcp#355). */
+const LEGACY_DESIGN_UX = new Set(["design", "ux"]);
+
+/** The single Design/UX agent: urlKey design-ux, or name Design/UX / Design-UX. */
+export function designUxAgent(agents: RoutableAgent[]): RoutableAgent | null {
+  const live = agents.filter((a) => !UNAVAILABLE.has(a.status));
+  for (const pool of [live, agents]) {
+    for (const key of ["design-ux", "design/ux", "designux", "design ux"]) {
+      const hit = pool.find((a) => normalizeName(a.urlKey) === key || normalizeName(a.name) === key);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+/**
+ * Marketing hierarchy (agents-mcp#356): CEO -> CMO -> Gerente de Marketing ->
+ * Analista de Marketing. Label names (and the legacy agent:marketing, now the
+ * analyst) resolve to the Paperclip agent names in Portuguese.
+ */
+const LABEL_ALIASES: Record<string, string[]> = {
+  "cmo": ["cmo"],
+  "marketing-manager": ["marketing-manager", "gerente-de-marketing", "gerente de marketing", "gerente-marketing", "gerente marketing"],
+  "marketing-analyst": ["marketing-analyst", "analista-de-marketing", "analista de marketing", "analista-marketing", "analista marketing"],
+  "marketing": ["marketing-analyst", "analista-de-marketing", "analista de marketing", "analista-marketing", "analista marketing", "marketing"],
+};
+
+/** The agent a label/command name points to, honouring Design/UX and marketing aliases. */
+export function findAgentForLabelName(agents: RoutableAgent[], name: string): RoutableAgent | null {
+  const wanted = normalizeName(name.replace(/^@/, ""));
+  if (LEGACY_DESIGN_UX.has(wanted)) return designUxAgent(agents) ?? findAgentByName(agents, name);
+  const aliases = LABEL_ALIASES[wanted];
+  if (aliases) {
+    const live = agents.filter((a) => !UNAVAILABLE.has(a.status));
+    for (const pool of [live, agents]) {
+      for (const key of aliases) {
+        const hit = pool.find((a) => normalizeName(a.urlKey) === key || normalizeName(a.name) === key);
+        if (hit) return hit;
+      }
+    }
+  }
+  return findAgentByName(agents, name);
+}
+
+function routeNamed(
+  agents: RoutableAgent[],
+  name: string,
+  usable: (agentId: string, source: string) => boolean,
+  decide: (agentId: string, ruleKind: RoutingRuleKind) => RoutingDecision,
+): RoutingDecision | null {
+  const agent = findAgentByName(agents, name);
+  return agent && usable(agent.id, `design-first ${name}`) ? decide(agent.id, "agent_label") : null;
+}
+
 export function parseCommand(body: string): CommentCommand | null {
   for (const line of body.split("\n")) {
     const match = /^\s*\/paperclip\s+([a-z]+)\b(.*)$/i.exec(line);
@@ -96,9 +150,28 @@ export function resolveRoute(
   const decide = (agentId: string, ruleKind: RoutingRuleKind): RoutingDecision => ({ agentId, ruleKind, unresolved: false, warnings, fingerprint });
 
   if (commandAgentName) {
-    const agent = findAgentByName(agents, commandAgentName);
+    const agent = findAgentForLabelName(agents, commandAgentName);
     if (agent && usable(agent.id, "comment_command")) return decide(agent.id, "comment_command");
     if (!agent) warnings.push(`comment_command names unknown agent "${commandAgentName}"`);
+  }
+
+  // Design-first (2026-12-11, single Design/UX agent since agents-mcp#355):
+  // new work starts at Design/UX; Developer only after
+  // agent:design-ux:prototype-accepted (one interactive artifact, mobile +
+  // desktop). Legacy agent:design* / agent:ux* labels map to Design/UX.
+  {
+    const labels = task.labels.map((l) => normalizeName(l));
+    const has = (l: string) => labels.includes(l);
+    const designUx = designUxAgent(agents);
+    const routeDesignUx = () => designUx && usable(designUx.id, "design-first design-ux") ? decide(designUx.id, "agent_label") : null;
+    const prototypeRejected = has("agent:design-ux:prototype-rejected")
+      || has("agent:design:prototype-rejected") || has("agent:ux:prototype-rejected");
+    const prototypeOk = !prototypeRejected && (has("agent:design-ux:prototype-accepted")
+      || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
+    if (prototypeRejected) { const r = routeDesignUx(); if (r) return r; }
+    const explicitOther = labels.some((l) => /^agent:(qa|security|sysadmin|devops|marketing|marketing-manager|marketing-analyst|cmo|design-ux|design|ux)(:|$)/.test(l) && !l.includes("prototype"));
+    if (!prototypeOk && !explicitOther) { const r = routeDesignUx(); if (r) return r; }
+    if (prototypeOk && has("agent:developer")) { const r = routeNamed(agents, "developer", usable, decide); if (r) return r; }
   }
 
   const enabled = config.routingRules.filter((r) => r.enabled);
@@ -114,7 +187,7 @@ export function resolveRoute(
     for (const label of task.labels) {
       if (!label.startsWith(config.agentLabelPrefix)) continue;
       const name = label.slice(config.agentLabelPrefix.length);
-      const agent = name ? findAgentByName(agents, name) : null;
+      const agent = name ? findAgentForLabelName(agents, name) : null;
       if (agent && usable(agent.id, `label ${label}`)) return decide(agent.id, "agent_label");
       if (!agent) warnings.push(`label ${label} names unknown agent`);
     }
