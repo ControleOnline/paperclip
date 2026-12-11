@@ -42,6 +42,7 @@ export class FakeGitHub {
   columns = new Map<string, string>();
   projectOptions = [{ id: "opt-ready", name: "Ready" }, { id: "opt-review", name: "In review" }, { id: "opt-done", name: "Done" }];
   columnMoves: Array<{ itemId: string; optionId: string }> = [];
+  projectAdds: string[] = [];
   pageSize = 100;
   viewerForbidden = false;
   private seq = 1000;
@@ -223,6 +224,11 @@ export class FakeGitHub {
     }
     if (q.includes("projectV2(number:")) {
       return json({ data: { organization: { projectV2: { id: "proj-node", field: { id: "field-status", options: this.projectOptions } } } } });
+    }
+    if (q.includes("addProjectV2ItemById")) {
+      const contentId = String(body.variables.content);
+      this.projectAdds.push(contentId);
+      return json({ data: { addProjectV2ItemById: { item: { id: `item-${contentId}` } } } });
     }
     if (q.startsWith("mutation")) {
       const itemId = String(body.variables.item);

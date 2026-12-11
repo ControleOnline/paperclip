@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
-import { connectorInstanceId, inboundAllowed, normalizeName, type GitHubConnectorConfig } from "./config.js";
-import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemState } from "./github-client.js";
+import { connectorInstanceId, inboundAllowed, normalizeName, outboundAllowed, type GitHubConnectorConfig } from "./config.js";
+import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemState, type ProjectMeta } from "./github-client.js";
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
@@ -181,6 +181,50 @@ export class SyncEngine {
     }
   }
 
+  private projectMetaCache: ProjectMeta | null = null;
+
+  /**
+   * Project association (ControleOnline): an open issue outside the project
+   * that carries a routing label (label rule or agent: label) is added to
+   * the project in the first open status, so the same poll imports it.
+   * Issues already in the project are never moved here — Backlog, Blocked
+   * and every other column are untouched. Unlabelled issues are not added,
+   * so the board is not flooded with every open issue of the org. Capped
+   * per poll; the rest are picked up by later polls.
+   */
+  private async autoAddLabelledToProject(entries: RawEntry[]): Promise<number> {
+    const project = this.deps.config.project;
+    if (!project?.autoAddLabelled || !outboundAllowed(this.deps.config)) return 0;
+    const targetStatus = this.deps.config.openStatuses.find((s) => s !== "open");
+    if (!targetStatus) return 0;
+    let added = 0;
+    for (const entry of entries) {
+      if (added >= 25) break;
+      const nodeId = entry.raw.node_id;
+      if (!nodeId || entry.raw.state !== "open" || this.projectCache.has(nodeId)) continue;
+      if (!this.inScope(entry.repository)) continue;
+      const task = this.normalize(entry);
+      if (!this.deps.config.labels.every((label) => task.labels.includes(normalizeName(label)))) continue;
+      if (!(await this.labelOpens(task))) continue;
+      try {
+        this.projectMetaCache ??= await this.deps.client.projectMeta(project);
+        const option = this.projectMetaCache.options.find((o) => normalizeName(o.name) === targetStatus);
+        if (!option) {
+          this.health.warnings.push(`project auto-add: status "${targetStatus}" does not exist in project ${project.owner}#${project.number}`);
+          break;
+        }
+        const itemId = await this.deps.client.addProjectItem(this.projectMetaCache.projectId, nodeId);
+        await this.deps.client.setProjectColumn(this.projectMetaCache, itemId, option.id);
+        this.projectCache.set(nodeId, { itemId, column: option.name });
+        added += 1;
+        this.deps.ctx.logger.info("github issue added to project", { companyId: this.deps.companyId, repository: entry.repository, number: entry.raw.number, column: option.name });
+      } catch (error) {
+        this.health.warnings.push(`project auto-add failed for ${entry.repository}#${entry.raw.number}: ${errorOf(error).message}`);
+      }
+    }
+    return added;
+  }
+
   private async projectItemId(link: TaskLink): Promise<string | null> {
     const raw = await this.deps.client.getIssue(link.repository, link.number);
     if (!raw?.node_id) return null;
@@ -316,6 +360,7 @@ export class SyncEngine {
         entries.push(...raws.map((raw) => ({ raw, repository: repositoryOf(raw, repository) })));
       }
       await this.loadProjectStates(entries);
+      await this.autoAddLabelledToProject(entries);
     } catch (error) {
       recordError(this.health, { ...errorOf(error), at: this.nowIso() });
       stats.errors += 1;

@@ -300,6 +300,17 @@ export class GitHubClient {
     return { projectId: p.id, fieldId: p.field.id, options: p.field.options ?? [] };
   }
 
+  /** Adds an issue (by node id) to a Projects v2 board; returns the item id. */
+  async addProjectItem(projectId: string, contentId: string): Promise<string> {
+    const data = await this.graphql<{ addProjectV2ItemById?: { item?: { id?: string } | null } | null }>(
+      "mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }",
+      { project: projectId, content: contentId },
+    );
+    const itemId = data.addProjectV2ItemById?.item?.id;
+    if (!itemId) throw new GitHubError("provider_payload", "GitHub addProjectV2ItemById returned no item id");
+    return itemId;
+  }
+
   async setProjectColumn(meta: ProjectMeta, itemId: string, optionId: string): Promise<void> {
     await this.graphql(
       "mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) { projectV2Item { id } } }",

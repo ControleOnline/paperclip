@@ -161,6 +161,13 @@ const manifest: PaperclipPluginManifestV1 = {
             description: "Only issues in these columns are imported. Empty means any column.",
             "x-paperclip-show-when": { field: "number", notEmpty: true },
           },
+          autoAddLabelled: {
+            type: "boolean",
+            title: "Add labelled issues to the project",
+            default: false,
+            description: "On: an open issue that is not in the project yet but carries a routing label (a label rule or an agent: label) is added to the project in the first open status (e.g. Ready) and imported in the same sync. Issues already in the project are never moved by this, and unlabelled issues are not added. Needs a write-capable sync mode and Projects write permission.",
+            "x-paperclip-show-when": { field: "number", notEmpty: true },
+          },
         },
       },
       openStatuses: {
