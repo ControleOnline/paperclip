@@ -19,6 +19,7 @@ export type ImportBody = "pointer" | "full";
 
 export type RoutingRuleKind =
   | "comment_command"
+  | "repository"
   | "label"
   | "agent_label"
   | "project_column"

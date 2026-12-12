@@ -11,7 +11,7 @@ const manifest: PaperclipPluginManifestV1 = {
   apiVersion: 1,
   version: "0.3.0",
   displayName: "GitHub Issues",
-  description: "Imports GitHub issues as Paperclip issues, routes them to agents by label or project column, and writes results back under a policy.",
+  description: "Imports GitHub issues as Paperclip issues, routes them to agents by repository, label or project column, and writes results back under a policy.",
   author: "Paperclip contributors",
   categories: ["connector"],
   capabilities: [
@@ -256,19 +256,20 @@ const manifest: PaperclipPluginManifestV1 = {
           rules: {
             type: "array",
             title: "Routing rules",
-            description: "Send matching issues to another agent. state: open, closed, or reopened; reopened wins over label and column rules (only a comment command overrides it), open and closed apply when no column rule matches. project_column: a project column. label: an issue label. user_mapping: a GitHub login among the assignees.",
+            description: "Send matching issues to another agent. repository: \"owner/repo\" or just \"repo\" (case-insensitive); it beats the design-first flow and the other rules, and only a comment command or an explicit stage label (agent:qa, agent:security, agent:devops, agent:cto, ...) beats it, so a repository can belong to one agent (e.g. agents-mcp to the CTO) while the rest follows the normal flow. It decides who, not when: the column/labels still decide when a task opens, and existing tasks are re-routed only while todo and outside Backlog/Blocked. state: open, closed, or reopened; open and closed apply when no column rule matches. project_column: a project column. label: an issue label. user_mapping: a GitHub login among the assignees.",
             "x-paperclip-item-title": "{kind} = {match} → {agentId|agent}",
             items: {
               type: "object",
               "x-paperclip-layout": "row",
               properties: {
-                kind: { type: "string", title: "Type", enum: ["state", "project_column", "label", "user_mapping"] },
+                kind: { type: "string", title: "Type", enum: ["repository", "state", "project_column", "label", "user_mapping"] },
                 match: {
                   type: "string",
                   title: "Value",
                   "x-paperclip-suggestions": {
                     byField: "kind",
                     cases: {
+                      repository: { fromFields: ["/repositories"] },
                       state: { values: ["open", "closed", "reopened"] },
                       project_column: { fromFields: ["/project/columns", "/openStatuses", "/reopenStatuses"] },
                       label: { fromFields: ["/labels"] },
@@ -285,7 +286,7 @@ const manifest: PaperclipPluginManifestV1 = {
             type: "boolean",
             title: "Labels wake agents",
             default: true,
-            description: "On: labels work like columns. When a label rule (or an agent: label) picks the agent, the task is assigned to it, becomes todo (a finished round is reopened) and the agent is woken. Removing or switching the label hands the task to the agent the remaining rules pick, and wakes it when the task is open. Precedence: comment command, reopened state, label rules, agent: labels, project column, open/closed state, assignee mapping, delivery agent. A task in progress is not taken from its current agent: it gets a hand-off comment instead.",
+            description: "On: labels work like columns. When a label rule (or an agent: label) picks the agent, the task is assigned to it, becomes todo (a finished round is reopened) and the agent is woken. Removing or switching the label hands the task to the agent the remaining rules pick, and wakes it when the task is open. Precedence: comment command, explicit stage labels (agent:qa, agent:security, agent:sysadmin, agent:devops, agent:design-ux, agent:marketing, agent:cmo, agent:cto, ...), repository rules, design-first (Design/UX until prototype-accepted), reopened state, label rules, agent: labels, project column, open/closed state, assignee mapping, delivery agent as the final fallback. A task in progress is not taken from its current agent: it gets a hand-off comment instead.",
           },
           agentLabelPrefix: {
             type: "string",

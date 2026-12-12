@@ -13,7 +13,7 @@ export interface StateMappingEntry {
 }
 
 export interface RoutingRuleConfig {
-  kind: Extract<RoutingRuleKind, "label" | "project_column" | "state" | "user_mapping">;
+  kind: Extract<RoutingRuleKind, "repository" | "label" | "project_column" | "state" | "user_mapping">;
   match: string;
   agentId: string;
   enabled: boolean;
@@ -122,7 +122,9 @@ export interface ParsedConfig {
 
 const SYNC_MODES: SyncMode[] = ["import_only", "export_only", "bidirectional", "observer", "disabled"];
 const RUN_MODES: RunMode[] = ["paperclip_controlled", "symphony_compatible", "external_observer"];
-const RULE_KINDS: RoutingRuleConfig["kind"][] = ["label", "project_column", "state", "user_mapping"];
+const RULE_KINDS: RoutingRuleConfig["kind"][] = ["repository", "label", "project_column", "state", "user_mapping"];
+/** A repository rule matches "owner/repo" or just "repo" (case-insensitive). */
+const REPOSITORY_MATCH = /^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)?$/;
 const NAME = /^[A-Za-z0-9_.-]+$/;
 
 function str(value: unknown): string {
@@ -259,7 +261,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     const kind = entry.kind as RoutingRuleConfig["kind"];
     const match = str(entry.match);
     const agentId = str(entry.agentId);
-    if (!RULE_KINDS.includes(kind) || !match || !agentId) {
+    if (!RULE_KINDS.includes(kind) || !match || !agentId || (kind === "repository" && !REPOSITORY_MATCH.test(match))) {
       warnings.push(`Ignored invalid routing rule "${String(entry.kind)}:${match}"`);
       continue;
     }

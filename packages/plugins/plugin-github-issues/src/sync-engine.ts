@@ -38,6 +38,9 @@ const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
 const LABEL_ROUTES = new Set(["label", "agent_label"]);
 // Statuses a label route activates to todo; a finished round is reopened.
 const LABEL_ACTIVATES = new Set(["backlog", "blocked"]);
+// Columns a repository rule never touches: Backlog/Blocked are not work yet,
+// whatever agent the repository belongs to.
+const REPOSITORY_SKIP_COLUMNS = new Set(["backlog", "blocked"]);
 
 function reviewerIds(issue: Issue): string[] {
   return (issue.executionPolicy?.stages ?? [])
@@ -72,6 +75,10 @@ export class SyncEngine {
   // Links inside an updateLinked pass, and those already woken in it (#131).
   private passLinks = new Set<string>();
   private wokenInPass = new Set<string>();
+  // Agents already woken by a repository re-route in this sync: configuring a
+  // repository rule reassigns every todo task of that repository at once,
+  // but one agent takes one task at a time, so only the first wakes it.
+  private repositoryWokenAgents = new Set<string>();
 
   private constructor(private readonly deps: EngineDeps) {
     this.instanceId = connectorInstanceId(deps.companyId, deps.config);
@@ -530,6 +537,22 @@ export class SyncEngine {
     return reviewer.agentId ?? undefined;
   }
 
+  /**
+   * Reassign with the configured reviewer. An issue with a review already in
+   * progress refuses a reviewer change; that must not block the routing, so
+   * retry with the assignee alone and keep the current reviewer.
+   */
+  private async updateAssignee(issue: Issue, agentId: string): Promise<Issue> {
+    try {
+      return await this.updateIssue(issue.id, { assigneeAgentId: agentId, reviewerAgentId: await this.reviewerFor(agentId) });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/reviewer/i.test(message)) throw error;
+      this.health.warnings.push(`reviewer of ${issue.identifier ?? issue.id} kept: ${message}`);
+      return this.updateIssue(issue.id, { assigneeAgentId: agentId });
+    }
+  }
+
   /** #131: an open issue a label rule routes opens a task, like an open column. */
   private async labelOpens(task: ExternalTask): Promise<boolean> {
     if (!this.deps.config.labelsWake || task.state.category === "terminal") return false;
@@ -766,7 +789,11 @@ export class SyncEngine {
   private async syncRouting(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (route.fingerprint === link.routing.fingerprint || !route.agentId) return issue;
+    const previousFingerprint = link.routing.fingerprint;
     link.routing.fingerprint = route.fingerprint;
+    if (route.ruleKind === "repository" && route.agentId !== link.routing.agentId) {
+      return this.applyRepositoryRoute(link, issue, task, route, previousFingerprint);
+    }
     for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
     // #131: a label added, removed, or switched routes like a column move.
     const labelDriven = this.deps.config.labelsWake && (LABEL_ROUTES.has(route.ruleKind) || LABEL_ROUTES.has(link.routing.ruleKind));
@@ -777,6 +804,43 @@ export class SyncEngine {
     if (route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind) return issue;
     if (labelDriven) return this.applyLabelRoute(link, issue, task, route);
     return this.applyAssignment(link, issue, route);
+  }
+
+  /**
+   * A repository rule re-routes an existing task only while it is todo and
+   * outside the Backlog/Blocked columns: it changes who executes, never
+   * when. Backlog, blocked and finished tasks keep their agent and their
+   * fingerprint, so a later sync re-routes them once they are todo again.
+   * A task in progress keeps its agent and gets a hand-off comment once.
+   * The new agent is woken at most once per sync (one task per agent).
+   */
+  private async applyRepositoryRoute(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision, previousFingerprint: string): Promise<Issue> {
+    const agentId = route.agentId!;
+    const column = normalizeName(task.envelope.projectColumn ?? "");
+    if (REPOSITORY_SKIP_COLUMNS.has(column) || issue.status !== "todo") {
+      if (issue.status === "in_progress" && !REPOSITORY_SKIP_COLUMNS.has(column)) {
+        const target = (await this.agentList()).find((a) => a.id === agentId);
+        await this.comment(issue.id, `GitHub routing (repository ${task.envelope.repository}) now points to ${target?.name ?? agentId}. The current owner should hand off this issue.`);
+        return issue;
+      }
+      link.routing.fingerprint = previousFingerprint;
+      return issue;
+    }
+    const target = (await this.agentList()).find((a) => a.id === agentId);
+    const name = target?.name ?? agentId;
+    link.routing = { ruleKind: route.ruleKind, agentId, fingerprint: link.routing.fingerprint };
+    let updated = issue;
+    if (issue.assigneeAgentId !== agentId) {
+      updated = await this.updateAssignee(issue, agentId);
+      await this.comment(issue.id, `GitHub ${link.externalKey} repository (${task.envelope.repository}) routes this issue to ${name}.`);
+    }
+    const wakeDebounced = link.lastWakeAt !== null
+      && this.deps.now().getTime() - new Date(link.lastWakeAt).getTime() < this.deps.config.wakeDebounceSeconds * 1000;
+    if (!wakeDebounced && !this.repositoryWokenAgents.has(agentId)) {
+      this.repositoryWokenAgents.add(agentId);
+      await this.wake(link, updated, "github_repository_routed");
+    }
+    return updated;
   }
 
   /**
@@ -798,7 +862,7 @@ export class SyncEngine {
     link.routing = { ruleKind: route.ruleKind, agentId, fingerprint: link.routing.fingerprint };
     let updated = issue;
     if (issue.assigneeAgentId !== agentId) {
-      updated = await this.updateIssue(issue.id, { assigneeAgentId: agentId, reviewerAgentId: await this.reviewerFor(agentId) });
+      updated = await this.updateAssignee(issue, agentId);
       await this.comment(issue.id, `GitHub ${link.externalKey} labels (${route.ruleKind}) route this issue to ${name}.`);
     }
     if (!activate) {

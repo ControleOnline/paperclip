@@ -12,8 +12,12 @@ What it does:
 - Candidates: open issues that carry every label in `labels` and, when a GitHub Project is configured with
   `project.columns`, sit in one of those columns (Projects v2 single-select field, `Status` by default).
 - Copies the issue body and recent comments into the Paperclip issue, marked as untrusted input. `@mentions` are neutralized.
-- Routes each issue to an agent: comment command, `routing.rules` (`label`, `project_column`, `state`, `user_mapping`),
-  `agent:<name|url key|role>` labels, default route, triage fallback.
+- Routes each issue to an agent. Precedence: comment command, explicit stage labels (`agent:qa`, `agent:security`,
+  `agent:sysadmin`, `agent:devops`, `agent:design-ux`, `agent:marketing`, `agent:cmo`, `agent:cto`, ...), `repository`
+  rules, design-first (Design/UX until `agent:design-ux:prototype-accepted`), the other `routing.rules`
+  (`label`, `project_column`, `state`, `user_mapping`), `agent:<name|url key|role>` labels, delivery agent as the
+  final fallback, triage fallback. The delivery agent (Developer) is not where unclaimed work goes: it starts at
+  Design/UX like everything else no rule claims.
 - Imports new GitHub comments once, with provenance. Its own comments are dropped (token login or the hidden sync marker).
 - Reacts to GitHub changes: wakes the assignee when an issue becomes active, reopens (or creates a follow-up for)
   finished work when GitHub reopens it, opens a conflict instead of closing active work.
@@ -44,7 +48,7 @@ Authentication (`authMode`):
 | `routing.deliveryAgent` | agent picked in the settings panel (name, URL key, or ID also work) that receives tasks no rule routes; empty: legacy `routing.defaultAgentId`, else the agent named `Developer` |
 | `routing.reviewerAgent` | optional; agent picked in the settings panel (for example `Manager`). It becomes the issue's review stage and does not execute the task |
 | `routing.triageAgentId` | required; receives issues that match no rule |
-| `routing.rules` | `label bug → <developer id>`, `project_column QA → <qa id>`, `state reopened → <developer id>` (a reopened issue goes back to it, ahead of labels and columns; `open`/`closed` apply when no column rule matches). A rule is re-applied when the column or state changes, so `project_column Ready for production → <devops id>` hands the task to DevOps |
+| `routing.rules` | `repository ControleOnline/agents-mcp → <cto id>` (or just `agents-mcp`; case-insensitive — the repository belongs to that agent, e.g. governance work to the CTO instead of Design/UX, while explicit stage labels still hand off to QA/Security/DevOps; it decides who, not when: the column/labels still open the task, and existing tasks re-route only while `todo` and outside Backlog/Blocked, waking the agent once per sync), `label bug → <developer id>`, `project_column QA → <qa id>`, `state reopened → <developer id>` (a reopened issue goes back to it, ahead of label and column rules; `open`/`closed` apply when no column rule matches). A rule is re-applied when the column or state changes, so `project_column Ready for production → <devops id>` hands the task to DevOps |
 | issue link | every imported issue gets the GitHub issue as its external link (opens in a new tab) |
 | `routing.agentLabelPrefix` | `agent:` (default) |
 | `syncMode` | `import_only` (default, no GitHub writes) or `bidirectional` |

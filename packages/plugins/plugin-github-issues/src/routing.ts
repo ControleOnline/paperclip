@@ -39,15 +39,30 @@ export function issueStateKey(task: ExternalTask): "open" | "closed" | "reopened
 
 /**
  * Re-routing runs when this changes. The issue state counts only while a
- * `state` rule exists, so adding the rule kind did not re-route every link.
+ * `state` rule exists, and the repository only while a `repository` rule
+ * exists, so adding either rule kind re-routes the existing links once (and
+ * removing it re-routes them back) without churn when neither is configured.
  */
-export function routingFingerprint(task: ExternalTask, withState = false): string {
+export function routingFingerprint(task: ExternalTask, withState = false, withRepository = false): string {
   return hash(JSON.stringify({
     labels: [...task.labels].sort(),
     column: normalizeName(task.envelope.projectColumn ?? ""),
     assignee: task.assignees.map((a) => normalizeName(a.externalUserId)).sort(),
     ...(withState ? { state: issueStateKey(task) } : {}),
+    ...(withRepository ? { repository: normalizeName(task.envelope.repository ?? "") } : {}),
   }));
+}
+
+/**
+ * A `repository` rule match: "owner/repo" matches that repository exactly,
+ * a bare "repo" matches the repository name under any owner. Both forms are
+ * case-insensitive, against the task envelope repository ("owner/repo").
+ */
+export function repositoryMatches(match: string, repository: string): boolean {
+  const wanted = normalizeName(match);
+  const actual = normalizeName(repository ?? "");
+  if (!wanted || !actual) return false;
+  return wanted.includes("/") ? wanted === actual : wanted === actual.split("/").pop();
 }
 
 export function findAgentByName(agents: RoutableAgent[], name: string): RoutableAgent | null {
@@ -124,6 +139,19 @@ export function parseCommand(body: string): CommentCommand | null {
   return null;
 }
 
+/**
+ * Explicit stage labels (agent:<stage>) are hand-offs of the flow: they win
+ * over a repository rule, so QA/Security/DevOps/... still receive a task of a
+ * repository that otherwise belongs to another agent. agent:developer is not
+ * a stage here: it is the delivery default the design-first flow releases.
+ */
+const STAGE_AGENTS = new Set([
+  "qa", "security", "sysadmin", "devops",
+  "design-ux", "design", "ux",
+  "marketing", "marketing-manager", "marketing-analyst", "cmo",
+  "cto", "ceo", "manager",
+]);
+
 export function resolveRoute(
   task: ExternalTask,
   config: GitHubConnectorConfig,
@@ -131,8 +159,10 @@ export function resolveRoute(
   commandAgentName: string | null = null,
 ): RoutingDecision {
   const warnings: string[] = [];
-  const stateRules = config.routingRules.filter((r) => r.enabled && r.kind === "state");
-  const fingerprint = routingFingerprint(task, stateRules.length > 0);
+  const enabled = config.routingRules.filter((r) => r.enabled);
+  const stateRules = enabled.filter((r) => r.kind === "state");
+  const repositoryRules = enabled.filter((r) => r.kind === "repository");
+  const fingerprint = routingFingerprint(task, stateRules.length > 0, repositoryRules.length > 0);
   const stateKey = issueStateKey(task);
   const byId = new Map(agents.map((a) => [a.id, a]));
   const usable = (agentId: string, source: string): boolean => {
@@ -149,34 +179,82 @@ export function resolveRoute(
   };
   const decide = (agentId: string, ruleKind: RoutingRuleKind): RoutingDecision => ({ agentId, ruleKind, unresolved: false, warnings, fingerprint });
 
+  // Precedence (2026-12-12): comment command > explicit stage label >
+  // repository rule > design-first > the other rules > delivery agent.
+  // The delivery agent (Developer) is only the final fallback: work no rule
+  // claims still starts at Design/UX, it does not go straight to Developer.
   if (commandAgentName) {
     const agent = findAgentForLabelName(agents, commandAgentName);
     if (agent && usable(agent.id, "comment_command")) return decide(agent.id, "comment_command");
     if (!agent) warnings.push(`comment_command names unknown agent "${commandAgentName}"`);
   }
 
+  const labels = task.labels.map((l) => normalizeName(l));
+  const has = (l: string) => labels.includes(l);
+  const prefix = config.agentLabelPrefix || "agent:";
+  const designUx = designUxAgent(agents);
+  // A paused Design/UX still owns its queue (ControleOnline, 2026-12-12):
+  // design-first work is assigned to it and waits there instead of falling
+  // through to the Developer. The host refuses wakeups for a paused agent,
+  // so assignment alone never starts a run. Terminated stays unavailable.
+  const designUxUsable = designUx !== null && designUx.status !== "terminated" && designUx.status !== "pending_approval";
+  const routeDesignUx = () => designUx && designUxUsable ? decide(designUx.id, "agent_label") : null;
   // Design-first (2026-12-11, single Design/UX agent since agents-mcp#355):
   // new work starts at Design/UX; Developer only after
   // agent:design-ux:prototype-accepted (one interactive artifact, mobile +
   // desktop). Legacy agent:design* / agent:ux* labels map to Design/UX.
-  {
-    const labels = task.labels.map((l) => normalizeName(l));
-    const has = (l: string) => labels.includes(l);
-    const designUx = designUxAgent(agents);
-    const routeDesignUx = () => designUx && usable(designUx.id, "design-first design-ux") ? decide(designUx.id, "agent_label") : null;
-    const prototypeRejected = has("agent:design-ux:prototype-rejected")
-      || has("agent:design:prototype-rejected") || has("agent:ux:prototype-rejected");
-    const prototypeOk = !prototypeRejected && (has("agent:design-ux:prototype-accepted")
-      || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
-    if (prototypeRejected) { const r = routeDesignUx(); if (r) return r; }
-    const explicitOther = labels.some((l) => /^agent:(qa|security|sysadmin|devops|marketing|marketing-manager|marketing-analyst|cmo|design-ux|design|ux)(:|$)/.test(l) && !l.includes("prototype"));
-    if (!prototypeOk && !explicitOther) { const r = routeDesignUx(); if (r) return r; }
-    if (prototypeOk && has("agent:developer")) { const r = routeNamed(agents, "developer", usable, decide); if (r) return r; }
+  const prototypeRejected = has("agent:design-ux:prototype-rejected")
+    || has("agent:design:prototype-rejected") || has("agent:ux:prototype-rejected");
+  const prototypeOk = !prototypeRejected && (has("agent:design-ux:prototype-accepted")
+    || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
+
+  // Explicit stage labels, hand-offs included. Only the bare agent:<stage>
+  // assigns: a suffixed label is a verdict (agent:design-ux:rejected goes
+  // back to the Developer, agent:qa:approved waits for the next stage), but
+  // it still counts as explicit work, so design-first does not claim it. A
+  // rejected prototype is the Design/UX stage asking for another round; an
+  // accepted one is not a stage (it releases the Developer below, after the
+  // repository rule).
+  let explicitStage = false;
+  if (prototypeRejected) {
+    explicitStage = true;
+    const r = routeDesignUx();
+    if (r) return r;
+  }
+  for (const label of labels) {
+    if (!label.startsWith(prefix)) continue;
+    const [name, ...suffix] = label.slice(prefix.length).split(":");
+    if (!name || !STAGE_AGENTS.has(name) || suffix.includes("prototype-accepted") || suffix.includes("prototype-rejected")) continue;
+    explicitStage = true;
+    if (suffix.length > 0) continue;
+    const agent = findAgentForLabelName(agents, name);
+    if (agent && designUx && agent.id === designUx.id && designUxUsable) return decide(agent.id, "agent_label");
+    if (agent && usable(agent.id, `label ${label}`)) return decide(agent.id, "agent_label");
+    if (!agent) warnings.push(`label ${label} names unknown agent`);
   }
 
-  const enabled = config.routingRules.filter((r) => r.enabled);
-  // A reopened issue goes back to its fixer, whatever label or column it still
-  // carries; only a comment command overrides it.
+  // Repository rules: a repository belongs to one agent (e.g.
+  // ControleOnline/agents-mcp -> CTO, who executes the governance work
+  // instead of Design/UX/Developer). It decides who, not when: the column
+  // and labels still decide when a task opens.
+  for (const rule of repositoryRules) {
+    if (repositoryMatches(rule.match, task.envelope.repository) && usable(rule.agentId, `repository ${rule.match}`)) {
+      return decide(rule.agentId, "repository");
+    }
+  }
+
+  if (prototypeOk && has("agent:developer")) {
+    const r = routeNamed(agents, "developer", usable, decide);
+    if (r) return r;
+  }
+  if (!prototypeOk && !explicitStage) {
+    const r = routeDesignUx();
+    if (r) return r;
+  }
+
+  // A reopened issue goes back to its fixer, whatever label rule or column
+  // it still carries; a comment command, a stage label, a repository rule
+  // and the design-first flow above still win over it.
   for (const rule of stateRules) {
     if (stateKey === "reopened" && normalizeName(rule.match) === "reopened" && usable(rule.agentId, `state ${rule.match}`)) return decide(rule.agentId, "state");
   }
