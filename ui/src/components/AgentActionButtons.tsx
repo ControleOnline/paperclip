@@ -124,31 +124,6 @@ export function ClearErrorButton({
   );
 }
 
-export function ReleaseQuotaRetryButton({
-  onClick,
-  disabled,
-  size = "sm",
-}: {
-  onClick: () => void;
-  disabled?: boolean;
-  size?: "sm" | "default";
-}) {
-  return (
-    <Button
-      variant="outline"
-      size={size}
-      onClick={onClick}
-      disabled={disabled}
-      className="border-amber-600/60 text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:border-amber-500/50 dark:text-amber-400 dark:hover:bg-amber-950/30"
-      aria-label="Release quota retry"
-      title="Release scheduled retry runs waiting for quota"
-    >
-      <RotateCcw className="h-3.5 w-3.5 sm:mr-1" />
-      <span className="hidden sm:inline">Liberar retry</span>
-    </Button>
-  );
-}
-
 function duplicateInstructionFilePath(
   _bundle: AgentInstructionsBundle,
   summary: AgentInstructionsFileSummary,
@@ -386,30 +361,6 @@ export function AgentActionButtons({
     },
   });
 
-  const releaseQuotaRetry = useMutation({
-    mutationFn: () => agentsApi.releaseQuotaRetry(agent.id, resolvedCompanyId ?? undefined),
-    onSuccess: (data) => {
-      onActionError?.(null);
-      invalidateAgent();
-      pushToast({
-        title: "Quota retry released",
-        body: data.message,
-        tone: "success",
-      });
-    },
-    onError: (err) => {
-      reportError(err instanceof Error ? err.message : "Failed to release quota retry");
-    },
-  });
-
-  const handleReleaseQuotaRetry = useCallback(() => {
-    if (releaseQuotaRetry.isPending) return;
-    const confirmed = window.confirm("Release all scheduled retry runs waiting for quota?");
-    if (confirmed) {
-      releaseQuotaRetry.mutate();
-    }
-  }, [releaseQuotaRetry]);
-
   const isPendingApproval = agent.status === "pending_approval";
   const disabled = actionsDisabled || agentAction.isPending;
   const assignAndRunDisabled = disabled || isPendingApproval || workActionsDisabled || agent.status === "terminated";
@@ -529,25 +480,6 @@ export function AgentActionButtons({
                 <Pause className={icon} />
                 Pause
               </button>
-            )}
-            {!isPaused && (
-              <>
-                <div role="separator" className="-mx-1 my-1 h-px bg-border" />
-                <button
-                  type="button"
-                  className={cn(item, "text-amber-700 dark:text-amber-400")}
-                  disabled={releaseQuotaRetry.isPending || isPaused || agent.status === "terminated"}
-                  title="Release scheduled retry runs waiting for quota"
-                  onClick={select(() => handleReleaseQuotaRetry())}
-                >
-                  {releaseQuotaRetry.isPending ? (
-                    <Loader2 className={cn(icon, "text-amber-700 dark:text-amber-400 animate-spin")} />
-                  ) : (
-                    <RotateCcw className={cn(icon, "text-amber-700 dark:text-amber-400")} />
-                  )}
-                  Liberar retry
-                </button>
-              </>
             )}
             <div role="separator" className="-mx-1 my-1 h-px bg-border" />
             {menuItems.map(({ label, icon: Icon, onSelect, disabled: itemDisabled }) => (
