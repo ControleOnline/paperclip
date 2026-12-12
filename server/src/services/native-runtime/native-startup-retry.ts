@@ -103,6 +103,8 @@ function foldLimitEvidence(
 /**
  * The latest known provider limit for this agent, from the current failure or
  * from the agent's recent runs. A later successful run clears older evidence.
+ * When a subscription is merged into a new one, evidence from before the merge
+ * is stale and should be discarded by passing a cutoffTime.
  */
 export async function agentProviderLimitCooldown(db: Db, input: {
   companyId: string;
@@ -111,8 +113,11 @@ export async function agentProviderLimitCooldown(db: Db, input: {
   runId?: string;
   failure?: ProviderFailure | null;
   now: Date;
+  /** Discard evidence observed before this time (e.g., from a merged subscription). */
+  subscriptionCutoffAt?: Date;
 }): Promise<AgentProviderLimitCooldown | null> {
   const now = input.now.getTime();
+  const cutoffMs = input.subscriptionCutoffAt?.getTime() ?? 0;
   const rows = await db
     .select({
       id: heartbeatRuns.id,
@@ -130,7 +135,8 @@ export async function agentProviderLimitCooldown(db: Db, input: {
     ))
     .orderBy(desc(sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})`))
     .limit(LIMIT_EVIDENCE_ROWS);
-  return foldLimitEvidence(rows, limitEvidence(input.failure ?? null, input.now, input.runId ?? null), now);
+  const filtered = cutoffMs > 0 ? rows.filter(row => row.observedAt.getTime() >= cutoffMs) : rows;
+  return foldLimitEvidence(filtered, limitEvidence(input.failure ?? null, input.now, input.runId ?? null), now);
 }
 
 /**

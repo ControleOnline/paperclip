@@ -1,10 +1,10 @@
 import type { Db } from "@paperclipai/db";
-import { agents, heartbeatRuns } from "@paperclipai/db";
+import { agents, heartbeatRuns, aiSubscriptions } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { agentProviderLimitCooldown } from "../native-runtime/native-startup-retry.js";
 import { parseObject } from "../../adapters/utils.js";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNotNull, max } from "drizzle-orm";
 import {
   applyModelFallbackAfterFailure, hasNextModelOption, modelSwitchedSince, SHORT_LIMIT_MAX_MS,
 } from "../model-fallback.js";
@@ -34,6 +34,21 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     releaseIssueExecutionAndPromote, finalizeAgentStatus,
   } = deps;
 
+  /** Get the cutoff time for discarding evidence from merged subscriptions. */
+  async function subscriptionMergedCutoffTime(companyId: string): Promise<Date | undefined> {
+    try {
+      const [result] = await db
+        .select({ maxCreatedAt: max(aiSubscriptions.createdAt) })
+        .from(aiSubscriptions)
+        .where(and(eq(aiSubscriptions.companyId, companyId), isNotNull(aiSubscriptions.mergedIntoId)));
+      return result?.maxCreatedAt ?? undefined;
+    } catch (err) {
+      // If we can't get the merge cutoff, continue without it.
+      logger.debug({ err, companyId }, "could not determine subscription merge cutoff");
+      return undefined;
+    }
+  }
+
   /**
    * An agent whose provider account recently reported an exhausted allowance
    * would fail new work the same way. Before any workspace or provider work,
@@ -50,8 +65,9 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
     if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
     const now = new Date();
+    const subscriptionCutoffAt = await subscriptionMergedCutoffTime(run.companyId);
     const cooldown = await agentProviderLimitCooldown(db, {
-      companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
+      companyId: run.companyId, agentId: run.agentId, runId: run.id, now, subscriptionCutoffAt,
     }).catch((err: unknown) => {
       // Missing evidence must not stop work; the provider still reports its own limit.
       logger.warn({ err, runId: run.id }, "provider limit evidence unavailable before dispatch");
