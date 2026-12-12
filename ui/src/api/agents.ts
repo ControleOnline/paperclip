@@ -193,6 +193,8 @@ export const agentsApi = {
   resume: (id: string, companyId?: string) => api.post<Agent>(agentPath(id, companyId, "/resume"), {}),
   clearError: (id: string, companyId?: string) =>
     api.post<ClearAgentErrorResponse>(agentPath(id, companyId, "/clear-error"), {}),
+  releaseQuotaRetry: (id: string, companyId?: string) =>
+    api.post<{ releasedCount: number; alreadyPromotedCount: number; totalAttempted: number; message: string }>(agentPath(id, companyId, "/release-quota-retry"), {}),
   approve: (id: string, companyId?: string) => api.post<Agent>(agentPath(id, companyId, "/approve"), {}),
   terminate: (id: string, companyId?: string) => api.post<Agent>(agentPath(id, companyId, "/terminate"), {}),
   remove: (id: string, companyId?: string) => api.delete<{ ok: true }>(agentPath(id, companyId)),

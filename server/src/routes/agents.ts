@@ -6045,6 +6045,57 @@ export function agentRoutes(
     res.json(redactAgentRowForResponse(agent));
   });
 
+  router.post("/agents/:id/release-quota-retry", async (req, res) => {
+    assertBoard(req);
+    const id = req.params.id as string;
+    const existing = await getAccessibleAgent(req, res, id);
+    if (!existing) {
+      return;
+    }
+
+    const scheduledRetries = await db.query.heartbeatRuns.findMany({
+      where: and(
+        eq(heartbeatRuns.agentId, id),
+        eq(heartbeatRuns.status, "scheduled_retry"),
+      ),
+    });
+
+    if (scheduledRetries.length === 0) {
+      res.status(409).json({ error: "No scheduled retries found for this agent" });
+      return;
+    }
+
+    const promotionResults = [];
+    for (const run of scheduledRetries) {
+      const result = await heartbeat.retryScheduledRetryNow(run.id, run.companyId);
+      promotionResults.push(result);
+    }
+
+    const successCount = promotionResults.filter(r => r.outcome === "promoted").length;
+    const alreadyPromotedCount = promotionResults.filter(r => r.outcome === "already_promoted").length;
+
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: "user",
+      actorId: req.actor.userId ?? "board",
+      action: "agent.quota_retry_released",
+      entityType: "agent",
+      entityId: existing.id,
+      details: {
+        releasedCount: successCount,
+        alreadyPromotedCount,
+        totalAttempted: scheduledRetries.length,
+      },
+    });
+
+    res.json({
+      releasedCount: successCount,
+      alreadyPromotedCount,
+      totalAttempted: scheduledRetries.length,
+      message: `Released ${successCount} scheduled retries${alreadyPromotedCount > 0 ? ` (${alreadyPromotedCount} already promoted)` : ""}`,
+    });
+  });
+
   router.post("/agents/:id/approve", async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
