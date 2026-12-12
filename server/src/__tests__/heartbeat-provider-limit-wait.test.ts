@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { createProviderLimitWait } from "../services/heartbeat/provider-limit-wait.js";
+import { advanceStaleProviderLimitRetries, createProviderLimitWait } from "../services/heartbeat/provider-limit-wait.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
@@ -334,5 +334,31 @@ describePostgres("heartbeat provider usage limit wait", () => {
     const held = await wake(same);
     expect(dispatched.has(held.id)).toBe(false);
     expect(held).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait" });
+  }, 60_000);
+
+  // ControleOnline fork (#158): a wait scheduled before the agent moved to another adapter.
+  it("brings forward a scheduled wait retry once the limit belongs to another adapter", async () => {
+    const stale = await seed([{ ...rateLimited(5), runnerProfileJson: { adapterDispatch: { adapterType } } }]);
+    const held = await wake(stale);
+    expect(held).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait" });
+    const kept = await seed([{ ...rateLimited(5), runnerProfileJson: { adapterDispatch: { adapterType } } }]);
+    expect(await wake(kept)).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait" });
+    // The limit that holds the first wait turns out to belong to another adapter.
+    const sourceRunId = String((held.resultJson as { providerLimitWait: { sourceRunId: string } }).providerLimitWait.sourceRunId);
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { adapterDispatch: { adapterType: "gemini_local" } } })
+      .where(eq(heartbeatRuns.id, sourceRunId));
+
+    const now = new Date();
+    const advanced = await advanceStaleProviderLimitRetries(db, {}, now);
+    const retryOf = async (agentId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)))
+      .find(run => run.retryOfRunId != null && run.scheduledRetryReason === "ai_connection_pool_wait")!;
+    const staleRetry = await retryOf(stale.agentId);
+    const keptRetry = await retryOf(kept.agentId);
+    expect(advanced).toContain(staleRetry.id);
+    expect(advanced).not.toContain(keptRetry.id);
+    expect(staleRetry.scheduledRetryAt!.getTime()).toBe(now.getTime());
+    expect(keptRetry.scheduledRetryAt!.getTime()).toBeGreaterThan(now.getTime() + 30 * 60_000);
+    // Idempotent: nothing is left to bring forward.
+    expect(await advanceStaleProviderLimitRetries(db, { companyId: stale.companyId }, now)).toEqual([]);
   }, 60_000);
 });

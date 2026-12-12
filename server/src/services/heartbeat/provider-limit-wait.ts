@@ -4,7 +4,8 @@ import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { agentProviderLimitCooldown } from "../native-runtime/native-startup-retry.js";
 import { parseObject } from "../../adapters/utils.js";
-import { and, eq } from "drizzle-orm";
+import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
+import { and, eq, gt, isNotNull } from "drizzle-orm";
 import {
   applyModelFallbackAfterFailure, hasNextModelOption, modelSwitchedSince, SHORT_LIMIT_MAX_MS,
 } from "../model-fallback.js";
@@ -60,7 +61,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     if (!cooldown) return false;
     // ControleOnline fork (#5): the limit belonged to the model the agent used
     // then. An agent that moved to another model option since must not wait.
-    if (await modelChangedSinceLimit(agent, cooldown.sourceRunId)) return false;
+    if (await modelChangedSinceLimit(db, agent, cooldown.sourceRunId)) return false;
     const resetAt = cooldown.resetAt.toISOString();
     // #97: an agent with a model option left does not wait out a long limit.
     // It moves to that option now and this work starts again on it.
@@ -138,27 +139,90 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     return true;
   }
 
-  async function modelChangedSinceLimit(agent: Agent, sourceRunId: string | null | undefined): Promise<boolean> {
-    if (!sourceRunId) return false;
-    const [source] = await db
-      .select({
-        finishedAt: heartbeatRuns.finishedAt, updatedAt: heartbeatRuns.updatedAt,
-        runnerProfileJson: heartbeatRuns.runnerProfileJson,
-      })
-      .from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.id, sourceRunId), eq(heartbeatRuns.companyId, agent.companyId)))
-      .limit(1);
-    if (!source) return false;
-    // #156: an operator who moves the agent to another adapter (for example
-    // from a Gemini option back to Claude) leaves no fallback state, but the
-    // limit belonged to the adapter the source run used.
-    if (limitBelongsToOtherModel(agent, source)) return true;
-    if (!parseObject(agent.runtimeConfig).modelFallbackState) return false;
-    const observedAt = source.finishedAt ?? source.updatedAt;
-    return Boolean(observedAt && modelSwitchedSince(agent, observedAt));
-  }
-
   return { deferRunForProviderLimit };
+}
+
+async function modelChangedSinceLimit(db: Db, agent: Agent, sourceRunId: string | null | undefined): Promise<boolean> {
+  if (!sourceRunId) return false;
+  const [source] = await db
+    .select({
+      finishedAt: heartbeatRuns.finishedAt, updatedAt: heartbeatRuns.updatedAt,
+      runnerProfileJson: heartbeatRuns.runnerProfileJson,
+    })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, sourceRunId), eq(heartbeatRuns.companyId, agent.companyId)))
+    .limit(1);
+  if (!source) return false;
+  // #156: an operator who moves the agent to another adapter (for example
+  // from a Gemini option back to Claude) leaves no fallback state, but the
+  // limit belonged to the adapter the source run used.
+  if (limitBelongsToOtherModel(agent, source)) return true;
+  if (!parseObject(agent.runtimeConfig).modelFallbackState) return false;
+  const observedAt = source.finishedAt ?? source.updatedAt;
+  return Boolean(observedAt && modelSwitchedSince(agent, observedAt));
+}
+
+/**
+ * ControleOnline fork (#158): a wait retry is scheduled once, for the reported
+ * reset. When the wait stops holding before then (the agent moved to another
+ * adapter or model option, or the retry was scheduled before that rule
+ * existed), the retry would still keep the agent's task slot until the old
+ * reset. Bring such retries forward to now so the due-retry promotion starts
+ * them; the dispatch gate re-checks the limit when they run. A wait that still
+ * holds keeps its time.
+ */
+export async function advanceStaleProviderLimitRetries(
+  db: Db,
+  scope: { companyId?: string } = {},
+  now = new Date(),
+): Promise<string[]> {
+  const waiting = await db
+    .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, retryOfRunId: heartbeatRuns.retryOfRunId })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.status, "scheduled_retry"),
+      eq(heartbeatRuns.scheduledRetryReason, AI_CONNECTION_POOL_WAIT_RETRY_REASON),
+      gt(heartbeatRuns.scheduledRetryAt, now),
+      isNotNull(heartbeatRuns.retryOfRunId),
+      scope.companyId ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
+    ))
+    .limit(100);
+  const advanced: string[] = [];
+  for (const retry of waiting) {
+    try {
+      const [cancelled] = await db
+        .select({ errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, retry.retryOfRunId!))
+        .limit(1);
+      if (cancelled?.errorCode !== "provider_limit_wait") continue;
+      const sourceRunId = text(parseObject(parseObject(cancelled.resultJson).providerLimitWait).sourceRunId);
+      if (!sourceRunId) continue;
+      const [agent] = await db.select().from(agents).where(eq(agents.id, retry.agentId)).limit(1);
+      if (!agent || !(await modelChangedSinceLimit(db, agent, sourceRunId))) continue;
+      // The schedule change and its dispatch signal must share a transaction.
+      const updated = await db.transaction(async (tx) => {
+        const rows = await tx
+          .update(heartbeatRuns)
+          .set({ scheduledRetryAt: now, updatedAt: now })
+          .where(and(
+            eq(heartbeatRuns.id, retry.id),
+            eq(heartbeatRuns.status, "scheduled_retry"),
+            gt(heartbeatRuns.scheduledRetryAt, now),
+          ))
+          .returning({ id: heartbeatRuns.id });
+        if (rows.length > 0) await notifyScheduledRetryDispatch(tx, { companyId: agent.companyId, runId: retry.id });
+        return rows;
+      });
+      if (updated.length > 0) {
+        advanced.push(retry.id);
+        logger.info({ runId: retry.id, sourceRunId }, "provider limit wait no longer holds; retry brought forward");
+      }
+    } catch (err) {
+      logger.warn({ err, runId: retry.id }, "failed to re-check a provider limit wait retry");
+    }
+  }
+  return advanced;
 }
 
 /**
