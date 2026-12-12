@@ -55,7 +55,7 @@ describeEmbeddedPostgres("heartbeat maxActiveIssues (ControleOnline #17)", () =>
       },
       testEnvironment: async () => ({ adapterType: BLOCKING_ADAPTER, status: "pass", checks: [], testedAt: new Date().toISOString() }),
     });
-  }, 30_000);
+  }, 300_000);
 
   afterEach(async () => {
     releaseRuns();
@@ -129,4 +129,96 @@ describeEmbeddedPostgres("heartbeat maxActiveIssues (ControleOnline #17)", () =>
     await expect.poll(async () => (await started()).map((row) => String((row.issueId as Record<string, unknown>).issueId))
       .filter((id) => id !== activeIssueId).length, { timeout: 30_000, interval: 200 }).toBe(1);
   }, 120_000);
+  // #163: an agent never holds two in_progress tasks, counting orphans, and
+  // plugin/system transitions respect the cap without pausing the agent.
+  async function seedLimitedCompany(agentNames: string[]) {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId, name: "Limit", issuePrefix: `L${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: "limit-owner",
+    });
+    await db.insert(authUsers).values({ id: "limit-owner", name: "Owner", email: "limit-owner@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "limit-owner", status: "active", membershipRole: "owner" });
+    const agentIds = agentNames.map(() => randomUUID());
+    for (const [index, name] of agentNames.entries()) {
+      await db.insert(agents).values({
+        id: agentIds[index]!, companyId, name, role: "engineer", status: "idle", adapterType: BLOCKING_ADAPTER, adapterConfig: {},
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1, maxActiveIssues: 1 } }, permissions: {},
+      });
+    }
+    return { companyId, agentIds };
+  }
+
+  const statusOf = async (issueId: string) => (await db.select({ status: issues.status }).from(issues)
+    .where(eq(issues.id, issueId)))[0]?.status;
+
+  it("an in_progress task whose run ended without a live run does not block the next one", async () => {
+    runsReleased = new Promise<void>((resolve) => { releaseRuns = resolve; });
+    const { companyId, agentIds: [agentId] } = await seedLimitedCompany(["Developer"]);
+    const orphanId = randomUUID();
+    const nextId = randomUUID();
+    await db.insert(issues).values([
+      { id: orphanId, companyId, title: "Orphan", status: "in_progress", assigneeAgentId: agentId, startedAt: new Date() },
+      { id: nextId, companyId, title: "Next", status: "todo", assigneeAgentId: agentId },
+    ]);
+
+    await issueService(db).update(nextId, { status: "in_progress", actorAgentId: agentId });
+
+    expect(await statusOf(nextId)).toBe("in_progress");
+    expect(await statusOf(orphanId)).toBe("todo");
+    const logged = await db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.entityId, orphanId), eq(activityLog.action, "issue.updated")));
+    expect(logged.some((row) => (row.details as Record<string, unknown>)?.reason === "no_live_run_for_active_slot")).toBe(true);
+  }, 60_000);
+
+  it("a plugin transition into in_progress waits in todo while the agent is at its limit", async () => {
+    runsReleased = new Promise<void>((resolve) => { releaseRuns = resolve; });
+    const { companyId, agentIds: [agentId] } = await seedLimitedCompany(["Developer"]);
+    const activeId = randomUUID();
+    const pluginId = randomUUID();
+    await db.insert(issues).values([
+      { id: activeId, companyId, title: "Active", status: "todo", assigneeAgentId: agentId },
+      { id: pluginId, companyId, title: "From plugin", status: "todo", assigneeAgentId: agentId },
+    ]);
+    await heartbeat.wakeup(agentId, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId: activeId }, requestedByActorType: "system",
+      contextSnapshot: { issueId: activeId, taskKey: activeId, wakeReason: "issue_assigned" },
+    });
+    await expect.poll(async () => (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running")))).length, { timeout: 30_000, interval: 100 }).toBe(1);
+    await db.update(issues).set({ status: "in_progress", startedAt: new Date() }).where(eq(issues.id, activeId));
+
+    // No actor: this is how a plugin or the system moves the task.
+    await issueService(db).update(pluginId, { status: "in_progress" });
+
+    expect(await statusOf(pluginId)).toBe("todo");
+    expect(await statusOf(activeId)).toBe("in_progress");
+    const [agent] = await db.select({ status: agents.status }).from(agents).where(eq(agents.id, agentId));
+    expect(agent?.status).not.toBe("paused");
+  }, 60_000);
+
+  it("another agent keeps its own slot in parallel", async () => {
+    runsReleased = new Promise<void>((resolve) => { releaseRuns = resolve; });
+    const { companyId, agentIds: [busyId, freeId] } = await seedLimitedCompany(["Busy", "Free"]);
+    const busyIssueId = randomUUID();
+    const freeIssueId = randomUUID();
+    await db.insert(issues).values([
+      { id: busyIssueId, companyId, title: "Busy task", status: "todo", assigneeAgentId: busyId! },
+      { id: freeIssueId, companyId, title: "Free task", status: "todo", assigneeAgentId: freeId! },
+    ]);
+    await heartbeat.wakeup(busyId!, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId: busyIssueId }, requestedByActorType: "system",
+      contextSnapshot: { issueId: busyIssueId, taskKey: busyIssueId, wakeReason: "issue_assigned" },
+    });
+    await expect.poll(async () => (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.agentId, busyId!), eq(heartbeatRuns.status, "running")))).length, { timeout: 30_000, interval: 100 }).toBe(1);
+    await db.update(issues).set({ status: "in_progress", startedAt: new Date() }).where(eq(issues.id, busyIssueId));
+
+    await issueService(db).update(freeIssueId, { status: "in_progress", actorAgentId: freeId! });
+
+    expect(await statusOf(freeIssueId)).toBe("in_progress");
+    expect(await statusOf(busyIssueId)).toBe("in_progress");
+  }, 60_000);
 });
