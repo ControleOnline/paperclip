@@ -5,7 +5,7 @@ import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemSt
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
-import { hash, isAgentUnavailable, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { columnTriggerRule, hash, isAgentUnavailable, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, renderPacket, renderPointer, renderRejection, renderTitle } from "./task-packet.js";
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
@@ -431,7 +431,7 @@ export class SyncEngine {
     if (link) return this.updateLinked(link, task);
     // Only a status that opens a task creates one, or a label rule (#131).
     if (!fromCandidates || !this.isCandidate(task)) return "skipped";
-    if (task.state.category !== "active" && !(await this.labelOpens(task))) return "skipped";
+    if (task.state.category !== "active" && !(await this.labelOpens(task)) && !(await this.columnOpens(task))) return "skipped";
     if (this.deps.config.syncMode === "observer") return "skipped";
     return this.importTask(task);
   }
@@ -456,6 +456,8 @@ export class SyncEngine {
   private initialStatus(task: ExternalTask, route?: RoutingDecision): Issue["status"] {
     if (this.deps.config.runMode !== "symphony_compatible") return "backlog";
     if (task.state.category === "active") return "todo";
+    // #165: a column trigger (Deploy HLG -> DevOps) imports as todo.
+    if (route && this.isColumnTrigger(task, route)) return "todo";
     // #131: a label route activates the imported task like an open column.
     return this.deps.config.labelsWake && route && LABEL_ROUTES.has(route.ruleKind) && task.state.category !== "terminal" ? "todo" : "backlog";
   }
@@ -536,6 +538,17 @@ export class SyncEngine {
     return LABEL_ROUTES.has(resolveRoute(task, this.deps.config, await this.agentList()).ruleKind);
   }
 
+  /** #165: the route is a reopen-status column trigger (Deploy HLG/Deploy). */
+  private isColumnTrigger(task: ExternalTask, route: RoutingDecision): boolean {
+    return route.ruleKind === "project_column" && columnTriggerRule(task, this.deps.config) !== null;
+  }
+
+  /** #165: an unlinked issue already in a trigger column opens a task. */
+  private async columnOpens(task: ExternalTask): Promise<boolean> {
+    if (task.state.category === "terminal" || !columnTriggerRule(task, this.deps.config)) return false;
+    return this.isColumnTrigger(task, resolveRoute(task, this.deps.config, await this.agentList()));
+  }
+
   async importTask(task: ExternalTask): Promise<ApplyOutcome> {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (!route.agentId) throw new GitHubError("config_invalid", `no routing target for ${task.externalKey}; configure routing.deliveryAgent`);
@@ -611,7 +624,7 @@ export class SyncEngine {
       recordError(this.health, { ...errorOf(error), message: `backlink ${task.externalKey}: ${errorOf(error).message}`, at: now });
     }
     transitionLink(link, "healthy", "first_sync_ok", now);
-    if (task.state.category === "active" || (this.deps.config.labelsWake && LABEL_ROUTES.has(route.ruleKind))) await this.wake(link, issue, "github_issue_imported");
+    if (task.state.category === "active" || this.isColumnTrigger(task, route) || (this.deps.config.labelsWake && LABEL_ROUTES.has(route.ruleKind))) await this.wake(link, issue, "github_issue_imported");
     await this.links.save(link);
     await this.deps.ctx.activity.log({
       companyId: this.deps.companyId,
@@ -765,17 +778,32 @@ export class SyncEngine {
 
   private async syncRouting(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
-    if (route.fingerprint === link.routing.fingerprint || !route.agentId) return issue;
+    if (!route.agentId) return issue;
+    // #165: a task already sitting in a trigger column that was never woken
+    // for it (e.g. Deploy in backlog) still fires once, even when the
+    // routing fingerprint is unchanged. A task the trigger already woke
+    // (lastWakeAt) and that moved on to in_review/done does not re-fire
+    // while it stays in the column.
+    const columnWaiting = this.isColumnTrigger(task, route)
+      && ["backlog", "blocked", "done", "in_review", "cancelled"].includes(issue.status);
+    if (route.fingerprint === link.routing.fingerprint && !(columnWaiting && !link.lastWakeAt)) return issue;
     link.routing.fingerprint = route.fingerprint;
     for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
     // #131: a label added, removed, or switched routes like a column move.
+    // #165: a column trigger (Deploy HLG/Deploy) routes the same way, so the
+    // board move activates/reopens and wakes the rule's agent (DevOps).
     const labelDriven = this.deps.config.labelsWake && (LABEL_ROUTES.has(route.ruleKind) || LABEL_ROUTES.has(link.routing.ruleKind));
-    if (!labelDriven && (route.ruleKind === "default_route" || route.ruleKind === "triage_fallback")) return issue;
+    const columnDriven = this.isColumnTrigger(task, route);
+    if (!labelDriven && !columnDriven && (route.ruleKind === "default_route" || route.ruleKind === "triage_fallback")) return issue;
     // #92: the same decision as before is not a new routing. A change that
     // leaves the rule's agent as it was (another label, an assignee, a field)
     // keeps whoever Paperclip assigned since (verdict, escalation, hand-off).
-    if (route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind) return issue;
-    if (labelDriven) return this.applyLabelRoute(link, issue, task, route);
+    // #165: a column trigger still activates a task that never started (or
+    // finished a round) even when the route decision is unchanged, e.g. a
+    // task already sitting in Deploy/Deploy HLG in backlog. The stored
+    // fingerprint makes it fire once, not on every sync.
+    if (!columnWaiting && route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind) return issue;
+    if (labelDriven || columnDriven) return this.applyLabelRoute(link, issue, task, route);
     return this.applyAssignment(link, issue, route);
   }
 
@@ -788,7 +816,9 @@ export class SyncEngine {
   private async applyLabelRoute(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): Promise<Issue> {
     const agentId = route.agentId!;
     const symphony = this.deps.config.runMode === "symphony_compatible";
-    const activate = symphony && LABEL_ROUTES.has(route.ruleKind);
+    const columnTrigger = this.isColumnTrigger(task, route);
+    const activate = symphony && (LABEL_ROUTES.has(route.ruleKind) || columnTrigger);
+    const via = columnTrigger ? `column "${task.envelope.projectColumn}"` : `labels (${route.ruleKind})`;
     const target = (await this.agentList()).find((a) => a.id === agentId);
     const name = target?.name ?? agentId;
     if (issue.status === "in_progress" && issue.assigneeAgentId !== agentId) {
@@ -799,14 +829,14 @@ export class SyncEngine {
     let updated = issue;
     if (issue.assigneeAgentId !== agentId) {
       updated = await this.updateIssue(issue.id, { assigneeAgentId: agentId, reviewerAgentId: await this.reviewerFor(agentId) });
-      await this.comment(issue.id, `GitHub ${link.externalKey} labels (${route.ruleKind}) route this issue to ${name}.`);
+      await this.comment(issue.id, `GitHub ${link.externalKey} ${via} route this issue to ${name}.`);
     }
     if (!activate) {
       await this.wake(link, updated, "github_label_routed");
       return updated;
     }
-    if (FINISHED.has(updated.status)) {
-      return this.reopen(link, updated, task, [], `GitHub ${link.externalKey} labels route it to ${name}`);
+    if (FINISHED.has(updated.status) || (columnTrigger && updated.status === "cancelled")) {
+      return this.reopen(link, updated, task, [], `GitHub ${link.externalKey} ${via} route it to ${name}`);
     }
     if (LABEL_ACTIVATES.has(updated.status)) {
       updated = await this.updateIssue(updated.id, { status: "todo" });

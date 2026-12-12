@@ -41,13 +41,29 @@ export function issueStateKey(task: ExternalTask): "open" | "closed" | "reopened
  * Re-routing runs when this changes. The issue state counts only while a
  * `state` rule exists, so adding the rule kind did not re-route every link.
  */
-export function routingFingerprint(task: ExternalTask, withState = false): string {
+export function routingFingerprint(task: ExternalTask, withState = false, columnRuleKey = ""): string {
   return hash(JSON.stringify({
     labels: [...task.labels].sort(),
     column: normalizeName(task.envelope.projectColumn ?? ""),
     assignee: task.assignees.map((a) => normalizeName(a.externalUserId)).sort(),
+    // The matched column-trigger rule (#165): adding the rule to the config
+    // re-routes tasks already sitting in the column, once.
+    ...(columnRuleKey ? { columnRule: columnRuleKey } : {}),
     ...(withState ? { state: issueStateKey(task) } : {}),
   }));
+}
+
+/**
+ * A project_column rule whose column is also a reopen status is a column
+ * trigger (#165, ControleOnline "Deploy HLG" -> DevOps for staging, "Deploy"
+ * -> DevOps for production): the board move itself hands the task to the
+ * rule's agent, ahead of a stale stage label and design-first, and the sync
+ * engine activates/reopens and wakes like a label route.
+ */
+export function columnTriggerRule(task: ExternalTask, config: GitHubConnectorConfig) {
+  const column = normalizeName(task.envelope.projectColumn ?? "");
+  if (!column || !(config.reopenStatuses ?? []).includes(column)) return null;
+  return config.routingRules.find((r) => r.enabled && r.kind === "project_column" && normalizeName(r.match) === column) ?? null;
 }
 
 export function findAgentByName(agents: RoutableAgent[], name: string): RoutableAgent | null {
@@ -132,7 +148,8 @@ export function resolveRoute(
 ): RoutingDecision {
   const warnings: string[] = [];
   const stateRules = config.routingRules.filter((r) => r.enabled && r.kind === "state");
-  const fingerprint = routingFingerprint(task, stateRules.length > 0);
+  const trigger = columnTriggerRule(task, config);
+  const fingerprint = routingFingerprint(task, stateRules.length > 0, trigger ? `${normalizeName(trigger.match)}:${trigger.agentId}` : "");
   const stateKey = issueStateKey(task);
   const byId = new Map(agents.map((a) => [a.id, a]));
   const usable = (agentId: string, source: string): boolean => {
@@ -154,6 +171,12 @@ export function resolveRoute(
     if (agent && usable(agent.id, "comment_command")) return decide(agent.id, "comment_command");
     if (!agent) warnings.push(`comment_command names unknown agent "${commandAgentName}"`);
   }
+
+  // Column trigger (#165): a reopen-status column with a project_column rule
+  // (Deploy HLG/Deploy -> DevOps) is a human board authorization; it wins
+  // over design-first and any stale stage label. Only a comment command
+  // (above) overrides it.
+  if (trigger && usable(trigger.agentId, `project_column ${trigger.match}`)) return decide(trigger.agentId, "project_column");
 
   // Design-first (2026-12-11, single Design/UX agent since agents-mcp#355):
   // new work starts at Design/UX; Developer only after
