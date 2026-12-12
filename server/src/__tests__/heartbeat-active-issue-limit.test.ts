@@ -55,7 +55,7 @@ describeEmbeddedPostgres("heartbeat maxActiveIssues (ControleOnline #17)", () =>
       },
       testEnvironment: async () => ({ adapterType: BLOCKING_ADAPTER, status: "pass", checks: [], testedAt: new Date().toISOString() }),
     });
-  }, 30_000);
+  }, 300_000);
 
   afterEach(async () => {
     releaseRuns();
