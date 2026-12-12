@@ -10660,6 +10660,12 @@ export function issueService(db: Db) {
       ) {
         throw unprocessable("in_progress issues require an assignee");
       }
+      // #163: a plugin or system task opened straight into in_progress for an
+      // agent already at maxActiveIssues waits in todo for its slot.
+      if (data.status === "in_progress" && data.assigneeAgentId && !data.createdByUserId) {
+        const activeIssueLimit = await findActiveIssueLimitConflict(db, data.assigneeAgentId);
+        if (activeIssueLimit) data = { ...data, status: "todo" };
+      }
       const persist = async (tx: DbTransaction) => {
         await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
         if (generateConversationTitle) {
@@ -11839,19 +11845,24 @@ export function issueService(db: Db) {
       }
       // ControleOnline fork (#17): an agent moving a further issue into
       // in_progress obeys its maxActiveIssues limit, exactly like checkout.
+      // Plugin and system transitions (no person behind them) wait in todo
+      // instead, so the agent is never paused and no error loop starts (#163).
       const limitedAssignee = (issueData.assigneeAgentId !== undefined ? issueData.assigneeAgentId : existing.assigneeAgentId) ?? null;
       if (
-        data.actorAgentId && limitedAssignee &&
+        (actorAgentId || !actorUserId) && limitedAssignee &&
         (issueData.status ?? existing.status) === "in_progress" &&
         (existing.status !== "in_progress" || existing.assigneeAgentId !== limitedAssignee)
       ) {
         const activeIssueLimit = await findActiveIssueLimitConflict(dbOrTx, limitedAssignee, existing.id);
         if (activeIssueLimit) {
-          throw conflict("Issue update conflict", {
-            issueId: existing.id,
-            reason: "agent_active_issue_limit",
-            ...activeIssueLimit,
-          });
+          if (actorAgentId) {
+            throw conflict("Issue update conflict", {
+              issueId: existing.id,
+              reason: "agent_active_issue_limit",
+              ...activeIssueLimit,
+            });
+          }
+          issueData.status = "todo";
         }
       }
 

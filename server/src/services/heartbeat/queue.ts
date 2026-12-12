@@ -12,7 +12,7 @@ import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, reche
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
-import { activeIssueLimitAllows, listActiveIssueIdsForAgent, readMaxActiveIssues } from "./active-issue-limit.js";
+import { activeIssueLimitAllows, listActiveIssueIdsForAgent, readMaxActiveIssues, releaseOrphanActiveIssues } from "./active-issue-limit.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { readRoutineSlotHolderKey, recoverRoutineSlotConflict, releaseIdleRoutineExecutionSlots, ROUTINE_SLOT_HELD_CODE } from "./routine-execution-slot.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
@@ -2709,6 +2709,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const companyAgents = await listCompanyAgentOrgRows(agent.companyId);
       const dispatcher = await queuedRunDispatcherForAgent(agent, queuedRuns, dependencyReadiness, issueById);
       const maxActiveIssues = readMaxActiveIssues(agent.runtimeConfig);
+      if (maxActiveIssues !== null) await releaseOrphanActiveIssues(db, agentId);
       const activeIssueIds = maxActiveIssues === null ? new Set<string>() : await listActiveIssueIdsForAgent(db, agentId);
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
