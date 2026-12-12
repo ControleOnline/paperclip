@@ -74,6 +74,24 @@ describe("Deploy HLG column trigger (#165)", () => {
     expect(wakesOf(env, issue.id)).toHaveLength(1);
   });
 
+  it("activates a waiting task already routed by the column, once", async () => {
+    const env = await createEnv(BOARD);
+    env.fake.addIssue({ number: 1, title: "Feature", labels: ["agent:qa"] });
+    env.fake.setColumn(1, "Deploy HLG");
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    expect(issue).toMatchObject({ status: "todo", assigneeAgentId: "agent-qa" });
+    await env.updateIssue(issue.id, { status: "backlog" });
+    env.wake.mockClear();
+    env.fake.touch(1, { labels: ["agent:qa", "agent:qa:accepted"] });
+    await env.sync();
+    expect((await env.issues())[0]).toMatchObject({ status: "todo", assigneeAgentId: "agent-qa" });
+    expect(wakesOf(env, issue.id)).toHaveLength(1);
+    env.wake.mockClear();
+    await env.sync();
+    expect(env.wake).not.toHaveBeenCalled();
+  });
+
   it("reopens a finished round as one follow-up for the column agent under follow_up policy", async () => {
     const env = await createEnv({ ...BOARD, reopenPolicy: "follow_up" });
     env.fake.addIssue({ number: 1, title: "Feature", labels: ["agent:developer"] });

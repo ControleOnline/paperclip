@@ -790,7 +790,12 @@ export class SyncEngine {
     // #92: the same decision as before is not a new routing. A change that
     // leaves the rule's agent as it was (another label, an assignee, a field)
     // keeps whoever Paperclip assigned since (verdict, escalation, hand-off).
-    if (route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind) return issue;
+    // #165: a column trigger still activates a task that never started (or
+    // finished a round) even when the route decision is unchanged, e.g. a
+    // task already sitting in Deploy/Deploy HLG in backlog. The stored
+    // fingerprint makes it fire once, not on every sync.
+    const columnWaiting = columnDriven && ["backlog", "blocked", "done", "in_review", "cancelled"].includes(issue.status);
+    if (!columnWaiting && route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind) return issue;
     if (labelDriven || columnDriven) return this.applyLabelRoute(link, issue, task, route);
     return this.applyAssignment(link, issue, route);
   }
