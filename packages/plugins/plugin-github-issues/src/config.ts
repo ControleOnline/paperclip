@@ -41,6 +41,15 @@ export interface ProjectConfig {
   number: number;
   statusField: string;
   columns: string[];
+  /**
+   * When true, an open issue that is not in the project yet but carries a
+   * routing label (a label rule or an agent: label) is added to the project
+   * in the first open status (e.g. Ready) during poll, so it can be imported
+   * in the same cycle. Issues already in the project are never moved by
+   * this: Backlog/Blocked (or any other column) stay untouched. Requires a
+   * write-capable syncMode. Default false.
+   */
+  autoAddLabelled: boolean;
 }
 
 export type AuthMode = "token" | "connection";
@@ -275,6 +284,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
       number: projectNumber,
       statusField: str(projectRaw.statusField) || "Status",
       columns: strings(projectRaw.columns),
+      autoAddLabelled: bool(projectRaw.autoAddLabelled, false),
     }
     : null;
 

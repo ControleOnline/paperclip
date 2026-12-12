@@ -38,7 +38,7 @@ Authentication (`authMode`):
 | `owner` | `ControleOnline` |
 | `repositories` | `["paperclip", "app-community"]` (empty = every repository of the owner) |
 | `labels` | `["paperclip"]` |
-| `project` | `{ "number": 3, "columns": ["Ready"] }` |
+| `project` | `{ "number": 3, "columns": ["Ready"], "autoAddLabelled": true }` — with `autoAddLabelled`, an open issue outside the project that carries a routing label (label rule or `agent:` label) is added to the project in the first open status and imported in the same sync; issues already in the project are never moved by this, and unlabelled issues are not added |
 | `openStatuses` (Status that open a task) | `Ready`. Project columns (or `open`: an open issue outside any column) that create or activate the task: delivery agent, todo, woken. Only these create tasks. Empty: the legacy `stateMapping` (migrated on load: its `active` entries), else `open` and the candidate columns |
 | `reopenStatuses` (Status that reopen a task) | `Deploy`. Columns that reopen a task already done or in review. Any other column changes nothing; a closed issue is terminal |
 | `routing.deliveryAgent` | agent picked in the settings panel (name, URL key, or ID also work) that receives tasks no rule routes; empty: legacy `routing.defaultAgentId`, else the agent named `Developer` |
