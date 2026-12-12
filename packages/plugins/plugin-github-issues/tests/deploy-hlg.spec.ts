@@ -92,6 +92,20 @@ describe("Deploy HLG column trigger (#165)", () => {
     expect(env.wake).not.toHaveBeenCalled();
   });
 
+  it("does not re-fire while a woken task stays in the column", async () => {
+    const env = await createEnv(BOARD);
+    env.fake.addIssue({ number: 1, title: "Feature", labels: ["agent:qa"] });
+    env.fake.setColumn(1, "Deploy HLG");
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.updateIssue(issue.id, { status: "in_review" });
+    env.wake.mockClear();
+    await env.sync();
+    expect(await env.issues()).toHaveLength(1);
+    expect((await env.issues())[0]!.status).toBe("in_review");
+    expect(env.wake).not.toHaveBeenCalled();
+  });
+
   it("reopens a finished round as one follow-up for the column agent under follow_up policy", async () => {
     const env = await createEnv({ ...BOARD, reopenPolicy: "follow_up" });
     env.fake.addIssue({ number: 1, title: "Feature", labels: ["agent:developer"] });

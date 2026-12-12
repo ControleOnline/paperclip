@@ -778,7 +778,15 @@ export class SyncEngine {
 
   private async syncRouting(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
-    if (route.fingerprint === link.routing.fingerprint || !route.agentId) return issue;
+    if (!route.agentId) return issue;
+    // #165: a task already sitting in a trigger column that was never woken
+    // for it (e.g. Deploy in backlog) still fires once, even when the
+    // routing fingerprint is unchanged. A task the trigger already woke
+    // (lastWakeAt) and that moved on to in_review/done does not re-fire
+    // while it stays in the column.
+    const columnWaiting = this.isColumnTrigger(task, route)
+      && ["backlog", "blocked", "done", "in_review", "cancelled"].includes(issue.status);
+    if (route.fingerprint === link.routing.fingerprint && !(columnWaiting && !link.lastWakeAt)) return issue;
     link.routing.fingerprint = route.fingerprint;
     for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
     // #131: a label added, removed, or switched routes like a column move.
@@ -794,7 +802,6 @@ export class SyncEngine {
     // finished a round) even when the route decision is unchanged, e.g. a
     // task already sitting in Deploy/Deploy HLG in backlog. The stored
     // fingerprint makes it fire once, not on every sync.
-    const columnWaiting = columnDriven && ["backlog", "blocked", "done", "in_review", "cancelled"].includes(issue.status);
     if (!columnWaiting && route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind) return issue;
     if (labelDriven || columnDriven) return this.applyLabelRoute(link, issue, task, route);
     return this.applyAssignment(link, issue, route);
