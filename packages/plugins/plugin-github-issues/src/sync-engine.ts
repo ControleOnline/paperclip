@@ -5,7 +5,7 @@ import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemSt
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
-import { hash, isAgentUnavailable, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { findAgentByName, hash, isAgentUnavailable, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, renderPacket, renderPointer, renderRejection, renderTitle } from "./task-packet.js";
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
@@ -65,6 +65,7 @@ export class SyncEngine {
   private serviceAccountLogin: string | null = null;
   private agents: RoutableAgent[] | null = null;
   private issueCache = new Map<string, Issue>();
+  private readonly deferred = new Map<string, string[]>();
   private projectCache = new Map<string, ProjectItemState>();
   private commentCache = new Map<string, ExternalComment[]>();
   /** Links reopened during the current inbound pass. */
@@ -381,6 +382,13 @@ export class SyncEngine {
       return stats;
     }
     entries = entries.filter((e) => this.inScope(e.repository));
+    // Highest priority first, so a free slot goes to it (admission.priority).
+    if (this.deps.config.admission.priority.length > 0) {
+      const ranked = entries.map((entry) => ({ entry, rank: this.priorityRank(this.normalize(entry)) }));
+      ranked.sort((a, b) => a.rank - b.rank);
+      entries = ranked.map((r) => r.entry);
+    }
+    this.deferred.clear();
     const seen = new Set<string>();
     for (const entry of entries) {
       seen.add(String(entry.raw.id));
@@ -392,6 +400,11 @@ export class SyncEngine {
         stats.errors += 1;
         recordError(this.health, { ...errorOf(error), message: `${entry.repository}#${entry.raw.number}: ${errorOf(error).message}`, at: this.nowIso() });
       }
+    }
+    if (this.deferred.size > 0) {
+      const parts = [...this.deferred].map(([reason, keys]) => `${reason} ${keys.length} (${keys.slice(0, 5).join(", ")}${keys.length > 5 ? ", ..." : ""})`);
+      this.health.warnings.push(`admission deferred: ${parts.join("; ")}`);
+      this.deps.ctx.logger.info("admission deferred", { companyId: this.deps.companyId, deferred: Object.fromEntries([...this.deferred].map(([r, k]) => [r, k])) });
     }
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
@@ -447,7 +460,52 @@ export class SyncEngine {
     if (!fromCandidates || !this.isCandidate(task)) return "skipped";
     if (task.state.category !== "active" && !(await this.labelOpens(task))) return "skipped";
     if (this.deps.config.syncMode === "observer") return "skipped";
+    const deferral = await this.admissionDeferral(task);
+    if (deferral) {
+      const keys = this.deferred.get(deferral) ?? [];
+      keys.push(task.externalKey);
+      this.deferred.set(deferral, keys);
+      return "skipped";
+    }
     return this.importTask(task);
+  }
+
+  /** Rank of the task in admission.priority (lower first); unmatched tasks come last. */
+  priorityRank(task: ExternalTask): number {
+    const priority = this.deps.config.admission.priority;
+    const title = normalizeName(task.title);
+    const index = priority.findIndex((p) => task.labels.includes(p) || title.includes(p));
+    return index === -1 ? priority.length : index;
+  }
+
+  /**
+   * Why a new task is not admitted now, or null. While the exclusive agent has a
+   * task in progress no other agent receives a new one; an agent with
+   * maxOpenPerAgent open tasks receives no more. A deferred task stays in GitHub
+   * and is tried again on the next poll; running work is never cancelled.
+   */
+  private async admissionDeferral(task: ExternalTask): Promise<"exclusive_agent_busy" | "agent_queue_full" | null> {
+    const { maxOpenPerAgent, exclusiveAgent } = this.deps.config.admission;
+    if (!maxOpenPerAgent && !exclusiveAgent) return null;
+    const agents = await this.agentList();
+    const route = resolveRoute(task, this.deps.config, agents);
+    if (!route.agentId) return null;
+    const companyId = this.deps.companyId;
+    if (exclusiveAgent) {
+      const gate = findAgentByName(agents, exclusiveAgent);
+      if (gate && gate.id !== route.agentId) {
+        const busy = await this.deps.ctx.issues.list({ companyId, assigneeAgentId: gate.id, status: "in_progress", limit: 1 });
+        if (busy.length > 0) return "exclusive_agent_busy";
+      }
+    }
+    if (maxOpenPerAgent) {
+      let open = 0;
+      for (const status of ["in_progress", "todo"] as const) {
+        open += (await this.deps.ctx.issues.list({ companyId, assigneeAgentId: route.agentId, status, limit: maxOpenPerAgent })).length;
+        if (open >= maxOpenPerAgent) return "agent_queue_full";
+      }
+    }
+    return null;
   }
 
   async applyHint(hint: WebhookHint): Promise<ApplyOutcome> {

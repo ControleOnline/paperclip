@@ -207,6 +207,17 @@ const manifest: PaperclipPluginManifestV1 = {
         description: "A task in one of these statuses with a human assignee belongs to that person: it is never imported or woken, and a linked task is released.",
         "x-paperclip-section": "import",
       },
+      admission: {
+        type: "object",
+        title: "Admission",
+        description: "What enters the orchestrator and in which order. Tasks not admitted stay in GitHub and are tried again on the next poll.",
+        "x-paperclip-section": "import",
+        properties: {
+          maxOpenPerAgent: { type: "integer", minimum: 1, title: "Open tasks per agent", description: "Most open (todo + in progress) imported tasks per agent. Empty = no limit." },
+          priority: { type: "array", items: { type: "string" }, title: "Priority", description: "Labels or title words, highest first, e.g. agent:sysadmin, critical, governanca." },
+          exclusiveAgent: { type: "string", title: "Exclusive agent", description: "While this agent (name or ID) has a task in progress, no other agent receives a new task." },
+        },
+      },
       agentLogins: {
         type: "array",
         items: { type: "string" },
