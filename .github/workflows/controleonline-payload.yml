@@ -22,7 +22,19 @@ concurrency:
 
 jobs:
   payload:
-    runs-on: ubuntu-latest
+    # x64 keeps the historical asset names; arm64 (Oracle A1 and other ARM hosts)
+    # adds a -linux-arm64 suffix. Native modules are built on each architecture.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+            suffix: ""
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            suffix: "-linux-arm64"
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
       CLI_VERSION: 2026.1202.0
@@ -78,14 +90,15 @@ jobs:
           dir=$(find "$root" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | head -1)
           [ -n "$dir" ] || { echo "payload not found"; exit 1; }
           name=$(basename "$dir")
-          tar -C "$root" -czf "paperclip-payload-${name}.tar.gz" "$name"
-          sha256sum "paperclip-payload-${name}.tar.gz" > "paperclip-payload-${name}.tar.gz.sha256"
+          file="paperclip-payload-${name}${{ matrix.suffix }}.tar.gz"
+          tar -C "$root" -czf "$file" "$name"
+          sha256sum "$file" > "$file.sha256"
           ls -lh paperclip-payload-*
           echo "name=$name" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: paperclip-payload-${{ steps.pack.outputs.name }}
+          name: paperclip-payload-${{ steps.pack.outputs.name }}${{ matrix.suffix }}
           path: paperclip-payload-*
           retention-days: 30
 
@@ -95,9 +108,8 @@ jobs:
         run: |
           set -euo pipefail
           tag="payload-${{ steps.pack.outputs.name }}"
-          notes="Payload de ${GITHUB_SHA} (branch ${GITHUB_REF_NAME}), Node ${NODE_VERSION}, linux-x64, CLI paperclipai@${CLI_VERSION}."
-          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" paperclip-payload-* -R "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$tag" paperclip-payload-* -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "$notes"
-          fi
+          notes="Payload de ${GITHUB_SHA} (branch ${GITHUB_REF_NAME}), Node ${NODE_VERSION}, linux-x64 e linux-arm64 (sufixo -linux-arm64), CLI paperclipai@${CLI_VERSION}."
+          # Both architectures publish to the same release; whichever finishes
+          # second finds it created and only uploads its assets.
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "$notes" 2>/dev/null || true
+          gh release upload "$tag" paperclip-payload-* -R "$GITHUB_REPOSITORY" --clobber
