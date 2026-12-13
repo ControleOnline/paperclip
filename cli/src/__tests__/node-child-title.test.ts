@@ -38,4 +38,21 @@ describe("node child title", () => {
     );
     expect(JSON.parse(out)).toEqual(["ppc-issue-sync", "-e", null]);
   });
+
+  it.runIf(process.platform === "linux")("names a direct node child even when NODE_OPTIONS is cleared", async () => {
+    const { installNodeChildTitle } = await import("../node-child-title.js");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "node-child-title-argv-"));
+    const env: NodeJS.ProcessEnv = {};
+    expect(installNodeChildTitle(dir, env)).toBe(path.join(dir, "node-child-title.cjs"));
+    const childProcess = await import("node:child_process");
+    const out = childProcess.execFileSync(
+      process.execPath,
+      ["-e", "const fs=require('fs');console.log(JSON.stringify([fs.readFileSync('/proc/self/comm','utf8').trim(),process.argv.slice(1)]))", "arg"],
+      { encoding: "utf8", env: { PATH: process.env.PATH, NODE_OPTIONS: "" } },
+    );
+    const [comm, argv] = JSON.parse(out);
+    expect(comm.startsWith("ppc-")).toBe(true);
+    expect(comm).not.toBe("ppc-node");
+    expect(argv).toEqual(["arg"]);
+  });
 });
