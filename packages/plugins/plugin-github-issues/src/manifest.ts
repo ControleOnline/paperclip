@@ -199,6 +199,22 @@ const manifest: PaperclipPluginManifestV1 = {
         description: "A new human comment in GitHub reopens an issue that is done or in review and wakes its assignee.",
         "x-paperclip-section": "import",
       },
+      humanWorkStatuses: {
+        type: "array",
+        items: { type: "string" },
+        title: "Status where a person works",
+        default: ["Working"],
+        description: "A task in one of these statuses with a human assignee belongs to that person: it is never imported or woken, and a linked task is released.",
+        "x-paperclip-section": "import",
+      },
+      agentLogins: {
+        type: "array",
+        items: { type: "string" },
+        title: "GitHub logins of the agents",
+        default: [],
+        description: "Logins the agents act as. They do not count as human assignees.",
+        "x-paperclip-section": "import",
+      },
       projectId: {
         type: "string",
         title: "Paperclip project",
