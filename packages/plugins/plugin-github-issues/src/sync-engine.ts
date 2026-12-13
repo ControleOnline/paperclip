@@ -238,7 +238,21 @@ export class SyncEngine {
     return normalizeIssue(entry.raw, entry.repository, this.deps.config, this.serviceAccountLogin, project);
   }
 
+  /**
+   * The human assignee that owns the task: the task sits in a status where a
+   * person works and someone other than a bot, the connector account or an
+   * agent login is assigned. Such a task is not the orchestrator's.
+   */
+  humanOwner(task: ExternalTask): string | null {
+    const column = normalizeName(task.envelope.projectColumn ?? "");
+    if (!column || !this.deps.config.humanWorkStatuses.includes(column)) return null;
+    const agents = new Set(this.deps.config.agentLogins);
+    const human = task.assignees.find((a) => !a.isBot && !a.isConnectorServiceAccount && !agents.has(normalizeName(a.externalUserId)));
+    return human?.externalUserId ?? null;
+  }
+
   isCandidate(task: ExternalTask): boolean {
+    if (this.humanOwner(task)) return false;
     if (task.envelope.issueState !== "open") return false;
     if (!this.deps.config.labels.every((label) => task.labels.includes(normalizeName(label)))) return false;
     const columns = this.deps.config.project?.columns ?? [];
@@ -677,6 +691,11 @@ export class SyncEngine {
       await this.links.save(link);
       return "skipped";
     }
+    const human = this.humanOwner(task);
+    if (human) {
+      await this.releaseToHuman(link, issue, task, human);
+      return "skipped";
+    }
     const now = this.nowIso();
     const observer = this.deps.config.syncMode === "observer";
     const fresh = observer ? [] : await this.importNewComments(link, issue, task);
@@ -700,6 +719,25 @@ export class SyncEngine {
     if (link.status === "pending" || link.status === "error") transitionLink(link, "healthy", "sync_ok", now);
     await this.links.save(link);
     return "updated";
+  }
+
+  /**
+   * A person took the task (human assignee in a status where people work): the
+   * orchestrator stops working on it. An active issue goes back to backlog with
+   * one note and is not woken; history, comments and links are kept. When the
+   * person hands it back (agent assignee or an open status), the normal sync
+   * resumes.
+   */
+  private async releaseToHuman(link: TaskLink, issue: Issue, task: ExternalTask, human: string): Promise<void> {
+    if (WAKEABLE.has(issue.status)) {
+      await this.updateIssue(issue.id, { status: "backlog" });
+      await this.comment(issue.id, `${this.keyOf(link, task)} está em **${task.envelope.projectColumn}** com responsável humano (@${human}). A task é dessa pessoa: o orquestrador parou e não vai retomar até ela devolver a task.`);
+    }
+    link.baseSnapshot.stateName = task.state.name;
+    link.baseSnapshot.stateCategory = task.state.category;
+    link.lastExternalRevision = task.revision;
+    link.lastInboundAt = this.nowIso();
+    await this.links.save(link);
   }
 
   private async importNewComments(link: TaskLink, issue: Issue, task: ExternalTask): Promise<ExternalComment[]> {

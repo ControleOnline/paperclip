@@ -106,6 +106,14 @@ export interface GitHubConnectorConfig {
   wakeOnExternalComment: boolean;
   /** A new human comment reopens an issue that is done or in review. */
   reopenOnExternalComment: boolean;
+  /**
+   * Project statuses that mean a person is working on the task. A task in one of
+   * them with a human assignee belongs to that person: it is never imported,
+   * assigned, reopened or woken, and a linked task is released.
+   */
+  humanWorkStatuses: string[];
+  /** GitHub logins the agents act as. They are not treated as human assignees. */
+  agentLogins: string[];
   allowAutoClose: boolean;
   wakeDebounceSeconds: number;
   reconcileBatchSize: number;
@@ -322,6 +330,8 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     reopenPolicy: pick(input.reopenPolicy, ["reopen", "follow_up"] as const, "reopen"),
     wakeOnExternalComment: bool(input.wakeOnExternalComment, true),
     reopenOnExternalComment: bool(input.reopenOnExternalComment, true),
+    humanWorkStatuses: input.humanWorkStatuses === undefined ? ["working"] : strings(input.humanWorkStatuses).map(normalizeName),
+    agentLogins: strings(input.agentLogins).map(normalizeName),
     allowAutoClose: bool(input.allowAutoClose, false),
     wakeDebounceSeconds: num(input.wakeDebounceSeconds, 60, 0, 3600),
     reconcileBatchSize: num(input.reconcileBatchSize, 25, 1, 100),
