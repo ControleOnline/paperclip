@@ -319,6 +319,18 @@ function initializeRuntimeConfigConsumers(config: ReturnType<typeof loadConfig>)
 }
 
 export async function startServer(): Promise<StartedServer> {
+  // Single instance lock: ensure only 1 Paperclip server runs
+  const lockFile = "/tmp/paperclip.lock";
+  const fs = await import("fs").then(m => m.promises);
+  try {
+    await fs.access(lockFile);
+    logger.error("Another Paperclip instance is already running. Exiting.");
+    process.exit(1);
+  } catch {
+    // Lock doesn't exist, we can proceed
+    await fs.writeFile(lockFile, String(process.pid), "utf-8");
+  }
+
   const startupDatabase: StartupDatabaseTeardown = { close: null };
   try {
     return await startServerWithDatabaseTeardown(startupDatabase);
@@ -329,6 +341,13 @@ export async function startServer(): Promise<StartedServer> {
       });
     }
     throw error;
+  } finally {
+    // Remove lock file on shutdown
+    try {
+      await fs.unlink(lockFile);
+    } catch {
+      // Lock already removed or doesn't exist
+    }
   }
 }
 
