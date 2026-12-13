@@ -12,6 +12,19 @@ export interface StateMappingEntry {
   category: string;
 }
 
+/**
+ * Lean admission: what enters the orchestrator and in which order. Tasks that
+ * are not admitted stay in GitHub and are tried again on the next poll.
+ */
+export interface AdmissionConfig {
+  /** Most open (todo + in_progress) imported tasks per agent; null = no limit. */
+  maxOpenPerAgent: number | null;
+  /** Labels or title words, highest priority first; a task takes the rank of its first match. */
+  priority: string[];
+  /** Agent (name or ID) whose active task stops every new admission to other agents. */
+  exclusiveAgent: string | null;
+}
+
 export interface RoutingRuleConfig {
   kind: Extract<RoutingRuleKind, "label" | "project_column" | "state" | "user_mapping">;
   match: string;
@@ -114,6 +127,7 @@ export interface GitHubConnectorConfig {
   humanWorkStatuses: string[];
   /** GitHub logins the agents act as. They are not treated as human assignees. */
   agentLogins: string[];
+  admission: AdmissionConfig;
   allowAutoClose: boolean;
   wakeDebounceSeconds: number;
   reconcileBatchSize: number;
@@ -140,6 +154,16 @@ function str(value: unknown): string {
 function optStr(value: unknown): string | null {
   const v = str(value);
   return v.length > 0 ? v : null;
+}
+
+function parseAdmission(value: unknown): AdmissionConfig {
+  const raw = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  const max = raw.maxOpenPerAgent;
+  return {
+    maxOpenPerAgent: typeof max === "number" && Number.isInteger(max) && max > 0 ? max : null,
+    priority: strings(raw.priority).map(normalizeName),
+    exclusiveAgent: optStr(raw.exclusiveAgent),
+  };
 }
 
 function bool(value: unknown, fallback: boolean): boolean {
@@ -332,6 +356,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     reopenOnExternalComment: bool(input.reopenOnExternalComment, true),
     humanWorkStatuses: input.humanWorkStatuses === undefined ? ["working"] : strings(input.humanWorkStatuses).map(normalizeName),
     agentLogins: strings(input.agentLogins).map(normalizeName),
+    admission: parseAdmission(input.admission),
     allowAutoClose: bool(input.allowAutoClose, false),
     wakeDebounceSeconds: num(input.wakeDebounceSeconds, 60, 0, 3600),
     reconcileBatchSize: num(input.reconcileBatchSize, 25, 1, 100),
