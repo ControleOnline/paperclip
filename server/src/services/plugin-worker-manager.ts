@@ -938,6 +938,16 @@ export interface PluginWorkerManager {
  *
  * @internal Exported for testing; consumers should use `createPluginWorkerManager`.
  */
+/**
+ * Name the worker process after its plugin so `top` and `ps` tell the workers
+ * apart. Node renames its main thread during bootstrap, which overrides
+ * `--title`, so the title is set from a preload instead.
+ */
+export function pluginProcessTitleExecArgv(pluginId: string): string[] {
+  const title = `ppc-${pluginId.replace(/^paperclip\./, "").split("-")[0]}`;
+  return ["--import", `data:text/javascript,${encodeURIComponent(`process.title=${JSON.stringify(title)}`)}`];
+}
+
 export function createPluginWorkerHandle(
   pluginId: string,
   options: WorkerStartOptions,
@@ -3136,7 +3146,7 @@ export function createPluginWorkerHandle(
 
     const child = fork(options.entrypointPath, [], {
       stdio: ["pipe", "pipe", "pipe", "ipc"],
-      execArgv: options.execArgv ?? [],
+      execArgv: [...(options.execArgv ?? []), ...pluginProcessTitleExecArgv(options.manifest.id)],
       env: workerEnv,
       // Don't let the child keep the parent alive
       detached: false,
