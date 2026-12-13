@@ -3398,6 +3398,14 @@ describe("gemini ACP flag selection", () => {
     await fs.writeFile(binPath, `#!/bin/sh\necho "${version}"\n`, { mode: 0o755 });
   }
 
+  // Local built-in commands run through a `ppc-<cli>` link or preload
+  // (process-title.ts); compare the command they stand for.
+  function unnamed(commandLine: string): string {
+    if (!commandLine.startsWith('"')) return commandLine;
+    const parts = JSON.parse(`[${commandLine.split(" ").join(",")}]`) as string[];
+    return [path.basename(parts[0]!).replace(/^ppc-/, ""), ...parts.slice(1)].join(" ");
+  }
+
   function pathWithFakeBin(binDir: string): string {
     return [binDir, process.env.PATH ?? ""].filter(Boolean).join(path.delimiter);
   }
@@ -3407,7 +3415,7 @@ describe("gemini ACP flag selection", () => {
     const binDir = path.join(root, "bin");
     await writeFakeGemini(binDir, "0.33.0");
     const { runtimeOptions } = await runExecutor({ agent: "gemini", stateDir: path.join(root, "state"), env: { HOME: path.join(root, "home"), PATH: pathWithFakeBin(binDir) } });
-    expect((runtimeOptions[0]!.agentRegistry as { resolve(name: string): string }).resolve("gemini")).toBe("gemini --acp");
+    expect(unnamed((runtimeOptions[0]!.agentRegistry as { resolve(name: string): string }).resolve("gemini"))).toBe("gemini --acp");
   });
 
   it("downgrades the registered gemini command when the local CLI predates --acp", async () => {
@@ -3415,7 +3423,7 @@ describe("gemini ACP flag selection", () => {
     const binDir = path.join(root, "bin");
     await writeFakeGemini(binDir, "0.30.0");
     const { runtimeOptions } = await runExecutor({ agent: "gemini", stateDir: path.join(root, "state"), env: { HOME: path.join(root, "home"), PATH: pathWithFakeBin(binDir) } });
-    expect((runtimeOptions[0]!.agentRegistry as { resolve(name: string): string }).resolve("gemini")).toBe("gemini --experimental-acp");
+    expect(unnamed((runtimeOptions[0]!.agentRegistry as { resolve(name: string): string }).resolve("gemini"))).toBe("gemini --experimental-acp");
   });
 
   it("applies the 4h sandbox backstop when timeoutSec is unset on a sandbox execution target", async () => {
