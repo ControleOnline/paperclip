@@ -179,6 +179,31 @@ async function modelChangedSinceLimit(db: Db, agent: Agent, sourceRunId: string 
 }
 
 /**
+ * True when the agent's provider accepted work after the limit was reported:
+ * a later run of the same agent succeeded, so the allowance was restored (the
+ * same rule the limit evidence fold applies before dispatch).
+ */
+async function allowanceRestoredSinceLimit(db: Db, agent: Agent, sourceRunId: string): Promise<boolean> {
+  const [source] = await db
+    .select({ finishedAt: heartbeatRuns.finishedAt, updatedAt: heartbeatRuns.updatedAt })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, sourceRunId), eq(heartbeatRuns.companyId, agent.companyId)))
+    .limit(1);
+  const observedAt = source?.finishedAt ?? source?.updatedAt;
+  if (!observedAt) return false;
+  const [later] = await db
+    .select({ id: heartbeatRuns.id })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.agentId, agent.id),
+      eq(heartbeatRuns.status, "succeeded"),
+      gt(heartbeatRuns.finishedAt, observedAt),
+    ))
+    .limit(1);
+  return Boolean(later);
+}
+
+/**
  * ControleOnline fork (#158): a wait retry is scheduled once, for the reported
  * reset. When the wait stops holding before then (the agent moved to another
  * adapter or model option, or the retry was scheduled before that rule
@@ -215,7 +240,8 @@ export async function advanceStaleProviderLimitRetries(
       const sourceRunId = text(parseObject(parseObject(cancelled.resultJson).providerLimitWait).sourceRunId);
       if (!sourceRunId) continue;
       const [agent] = await db.select().from(agents).where(eq(agents.id, retry.agentId)).limit(1);
-      if (!agent || !(await modelChangedSinceLimit(db, agent, sourceRunId))) continue;
+      if (!agent) continue;
+      if (!(await modelChangedSinceLimit(db, agent, sourceRunId)) && !(await allowanceRestoredSinceLimit(db, agent, sourceRunId))) continue;
       // The schedule change and its dispatch signal must share a transaction.
       const updated = await db.transaction(async (tx) => {
         const rows = await tx

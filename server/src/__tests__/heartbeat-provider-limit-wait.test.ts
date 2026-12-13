@@ -361,4 +361,28 @@ describePostgres("heartbeat provider usage limit wait", () => {
     // Idempotent: nothing is left to bring forward.
     expect(await advanceStaleProviderLimitRetries(db, { companyId: stale.companyId }, now)).toEqual([]);
   }, 60_000);
+
+  // ControleOnline fork: the provider accepted work again after the limit (for
+  // example a manual run after a re-login), so the old reset no longer holds.
+  it("brings forward a scheduled wait retry once a later run of the agent succeeded", async () => {
+    const restored = await seed([rateLimited(5)]);
+    expect(await wake(restored)).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait" });
+    const kept = await seed([rateLimited(5)]);
+    expect(await wake(kept)).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait" });
+    await db.insert(heartbeatRuns).values({
+      companyId: restored.companyId, agentId: restored.agentId, invocationSource: "on_demand", triggerDetail: "manual",
+      status: "succeeded", startedAt: new Date(Date.now() - 30_000), finishedAt: new Date(),
+    });
+
+    const now = new Date(Date.now() + 1_000);
+    const advanced = await advanceStaleProviderLimitRetries(db, {}, now);
+    const retryOf = async (agentId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)))
+      .find(run => run.retryOfRunId != null && run.scheduledRetryReason === "ai_connection_pool_wait")!;
+    const restoredRetry = await retryOf(restored.agentId);
+    const keptRetry = await retryOf(kept.agentId);
+    expect(advanced).toContain(restoredRetry.id);
+    expect(advanced).not.toContain(keptRetry.id);
+    expect(restoredRetry.scheduledRetryAt!.getTime()).toBe(now.getTime());
+    expect(keptRetry.scheduledRetryAt!.getTime()).toBeGreaterThan(now.getTime() + 30 * 60_000);
+  }, 60_000);
 });
