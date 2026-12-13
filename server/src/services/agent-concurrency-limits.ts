@@ -1,40 +1,31 @@
 /**
  * Agent Concurrency Limits Service
- * Manages global task limit (5 max) with priority queue
- * CTO + SysAdmin: no limit
+ * Rule: 1 task per agent MAX (always enforced)
+ * CTO + SysAdmin: no limits (excluded)
  * SysAdmin: preempts all when active
  */
 
 import { db } from "@paperclipai/db";
 
 export interface ConcurrencyConfig {
-  globalLimit: number; // max 5-10 tasks
-  priorityQueue: string[]; // agent order
-  excludedAgents: string[]; // CTO, SysAdmin
-  parallelGroups?: Record<string, string[]>;
-  sysadminPreemption: boolean;
+  priorityQueue: string[]; // execution order when multiple agents waiting
+  excludedAgents: string[]; // CTO, SysAdmin (always run, no limit)
+  sysadminPreemption: boolean; // when SysAdmin runs, stop all others
   lastModifiedBy?: string;
   lastModifiedAt?: Date;
 }
 
 const DEFAULT_CONFIG: ConcurrencyConfig = {
-  globalLimit: 5,
   priorityQueue: [
     "devops",
-    "manager",
     "qa", "security", "developer", "design-ux",
     "marketing-manager", "marketing-analyst", "cmo",
     "technical-documenter", "tutorial-assistant"
   ],
   excludedAgents: ["cto", "sysadmin"],
-  parallelGroups: {
-    "qa-group": ["qa", "security", "developer", "design-ux"],
-    "marketing-group": ["marketing-manager", "marketing-analyst", "cmo"]
-  },
   sysadminPreemption: true
 };
 
-let activeTasksGlobal = 0;
 let activeByAgent: Record<string, number> = {};
 let sysadminActive = false;
 let config = { ...DEFAULT_CONFIG };
@@ -64,9 +55,6 @@ export async function setConcurrencyConfig(
   const updated = { ...config, ...newConfig, lastModifiedBy: userId, lastModifiedAt: new Date() };
 
   // Validate
-  if (updated.globalLimit < 1 || updated.globalLimit > 50) {
-    throw new Error("globalLimit must be 1-50");
-  }
   if (updated.excludedAgents.length === 0) {
     throw new Error("excludedAgents cannot be empty");
   }
@@ -121,10 +109,6 @@ export function canAgentStartTask(agentName: string): boolean {
 
 export function agentTaskStarted(agentName: string): void {
   activeByAgent[agentName] = (activeByAgent[agentName] ?? 0) + 1;
-  if (!config.excludedAgents.includes(agentName)) {
-    activeTasksGlobal++;
-  }
-
   if (agentName === "sysadmin") {
     sysadminActive = true;
   }
@@ -132,10 +116,6 @@ export function agentTaskStarted(agentName: string): void {
 
 export function agentTaskEnded(agentName: string): void {
   activeByAgent[agentName] = Math.max(0, (activeByAgent[agentName] ?? 1) - 1);
-  if (!config.excludedAgents.includes(agentName)) {
-    activeTasksGlobal = Math.max(0, activeTasksGlobal - 1);
-  }
-
   if (agentName === "sysadmin") {
     sysadminActive = false;
   }
@@ -143,7 +123,6 @@ export function agentTaskEnded(agentName: string): void {
 
 export function getStatus() {
   return {
-    activeTasksGlobal,
     activeByAgent: { ...activeByAgent },
     sysadminActive,
     config
