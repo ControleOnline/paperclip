@@ -463,7 +463,7 @@ export class SyncEngine {
     const deferral = await this.admissionDeferral(task);
     if (deferral) {
       const keys = this.deferred.get(deferral) ?? [];
-      keys.push(task.externalKey);
+      keys.push(task.externalKey ?? `${task.envelope.repository}#${task.envelope.number}`);
       this.deferred.set(deferral, keys);
       return "skipped";
     }
