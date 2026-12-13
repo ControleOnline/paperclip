@@ -11,9 +11,12 @@ export function providerProcessTitle(command: string): string {
   return `ppc-${name}`;
 }
 
+// A relative path with a slash would resolve against the server's working
+// directory rather than the agent's, so it is left alone.
 function resolveExecutable(command: string, searchPath: string | undefined): string | null {
+  if (command.includes("/") && !path.isAbsolute(command)) return null;
   const candidates = command.includes("/")
-    ? [path.resolve(command)]
+    ? [command]
     : (searchPath ?? "").split(path.delimiter).filter(Boolean).map((dir) => path.join(dir, command));
   for (const candidate of candidates) {
     try {
@@ -26,31 +29,52 @@ function resolveExecutable(command: string, searchPath: string | undefined): str
   return null;
 }
 
-function readNodeShebang(file: string): string[] | null {
+function readHead(file: string): Buffer {
   const fd = fs.openSync(file, "r");
   try {
     const head = Buffer.alloc(256);
     const bytes = fs.readSync(fd, head, 0, head.length, 0);
-    const firstLine = head.subarray(0, bytes).toString("utf8").split("\n")[0] ?? "";
-    if (!firstLine.startsWith("#!")) return null;
-    let tokens = firstLine.slice(2).trim().split(/\s+/);
-    if (path.basename(tokens[0] ?? "") === "env") tokens = tokens.slice(tokens[1] === "-S" ? 2 : 1);
-    return path.basename(tokens[0] ?? "") === "node" ? tokens : null;
+    return head.subarray(0, bytes);
   } finally {
     fs.closeSync(fd);
   }
 }
 
+function isElf(head: Buffer): boolean {
+  return head.length >= 4 && head[0] === 0x7f && head.subarray(1, 4).toString("latin1") === "ELF";
+}
+
+function nodeShebang(head: Buffer): string[] | null {
+  const firstLine = head.toString("utf8").split("\n")[0] ?? "";
+  if (!firstLine.startsWith("#!")) return null;
+  let tokens = firstLine.slice(2).trim().split(/\s+/);
+  if (path.basename(tokens[0] ?? "") === "env") tokens = tokens.slice(tokens[1] === "-S" ? 2 : 1);
+  return path.basename(tokens[0] ?? "") === "node" ? tokens : null;
+}
+
+// The link directory has a predictable name under the shared temp directory, so
+// another user could create it first and plant links there. Use it only when it
+// is a real directory owned by this user with no group or other access.
+function ensurePrivateDir(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(dir);
+  const uid = process.getuid?.();
+  if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid) || (stat.mode & 0o077) !== 0) {
+    throw new Error(`Refusing to use ${dir} for process names: it is not a private directory of this user.`);
+  }
+}
+
 function linkUnderTitle(executable: string, title: string): string {
-  const digest = createHash("sha256").update(executable).digest("hex").slice(0, 16);
-  const dir = path.join(os.tmpdir(), `paperclip-process-names-${process.getuid?.() ?? "user"}`, digest);
+  const root = path.join(os.tmpdir(), `paperclip-process-names-${process.getuid?.() ?? "user"}`);
+  const dir = path.join(root, createHash("sha256").update(executable).digest("hex").slice(0, 16));
+  ensurePrivateDir(root);
+  ensurePrivateDir(dir);
   const link = path.join(dir, title);
   try {
     if (fs.readlinkSync(link) === executable) return link;
   } catch {
     // Missing or not a link; create it below.
   }
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const temporary = `${link}.${process.pid}.tmp`;
   fs.rmSync(temporary, { force: true });
   fs.symlinkSync(executable, temporary);
@@ -61,8 +85,8 @@ function linkUnderTitle(executable: string, title: string): string {
 /**
  * Path of a native provider executable under its `ppc-<cli>` name, for
  * settings that hold a path another process executes (for example the CLI an
- * ACP bridge starts). Node scripts and anything unexpected keep the original
- * path, since a link does not rename a Node process.
+ * ACP bridge starts). Only native (ELF) binaries get a link: a link does not
+ * rename a Node process, and shell wrappers may locate files from $0.
  */
 export function namedLocalProviderExecutable(
   command: string,
@@ -71,7 +95,7 @@ export function namedLocalProviderExecutable(
   if (process.platform !== "linux") return command;
   try {
     const executable = resolveExecutable(command, env?.PATH ?? process.env.PATH);
-    if (!executable || readNodeShebang(executable)) return command;
+    if (!executable || !isElf(readHead(executable))) return command;
     return linkUnderTitle(executable, providerProcessTitle(command));
   } catch {
     return command;
@@ -101,7 +125,8 @@ export function nameLocalProviderShellCommand(
  * link with that name. Node renames its main thread during bootstrap, so a Node
  * CLI gets the title from a preload passed to its interpreter only, never
  * through NODE_OPTIONS, which would reach every Node process the agent starts.
- * Anything unexpected keeps the original command.
+ * Shell wrappers and other scripts keep their original path (they may locate
+ * files from $0), as does anything unexpected.
  */
 export function nameLocalProviderCommand(
   command: string,
@@ -114,8 +139,10 @@ export function nameLocalProviderCommand(
     const executable = resolveExecutable(command, searchPath);
     if (!executable) return { command, args };
     const title = providerProcessTitle(command);
-    const shebang = readNodeShebang(executable);
-    if (!shebang) return { command: linkUnderTitle(executable, title), args };
+    const head = readHead(executable);
+    if (isElf(head)) return { command: linkUnderTitle(executable, title), args };
+    const shebang = nodeShebang(head);
+    if (!shebang) return { command, args };
     const [interpreter, ...interpreterArgs] = shebang;
     const node = resolveExecutable(interpreter!, searchPath);
     if (!node) return { command, args };
