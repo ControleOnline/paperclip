@@ -56,7 +56,15 @@ type LimitEvidenceRow = {
   observedAt: Date;
   providerFailure: unknown;
   retryNotBefore: string | null;
+  providerResponded?: boolean | null;
 };
+
+/**
+ * The provider produced output in this run: it accepted work, so an earlier
+ * limit no longer holds even when the run itself ended without succeeding
+ * (cancelled by the task flow, nothing to do, operator stop).
+ */
+const providerRespondedSql = sql<boolean>`coalesce((${heartbeatRuns.resultJson} #>> '{usage,outputTokens}')::numeric, 0) > 0`;
 
 function limitEvidenceFilters(input: { companyId: string; now: number }) {
   return [
@@ -64,6 +72,7 @@ function limitEvidenceFilters(input: { companyId: string; now: number }) {
     gte(heartbeatRuns.startedAt, new Date(input.now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
     or(
       eq(heartbeatRuns.status, "succeeded"),
+      providerRespondedSql,
       inArray(heartbeatRuns.errorCode, PROVIDER_LIMIT_ERROR_CODES),
       inArray(sql<string>`${heartbeatRuns.resultJson} #>> '{providerFailure,category}'`, PROVIDER_LIMIT_CATEGORIES),
     ),
@@ -81,6 +90,8 @@ function foldLimitEvidence(
     // The provider accepted work after this point, so its allowance was restored.
     if (row.status === "succeeded") break;
     let recorded = limitEvidence(readProviderFailure(row.providerFailure), row.observedAt, row.id);
+    // The provider produced output after this point without reporting a limit.
+    if (recorded === null && row.providerResponded === true && !PROVIDER_LIMIT_ERROR_CODES.includes(row.errorCode ?? "")) break;
     if (recorded === null && PROVIDER_LIMIT_ERROR_CODES.includes(row.errorCode ?? "")) {
       const reset = row.retryNotBefore ? Date.parse(row.retryNotBefore) : Number.NaN;
       const observedAt = row.observedAt.getTime();
@@ -126,6 +137,7 @@ export async function agentProviderLimitCooldown(db: Db, input: {
       observedAt: sql<Date>`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})`.mapWith(heartbeatRuns.updatedAt),
       providerFailure: sql<unknown>`${heartbeatRuns.resultJson} -> 'providerFailure'`,
       retryNotBefore: sql<string | null>`${heartbeatRuns.resultJson} ->> 'retryNotBefore'`,
+      providerResponded: providerRespondedSql,
     })
     .from(heartbeatRuns)
     .where(and(
@@ -163,6 +175,7 @@ export async function agentProviderLimitCooldowns(db: Db, input: {
       observedAtMs: sql<number>`(extract(epoch from ${observedAt}) * 1000)::float8`.as("observed_at_ms"),
       providerFailure: sql<unknown>`${heartbeatRuns.resultJson} -> 'providerFailure'`.as("provider_failure"),
       retryNotBefore: sql<string | null>`${heartbeatRuns.resultJson} ->> 'retryNotBefore'`.as("retry_not_before"),
+      providerResponded: sql<boolean>`${providerRespondedSql}`.as("provider_responded"),
       evidenceRank: sql<number>`row_number() over (partition by ${heartbeatRuns.agentId} order by ${observedAt} desc)`
         .as("evidence_rank"),
     })
@@ -187,6 +200,7 @@ export async function agentProviderLimitCooldowns(db: Db, input: {
       observedAt: new Date(Number(row.observedAtMs)),
       providerFailure: typeof row.providerFailure === "string" ? safeJson(row.providerFailure) : row.providerFailure,
       retryNotBefore: row.retryNotBefore,
+      providerResponded: row.providerResponded === true || String(row.providerResponded) === "true",
     });
     byAgent.set(row.agentId, list);
   }
