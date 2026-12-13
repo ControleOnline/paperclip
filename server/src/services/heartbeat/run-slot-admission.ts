@@ -25,4 +25,22 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
   const count = Number(running?.count ?? 0);
   const limit = Number(agent.limit);
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
+  const hostLimit = instanceMaxConcurrentRuns();
+  if (hostLimit === null) return;
+  const [hostRunning] = await tx.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.status, "running"), notInArray(heartbeatRuns.id, replaced)));
+  const hostCount = Number(hostRunning?.count ?? 0);
+  if (hostCount >= hostLimit) throw new AgentRunSlotsFull(run.agentId, hostCount, hostLimit);
+}
+
+/**
+ * Runs this instance executes at once across all agents and companies, from
+ * `PAPERCLIP_MAX_CONCURRENT_RUNS`; unset, zero or invalid means no host limit.
+ * A small host (memory-bound local CLIs) sets it so concurrent agents queue
+ * instead of all starting and timing out together. A run left out stays queued
+ * and starts on its agent's next dispatch, like a full per-agent slot.
+ */
+export function instanceMaxConcurrentRuns(env: NodeJS.ProcessEnv = process.env): number | null {
+  const value = Number.parseInt(env.PAPERCLIP_MAX_CONCURRENT_RUNS ?? "", 10);
+  return Number.isFinite(value) && value > 0 ? value : null;
 }
