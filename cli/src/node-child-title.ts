@@ -68,8 +68,9 @@ function isNodeCommand(command: unknown): boolean {
   return typeof command === "string" && (command === process.execPath || /(^|[\\/])node(\.exe)?$/.test(command));
 }
 
-// Many call sites clear NODE_OPTIONS on purpose, so a direct Node child also gets the
-// preload on its own command line (--require before the script; argv stays readable).
+// A direct Node child gets the preload on its own command line (--require before the
+// script; argv stays readable). It never goes through NODE_OPTIONS, so it does not
+// leak into grandchildren such as Node inside a workspace sandbox.
 function withNodePreload(fnName: string, args: unknown[]): unknown[] {
   if (!preloadFile || !["spawn", "spawnSync", "execFile", "execFileSync"].includes(fnName) || !isNodeCommand(args[0])) return args;
   const next = [...args];
@@ -125,6 +126,8 @@ function hookChildProcess(): void {
     };
     const wrapped = named(original);
     const descriptors: Record<PropertyKey, PropertyDescriptor> = Object.getOwnPropertyDescriptors(original);
+    // promisify(execFile) / promisify(exec) use util.promisify.custom, which calls the
+    // unwrapped function internally, so it gets the same wrapper.
     const custom = descriptors[promisify.custom];
     if (custom && typeof custom.value === "function") descriptors[promisify.custom] = { ...custom, value: named(custom.value) };
     Object.defineProperties(wrapped, descriptors);
