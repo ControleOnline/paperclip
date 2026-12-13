@@ -385,4 +385,26 @@ describePostgres("heartbeat provider usage limit wait", () => {
     expect(restoredRetry.scheduledRetryAt!.getTime()).toBe(now.getTime());
     expect(keptRetry.scheduledRetryAt!.getTime()).toBeGreaterThan(now.getTime() + 30 * 60_000);
   }, 60_000);
+
+  // ControleOnline fork: a run the task flow cancelled still shows the provider
+  // accepted work when it produced output, so the old limit no longer holds.
+  it("dispatches work and brings retries forward after a later run with provider output", async () => {
+    const answered = { status: "cancelled", errorCode: "cancelled", startedAt: new Date(Date.now() - 4 * 60_000),
+      finishedAt: new Date(Date.now() - 3 * 60_000), resultJson: { usage: { inputTokens: 2, outputTokens: 823 } } };
+    const recovered = await seed([rateLimited(30), answered]);
+    expect(dispatched.has((await wake(recovered)).id)).toBe(true);
+
+    const silent = await seed([rateLimited(30), { ...answered, resultJson: { usage: { inputTokens: 2, outputTokens: 0 } } }]);
+    expect(await wake(silent)).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait" });
+
+    const parked = await seed([rateLimited(5)]);
+    expect(await wake(parked)).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait" });
+    await db.insert(heartbeatRuns).values({ companyId: parked.companyId, agentId: parked.agentId, invocationSource: "on_demand",
+      triggerDetail: "manual", ...answered, startedAt: new Date(Date.now() - 30_000), finishedAt: new Date() });
+    const now = new Date(Date.now() + 1_000);
+    const advanced = await advanceStaleProviderLimitRetries(db, { companyId: parked.companyId }, now);
+    const retry = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, parked.agentId)))
+      .find(run => run.retryOfRunId != null && run.scheduledRetryReason === "ai_connection_pool_wait")!;
+    expect(advanced).toContain(retry.id);
+  }, 60_000);
 });

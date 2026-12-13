@@ -5,7 +5,7 @@ import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch
 import { agentProviderLimitCooldown } from "../native-runtime/native-startup-retry.js";
 import { parseObject } from "../../adapters/utils.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
-import { and, eq, gt, isNotNull, max } from "drizzle-orm";
+import { and, eq, gt, isNotNull, isNull, max, or, sql } from "drizzle-orm";
 import {
   applyModelFallbackAfterFailure, hasNextModelOption, modelSwitchedSince, SHORT_LIMIT_MAX_MS,
 } from "../model-fallback.js";
@@ -180,7 +180,7 @@ async function modelChangedSinceLimit(db: Db, agent: Agent, sourceRunId: string 
 
 /**
  * True when the agent's provider accepted work after the limit was reported:
- * a later run of the same agent succeeded, so the allowance was restored (the
+ * a later run of the same agent succeeded or produced provider output, so the allowance was restored (the
  * same rule the limit evidence fold applies before dispatch).
  */
 async function allowanceRestoredSinceLimit(db: Db, agent: Agent, sourceRunId: string): Promise<boolean> {
@@ -196,8 +196,16 @@ async function allowanceRestoredSinceLimit(db: Db, agent: Agent, sourceRunId: st
     .from(heartbeatRuns)
     .where(and(
       eq(heartbeatRuns.agentId, agent.id),
-      eq(heartbeatRuns.status, "succeeded"),
       gt(heartbeatRuns.finishedAt, observedAt),
+      // Succeeded, or the provider produced output without reporting a limit.
+      or(
+        eq(heartbeatRuns.status, "succeeded"),
+        and(
+          sql`coalesce((${heartbeatRuns.resultJson} #>> '{usage,outputTokens}')::numeric, 0) > 0`,
+          sql`${heartbeatRuns.resultJson} -> 'providerFailure' is null`,
+          or(isNull(heartbeatRuns.errorCode), sql`${heartbeatRuns.errorCode} <> 'provider_limit_wait'`),
+        ),
+      ),
     ))
     .limit(1);
   return Boolean(later);
