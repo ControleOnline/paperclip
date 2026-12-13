@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { nameLocalProviderCommand } from "./process-title.js";
+import { namedLocalProviderExecutable, nameLocalProviderCommand, nameLocalProviderShellCommand, providerProcessTitle } from "./process-title.js";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -54,5 +54,50 @@ describe.skipIf(process.platform !== "linux")("nameLocalProviderCommand", () => 
       command: "no-such-cli",
       args: ["a"],
     });
+  });
+});
+
+describe("providerProcessTitle", () => {
+  it("fits ACP bridge names in the 15-character process name", () => {
+    expect(providerProcessTitle("/x/node_modules/.bin/claude-agent-acp")).toBe("ppc-claude-acp");
+    expect(providerProcessTitle("codex-acp")).toBe("ppc-codex-acp");
+    expect(providerProcessTitle("/usr/local/bin/claude")).toBe("ppc-claude");
+    expect(providerProcessTitle("gemini.cmd")).toBe("ppc-gemini");
+  });
+});
+
+describe.skipIf(process.platform !== "linux")("ACP agent commands", () => {
+  it("renames a plain local ACP command and keeps its arguments", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-process-title-"));
+    roots.push(root);
+    fs.writeFileSync(path.join(root, "gemini"), "#!/usr/bin/env node\nsetTimeout(() => {}, 10_000);\n", { mode: 0o755 });
+    const env = { PATH: `${root}${path.delimiter}${path.dirname(process.execPath)}` };
+
+    const line = nameLocalProviderShellCommand("gemini --acp", env);
+    const parts = JSON.parse(`[${line.split(" ").join(",")}]`) as string[];
+
+    expect(parts.at(-1)).toBe("--acp");
+    expect(await commOf({ command: parts[0]!, args: parts.slice(1) }, env)).toBe("ppc-gemini");
+  });
+
+  it("leaves shell syntax and unresolvable commands alone", () => {
+    const env = { PATH: process.env.PATH ?? "" };
+    expect(nameLocalProviderShellCommand("'/opt/my agent' --acp", env)).toBe("'/opt/my agent' --acp");
+    expect(nameLocalProviderShellCommand("sleep 10 && rm -rf x", env)).toBe("sleep 10 && rm -rf x");
+    expect(nameLocalProviderShellCommand("no-such-cli --acp", { PATH: "/nonexistent" })).toBe("no-such-cli --acp");
+  });
+
+  it("links a native executable path under ppc-<cli> and keeps Node scripts", async () => {
+    const env = { PATH: process.env.PATH ?? "" };
+    const linked = namedLocalProviderExecutable("sleep", env);
+
+    expect(path.basename(linked)).toBe("ppc-sleep");
+    expect(await commOf({ command: linked, args: ["10"] }, env)).toBe("ppc-sleep");
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-process-title-"));
+    roots.push(root);
+    const script = path.join(root, "claude");
+    fs.writeFileSync(script, "#!/usr/bin/env node\n", { mode: 0o755 });
+    expect(namedLocalProviderExecutable(script, env)).toBe(script);
   });
 });

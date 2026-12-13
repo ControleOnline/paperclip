@@ -5,8 +5,10 @@ import path from "node:path";
 
 export type NamedProviderCommand = { command: string; args: string[] };
 
+/** `ppc-<cli>`; an ACP bridge `<cli>-agent-acp` is `ppc-<cli>-acp`, within the 15-character process name. */
 export function providerProcessTitle(command: string): string {
-  return `ppc-${path.basename(command).replace(/\.(exe|cmd|js|cjs|mjs)$/i, "")}`;
+  const name = path.basename(command).replace(/\.(exe|cmd|js|cjs|mjs)$/i, "").replace(/-agent-acp$/, "-acp");
+  return `ppc-${name}`;
 }
 
 function resolveExecutable(command: string, searchPath: string | undefined): string | null {
@@ -54,6 +56,43 @@ function linkUnderTitle(executable: string, title: string): string {
   fs.symlinkSync(executable, temporary);
   fs.renameSync(temporary, link);
   return link;
+}
+
+/**
+ * Path of a native provider executable under its `ppc-<cli>` name, for
+ * settings that hold a path another process executes (for example the CLI an
+ * ACP bridge starts). Node scripts and anything unexpected keep the original
+ * path, since a link does not rename a Node process.
+ */
+export function namedLocalProviderExecutable(
+  command: string,
+  env: Record<string, string | undefined> | undefined,
+): string {
+  if (process.platform !== "linux") return command;
+  try {
+    const executable = resolveExecutable(command, env?.PATH ?? process.env.PATH);
+    if (!executable || readNodeShebang(executable)) return command;
+    return linkUnderTitle(executable, providerProcessTitle(command));
+  } catch {
+    return command;
+  }
+}
+
+/**
+ * Shell form of a local ACP agent command, renamed like
+ * `nameLocalProviderCommand`. Only plain commands (an executable and simple
+ * arguments, no quoting or shell syntax) are renamed; anything else is
+ * returned unchanged.
+ */
+export function nameLocalProviderShellCommand(
+  commandLine: string,
+  env: Record<string, string | undefined> | undefined,
+): string {
+  const parts = commandLine.trim().split(/\s+/);
+  if (!parts[0] || parts.some((part) => !/^[\w./@:=+,-]+$/.test(part))) return commandLine;
+  const named = nameLocalProviderCommand(parts[0], parts.slice(1), env);
+  if (named.command === parts[0]) return commandLine;
+  return [named.command, ...named.args].map((part) => JSON.stringify(part)).join(" ");
 }
 
 /**
