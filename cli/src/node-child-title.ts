@@ -67,21 +67,45 @@ export function spawnSiteName(stack: string | undefined): string | null {
 
 type SpawnFn = (...args: unknown[]) => unknown;
 
-function withProcessName(args: unknown[], optionsIndex: number): unknown[] {
-  const name = spawnSiteName(new Error().stack);
-  if (!name) return args;
+let preloadFile: string | null = null;
+
+function isNodeCommand(command: unknown): boolean {
+  return typeof command === "string" && (command === process.execPath || /(^|[\\/])node(\.exe)?$/.test(command));
+}
+
+// Many call sites clear NODE_OPTIONS on purpose, so a direct Node child also gets the
+// preload on its own command line (--require before the script; argv stays readable).
+function withNodePreload(fnName: string, args: unknown[]): unknown[] {
+  if (!preloadFile || !["spawn", "spawnSync", "execFile", "execFileSync"].includes(fnName) || !isNodeCommand(args[0])) return args;
   const next = [...args];
+  if (Array.isArray(next[1])) {
+    if (!next[1].includes(preloadFile)) next[1] = ["--require", preloadFile, ...next[1]];
+  } else if (next[1] == null) {
+    next[1] = ["--require", preloadFile];
+  } else {
+    next.splice(1, 0, ["--require", preloadFile]);
+  }
+  return next;
+}
+
+function withProcessName(fnName: string, args: unknown[], optionsIndex: number): unknown[] {
+  const name = spawnSiteName(new Error().stack);
+  const next = withNodePreload(fnName, args);
   let index = optionsIndex;
   // The args array is optional: spawn(cmd, options), execFile(cmd, options, cb).
   if (index === 2 && !Array.isArray(next[1]) && !(next[1] == null && next.length > 2)) index = 1;
   const current = next[index];
   if (current == null) next[index] = {};
   else if (typeof current === "function") next.splice(index, 0, {});
-  else if (typeof current !== "object" || Array.isArray(current)) return args;
-  const opts = next[index] as { env?: NodeJS.ProcessEnv };
+  else if (typeof current !== "object" || Array.isArray(current)) return next;
+  const opts = { ...(next[index] as { env?: NodeJS.ProcessEnv; execArgv?: string[] }) };
+  if (fnName === "fork" && preloadFile) {
+    const execArgv = opts.execArgv ?? process.execArgv;
+    if (!execArgv.includes(preloadFile)) opts.execArgv = [...execArgv, "--require", preloadFile];
+  }
   const env = opts.env ?? process.env;
-  if (env[PROCESS_NAME_ENV]) return args;
-  next[index] = { ...opts, env: { ...env, [PROCESS_NAME_ENV]: name } };
+  if (name && !env[PROCESS_NAME_ENV]) opts.env = { ...env, [PROCESS_NAME_ENV]: name };
+  next[index] = opts;
   return next;
 }
 
@@ -101,7 +125,7 @@ function hookChildProcess(): void {
     if (typeof original !== "function") continue;
     const wrapped = function (this: unknown, ...args: unknown[]) {
       let nextArgs = args;
-      try { nextArgs = withProcessName(args, optionsIndex); } catch { nextArgs = args; }
+      try { nextArgs = withProcessName(fnName, args, optionsIndex); } catch { nextArgs = args; }
       return original.apply(this, nextArgs);
     };
     Object.defineProperties(wrapped, Object.getOwnPropertyDescriptors(original));
@@ -121,6 +145,7 @@ export function installNodeChildTitle(instanceRoot: string, env: NodeJS.ProcessE
     return null;
   }
   env.NODE_OPTIONS = nodeOptionsWithChildTitle(env.NODE_OPTIONS, preloadPath);
+  preloadFile = preloadPath;
   hookChildProcess();
   return preloadPath;
 }
