@@ -41,6 +41,9 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
  * and starts on its agent's next dispatch, like a full per-agent slot.
  */
 export function instanceMaxConcurrentRuns(env: NodeJS.ProcessEnv = process.env): number | null {
-  const value = Number.parseInt(env.PAPERCLIP_MAX_CONCURRENT_RUNS ?? "", 10);
-  return Number.isFinite(value) && value > 0 ? value : null;
+  // parseInt would read "2.5" or "2abc" as 2; accept digits only.
+  const raw = env.PAPERCLIP_MAX_CONCURRENT_RUNS?.trim() ?? "";
+  if (!/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
 }

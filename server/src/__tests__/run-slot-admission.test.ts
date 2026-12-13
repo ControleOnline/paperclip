@@ -19,11 +19,15 @@ describe("run slot admission", () => {
     else process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = previous;
   });
 
-  it("reads the instance limit only from a positive integer", () => {
+  it("reads the instance limit only from a whole positive integer", () => {
     expect(instanceMaxConcurrentRuns({})).toBeNull();
     expect(instanceMaxConcurrentRuns({ PAPERCLIP_MAX_CONCURRENT_RUNS: "0" })).toBeNull();
     expect(instanceMaxConcurrentRuns({ PAPERCLIP_MAX_CONCURRENT_RUNS: "abc" })).toBeNull();
+    expect(instanceMaxConcurrentRuns({ PAPERCLIP_MAX_CONCURRENT_RUNS: "2.5" })).toBeNull();
+    expect(instanceMaxConcurrentRuns({ PAPERCLIP_MAX_CONCURRENT_RUNS: "2abc" })).toBeNull();
+    expect(instanceMaxConcurrentRuns({ PAPERCLIP_MAX_CONCURRENT_RUNS: "-1" })).toBeNull();
     expect(instanceMaxConcurrentRuns({ PAPERCLIP_MAX_CONCURRENT_RUNS: "2" })).toBe(2);
+    expect(instanceMaxConcurrentRuns({ PAPERCLIP_MAX_CONCURRENT_RUNS: " 2 " })).toBe(2);
   });
 
   it("keeps the per-agent slot rule without an instance limit", async () => {
