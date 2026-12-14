@@ -24,6 +24,7 @@ export type RoutingRuleKind =
   | "project_column"
   | "state"
   | "user_mapping"
+  | "repository"
   | "default_route"
   | "triage_fallback";
 

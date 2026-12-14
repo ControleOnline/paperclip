@@ -155,6 +155,26 @@ export function resolveRoute(
     if (!agent) warnings.push(`comment_command names unknown agent "${commandAgentName}"`);
   }
 
+  // Repository rules (#168): an issue of a repository owned by one agent (for
+  // example governance and internal tools owned by the CTO) goes to that agent
+  // before labels, columns and design-first. Only the exclusive (incident)
+  // agent's own label still wins, so an outage filed there reaches it.
+  const repository = normalizeName(task.envelope.repository ?? "");
+  if (repository) {
+    const exclusive = config.admission.exclusiveAgent ? findAgentByName(agents, config.admission.exclusiveAgent) : null;
+    const prefix = config.agentLabelPrefix;
+    const incident = exclusive !== null && Boolean(prefix) && task.labels.some((label) => {
+      if (!label.startsWith(prefix)) return false;
+      const named = findAgentForLabelName(agents, label.slice(prefix.length).split(":")[0] ?? "");
+      return named?.id === exclusive.id;
+    });
+    if (!incident) {
+      for (const rule of config.routingRules.filter((r) => r.enabled && r.kind === "repository")) {
+        if (normalizeName(rule.match) === repository && usable(rule.agentId, `repository ${rule.match}`)) return decide(rule.agentId, "repository");
+      }
+    }
+  }
+
   // Design-first (2026-12-11, single Design/UX agent since agents-mcp#355):
   // new work starts at Design/UX; Developer only after
   // agent:design-ux:prototype-accepted (one interactive artifact, mobile +
