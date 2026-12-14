@@ -1,7 +1,7 @@
 import { centsToUsd, unitsToCents, usdToUnits } from "@paperclipai/shared";
 import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 
-const RATE_CARDS: Record<string, { rates: readonly string[]; version: string }> = {
+export const ANTHROPIC_RATE_CARDS: Record<string, { rates: readonly string[]; version: string }> = {
   "claude-sonnet-5": { rates: ["2", "0.2", "4", "10"], version: "anthropic-standard-2026-10-07" },
   "claude-opus-5-5": { rates: ["4", "0.2", "8", "20"], version: "anthropic-standard-2026-10-12" },
 };
@@ -10,7 +10,7 @@ const RATE_CARDS: Record<string, { rates: readonly string[]; version: string }> 
  * claim. ACP aggregates cache writes without TTL; conservatively price them at
  * the documented one-hour rate rather than silently assume five-minute writes. */
 export function priceAnthropicReceipt(receipt: AdapterUsageCheckpoint): AdapterUsageCheckpoint {
-  const card = receipt.model && Object.hasOwn(RATE_CARDS, receipt.model) ? RATE_CARDS[receipt.model] : undefined;
+  const card = receipt.model && Object.hasOwn(ANTHROPIC_RATE_CARDS, receipt.model) ? ANTHROPIC_RATE_CARDS[receipt.model] : undefined;
   if (!receipt.complete || !receipt.usage || receipt.usageBasis !== "per_run"
     || receipt.provider !== "anthropic" || receipt.biller !== "anthropic"
     || !["api", "metered_api"].includes(receipt.billingType ?? "")

@@ -1,5 +1,6 @@
 import { receiptFingerprint } from "./receipt-fingerprint.js";
-import { agentAvatarUrl, resolveAgentAppearance, createCostEventSchema, createServiceCostEventSchema, normalizeCents, isUuidLike, type MoneyInput, type CostByUserReport } from "@paperclipai/shared";
+import { equivalentCostCents } from "./equivalent-pricing.js";
+import { agentAvatarUrl, resolveAgentAppearance, createCostEventSchema, createServiceCostEventSchema, normalizeCents, isUuidLike, type MoneyInput, type CostByUserReport, type CostByIssue } from "@paperclipai/shared";
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
@@ -137,6 +138,48 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
     details: { costCents: event.costCents, costCentsExact: values.costCents, model: event.model, costStatus: event.costStatus },
   }, publications);
   return { ...event, costCentsExact: values.costCents };
+}
+
+
+interface RunUsageByModelRow {
+  model: string | null;
+  runs: number | string;
+  inputTokens: number | string;
+  cachedInputTokens: number | string;
+  outputTokens: number | string;
+}
+
+/** API-equivalent estimate from run usage; display only, never a charge. */
+export function summarizeEquivalentCost(rows: RunUsageByModelRow[]) {
+  let cents = 0;
+  let pricedRuns = 0;
+  let unpricedRuns = 0;
+  const unpricedModels = new Set<string>();
+  const byModel: Array<{ model: string | null; runCount: number; equivalentCostCents: number | null }> = [];
+  for (const row of rows) {
+    const runCount = Number(row.runs) || 0;
+    const price = equivalentCostCents({
+      model: row.model,
+      inputTokens: Number(row.inputTokens) || 0,
+      cachedInputTokens: Number(row.cachedInputTokens) || 0,
+      outputTokens: Number(row.outputTokens) || 0,
+    });
+    byModel.push({ model: row.model, runCount, equivalentCostCents: price.cents });
+    if (price.cents === null) {
+      unpricedRuns += runCount;
+      unpricedModels.add(row.model ?? "unknown");
+    } else {
+      cents += price.cents;
+      pricedRuns += runCount;
+    }
+  }
+  return {
+    equivalentCostCents: Math.round(cents * 100) / 100,
+    equivalentPricedRunCount: pricedRuns,
+    equivalentUnpricedRunCount: unpricedRuns,
+    equivalentUnpricedModels: [...unpricedModels].sort(),
+    equivalentByModel: byModel.sort((a, b) => (b.equivalentCostCents ?? 0) - (a.equivalentCostCents ?? 0)),
+  };
 }
 
 export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
@@ -293,10 +336,37 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           )
       `;
 
+      // Usage recorded on each run, grouped by model, for the API-equivalent
+      // estimate. Subscription runs record $0 in the ledger, and many runs
+      // never produce a cost event, so the runs themselves are the source.
+      const runUsageSql = sql`
+        WITH RECURSIVE issue_tree(id) AS (
+          ${cteSeedText}
+          UNION ALL
+          SELECT (${childIssues.id})::text
+          FROM ${issues} ${childIssues}
+          JOIN issue_tree ON (${childIssues.parentId})::text = issue_tree.id
+          WHERE ${childIssues.companyId} = ${companyId}
+            AND ${childIssues.hiddenAt} IS NULL
+            AND ${childIssues.harnessKind} IS NULL
+        )
+        SELECT
+          ${heartbeatRuns.usageJson} ->> 'model' AS "model",
+          count(*)::int AS "runs",
+          coalesce(sum(CASE WHEN ${heartbeatRuns.usageJson} ->> 'inputTokens' ~ '^[0-9]+$' THEN (${heartbeatRuns.usageJson} ->> 'inputTokens')::numeric END), 0)::text AS "inputTokens",
+          coalesce(sum(CASE WHEN ${heartbeatRuns.usageJson} ->> 'cachedInputTokens' ~ '^[0-9]+$' THEN (${heartbeatRuns.usageJson} ->> 'cachedInputTokens')::numeric END), 0)::text AS "cachedInputTokens",
+          coalesce(sum(CASE WHEN ${heartbeatRuns.usageJson} ->> 'outputTokens' ~ '^[0-9]+$' THEN (${heartbeatRuns.usageJson} ->> 'outputTokens')::numeric END), 0)::text AS "outputTokens"
+        FROM ${heartbeatRuns}
+        WHERE ${heartbeatRuns.companyId} = ${companyId}
+          AND ${heartbeatRuns.usageJson} IS NOT NULL
+          AND ${heartbeatRuns.contextSnapshot} ->> 'issueId' IN (SELECT id FROM issue_tree)
+        GROUP BY 1
+      `;
+
       // Run cost-event aggregation and run-duration aggregation in parallel.
       // They're separate queries because cost_events fan out per-event and
       // joining heartbeat_runs through them would double-count run durations.
-      const [costRowResult, runRowResult] = await Promise.all([
+      const [costRowResult, runRowResult, runUsageResult] = await Promise.all([
         db
           .select({
             issueCount: sql<number>`count(distinct ${issues.id})::int`,
@@ -322,7 +392,12 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             ),
           ),
         db.execute(runSummarySql),
+        db.execute(runUsageSql),
       ]);
+
+      const equivalent = summarizeEquivalentCost(
+        (Array.isArray(runUsageResult) ? runUsageResult : []) as RunUsageByModelRow[],
+      );
 
       const costRow = costRowResult[0];
       const runRow = Array.isArray(runRowResult)
@@ -340,6 +415,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         outputTokens: Number(costRow?.outputTokens ?? 0),
         runCount: Number(runRow?.runCount ?? 0),
         runtimeMs: Number(runRow?.runtimeMs ?? 0),
+        ...equivalent,
       };
     },
 
@@ -628,6 +704,66 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         const appearance = row.agentId ? resolveAgentAppearance(row.agentAppearance, row.agentId) : null;
         return { ...row, agentAppearance: appearance, avatarUrl: appearance ? agentAvatarUrl(appearance, 512) : undefined };
       });
+    },
+
+    /** Cost per task: run usage grouped by issue, priced at the API-equivalent
+     * rate card (display only), plus the real recorded cost of those runs. */
+    byIssue: async (companyId: string, range?: CostDateRange): Promise<CostByIssue[]> => {
+      range = resolveCostDateRange(range);
+      const fromCond = range?.from ? sql`AND hr.created_at >= ${range.from}` : sql``;
+      const toCond = range?.to ? sql`AND hr.created_at <= ${range.to}` : sql``;
+      const num = (key: string) => sql.raw(`coalesce(sum(CASE WHEN hr.usage_json ->> '${key}' ~ '^[0-9]+$' THEN (hr.usage_json ->> '${key}')::numeric END), 0)::text`);
+      const result = await db.execute(sql`
+        SELECT
+          i.id::text AS "issueId",
+          i.identifier AS "identifier",
+          i.title AS "title",
+          i.status AS "status",
+          hr.usage_json ->> 'model' AS "model",
+          count(*)::int AS "runs",
+          ${num("inputTokens")} AS "inputTokens",
+          ${num("cachedInputTokens")} AS "cachedInputTokens",
+          ${num("outputTokens")} AS "outputTokens",
+          coalesce(sum(CASE WHEN hr.usage_json ->> 'costUsd' ~ '^[0-9.]+$' THEN (hr.usage_json ->> 'costUsd')::numeric END), 0)::text AS "costUsd"
+        FROM heartbeat_runs hr
+        JOIN issues i ON i.id::text = hr.context_snapshot ->> 'issueId' AND i.company_id = ${companyId}
+        WHERE hr.company_id = ${companyId}
+          AND hr.usage_json IS NOT NULL
+          AND i.hidden_at IS NULL
+          ${fromCond}
+          ${toCond}
+        GROUP BY 1, 2, 3, 4, 5
+      `);
+      const rows = (Array.isArray(result) ? result : []) as Array<RunUsageByModelRow & {
+        issueId: string; identifier: string | null; title: string; status: string; costUsd: string;
+      }>;
+      const byIssue = new Map<string, CostByIssue & { _rows: RunUsageByModelRow[] }>();
+      for (const row of rows) {
+        let entry = byIssue.get(row.issueId);
+        if (!entry) {
+          entry = {
+            issueId: row.issueId, identifier: row.identifier, title: row.title, status: row.status,
+            runCount: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costCents: 0,
+            equivalentCostCents: 0, equivalentUnpricedRunCount: 0, _rows: [],
+          };
+          byIssue.set(row.issueId, entry);
+        }
+        entry.runCount += Number(row.runs) || 0;
+        entry.inputTokens += Number(row.inputTokens) || 0;
+        entry.cachedInputTokens += Number(row.cachedInputTokens) || 0;
+        entry.outputTokens += Number(row.outputTokens) || 0;
+        entry.costCents += Math.round((Number(row.costUsd) || 0) * 10_000) / 100;
+        entry._rows.push(row);
+      }
+      return [...byIssue.values()].map(({ _rows, ...entry }) => {
+        const equivalent = summarizeEquivalentCost(_rows);
+        return {
+          ...entry,
+          costCents: Math.round(entry.costCents * 100) / 100,
+          equivalentCostCents: equivalent.equivalentCostCents,
+          equivalentUnpricedRunCount: equivalent.equivalentUnpricedRunCount,
+        };
+      }).sort((a, b) => b.equivalentCostCents - a.equivalentCostCents || b.runCount - a.runCount);
     },
 
     byProject: async (companyId: string, range?: CostDateRange) => {

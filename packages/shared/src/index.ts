@@ -1404,6 +1404,7 @@ export type {
   CostDataQualityReport,
   CostDataQualityReason,
   IssueCostSummary,
+  CostByIssue,
   CostByAgent,
   CostByUser,
   CostByUserReport,

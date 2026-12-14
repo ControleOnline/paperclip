@@ -5,7 +5,7 @@ import type {
   CostByUserReport,
   CostByProviderModel,
   CostByBiller,
-  CostByAgentModel,
+  CostByAgentModel, CostByIssue,
   CostByProject,
   CostWindowSpendRow,
   FinanceSummary,
@@ -36,6 +36,8 @@ export const costsApi = {
     api.get<CostByUserReport>(`/companies/${companyId}/costs/by-user${dateParams(from, to)}`),
   byAgent: (companyId: string, from?: string, to?: string) =>
     api.get<CostByAgent[]>(`/companies/${companyId}/costs/by-agent${dateParams(from, to)}`),
+  byIssue: (companyId: string, from?: string, to?: string) =>
+    api.get<CostByIssue[]>(`/companies/${companyId}/costs/by-issue${dateParams(from, to)}`),
   byAgentModel: (companyId: string, from?: string, to?: string) =>
     api.get<CostByAgentModel[]>(`/companies/${companyId}/costs/by-agent-model${dateParams(from, to)}`),
   byProject: (companyId: string, from?: string, to?: string) =>

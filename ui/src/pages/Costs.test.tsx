@@ -507,7 +507,7 @@ describe("Shared Costs surfaces", () => {
       expect(setBreadcrumbsMock).toHaveBeenCalledWith([{ label: "Costs" }]);
     }
     expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(
-      streamlined ? ["Overview", "Providers", "Billers", "Finance", "Decisions", "Fast responses"] : ["Overview", "Budgets", "Providers", "Billers", "Finance", "Decisions", "Fast responses"],
+      streamlined ? ["Overview", "By task", "Providers", "Billers", "Finance", "Decisions", "Fast responses"] : ["Overview", "By task", "Budgets", "Providers", "Billers", "Finance", "Decisions", "Fast responses"],
     );
   });
 
