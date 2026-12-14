@@ -2,6 +2,7 @@ import { PLUGIN_RPC_ERROR_CODES, definePlugin, runWorker, type PluginContext, ty
 import { clearSecretCache, createGitHubClient, resolveSecretCached } from "./auth.js";
 import { connectorInstanceId, normalizeName, parseConfig, type GitHubConnectorConfig } from "./config.js";
 import type { FetchLike } from "./github-client.js";
+import type { ErrorCategory } from "./types.js";
 import { HealthStore, LinkStore, emptyHealth, recordError } from "./link-store.js";
 import { PLUGIN_ID, SYNC_JOB_KEY } from "./manifest.js";
 import { SyncEngine, linkScope } from "./sync-engine.js";
@@ -76,7 +77,7 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
       } catch (error) {
         const store = new HealthStore(ctx, companyId, connectorInstanceId(companyId, config));
         const health = engine?.health ?? (await store.read());
-        const category = typeof error === "object" && error !== null && "category" in error ? (error as { category: never }).category : "provider_request";
+        const category: ErrorCategory = typeof error === "object" && error !== null && "category" in error ? (error as { category: ErrorCategory }).category : "provider_request";
         recordError(health, { category, message: error instanceof Error ? error.message : String(error), at: now().toISOString() });
         // A rejected or rotated token must not stay cached.
         if (category === "provider_auth") clearSecretCache();
