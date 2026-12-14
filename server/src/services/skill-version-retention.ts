@@ -37,6 +37,7 @@ const VERSIONS_DIR = "__versions__";
 const TRASH_PREFIX = ".trash-";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const QUERY_BATCH = 500;
+const UNKNOWN_RUN_PINS_RETRY_MS = 15 * 60_000;
 
 // In-process coordination between materialization and pruning, keyed by the
 // absolute version directory. A materialization waits for a pending removal of
@@ -264,7 +265,10 @@ export function skillVersionRetentionService(db: Db, defaults: SkillVersionPrune
     const schedule = (at: number) => { result.nextRunAt = Math.min(result.nextRunAt ?? Infinity, at); };
     const skip = (reason: string) => {
       result.skipped[reason] = (result.skipped[reason] ?? 0) + 1;
-      if (["cache_busy", "scan_busy", "unknown_run_pins", "unavailable_pins", "unsafe_or_unavailable", "cache_changed"].includes(reason)) schedule(now + 30_000);
+      // Unknown run pins last until a run settles, so retrying every 30 s only
+      // rescans every run snapshot; transient lock/cache conflicts retry soon.
+      if (reason === "unknown_run_pins") schedule(now + UNKNOWN_RUN_PINS_RETRY_MS);
+      else if (["cache_busy", "scan_busy", "unavailable_pins", "unsafe_or_unavailable", "cache_changed"].includes(reason)) schedule(now + 30_000);
     };
     const trash: string[] = [];
     const root = resolveCompanySkillVersionsRoot(companyId);

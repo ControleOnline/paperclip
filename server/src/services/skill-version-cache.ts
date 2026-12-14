@@ -108,7 +108,17 @@ export function skillRunNeedsFilesSql() {
     isNull(heartbeatRuns.nativePhase), isNull(heartbeatRuns.nativePhaseUpdatedAt),
     sql`not (coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) ?| array['skillVersions', 'skillSelectionSnapshot'])`,
   );
-  return sql`not (${unstartedAdmission}) and (
+  // A run that failed, was cancelled or timed out before any execution evidence
+  // never prepared skill files. Without this, such a run (left without
+  // finishedAt) reads as unfinished forever and keeps every sweep on
+  // `unknown_run_pins`, rescanning all run snapshots on each retry.
+  const settledWithoutExecution = and(
+    inArray(heartbeatRuns.status, ["failed", "cancelled", "timed_out"]), noRetainedExecutionPredicate(),
+    isNull(heartbeatRuns.finishedAt), isNull(heartbeatRuns.runnerInstanceId),
+    isNull(heartbeatRuns.nativePhase), isNull(heartbeatRuns.nativePhaseUpdatedAt),
+    sql`not (coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) ?| array['skillVersions', 'skillSelectionSnapshot'])`,
+  );
+  return sql`not (${unstartedAdmission}) and not (${settledWithoutExecution}) and (
       ${heartbeatRuns.status} not in ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
       or ${heartbeatRuns.finishedAt} is null
       or ${heartbeatRuns.controllerLeaseExpiresAt} > now()
