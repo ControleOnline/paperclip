@@ -474,7 +474,8 @@ export class SyncEngine {
   priorityRank(task: ExternalTask): number {
     const priority = this.deps.config.admission.priority;
     const title = normalizeName(task.title);
-    const index = priority.findIndex((p) => task.labels.includes(p) || title.includes(p));
+    const repository = normalizeName(task.envelope.repository ?? "");
+    const index = priority.findIndex((p) => task.labels.includes(p) || title.includes(p) || repository === p);
     return index === -1 ? priority.length : index;
   }
 

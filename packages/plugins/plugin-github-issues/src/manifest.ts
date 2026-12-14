@@ -283,13 +283,13 @@ const manifest: PaperclipPluginManifestV1 = {
           rules: {
             type: "array",
             title: "Routing rules",
-            description: "Send matching issues to another agent. state: open, closed, or reopened; reopened wins over label and column rules (only a comment command overrides it), open and closed apply when no column rule matches. project_column: a project column. label: an issue label. user_mapping: a GitHub login among the assignees.",
+            description: "Send matching issues to another agent. state: open, closed, or reopened; reopened wins over label and column rules (only a comment command overrides it), open and closed apply when no column rule matches. project_column: a project column. label: an issue label. user_mapping: a GitHub login among the assignees. repository: owner/name of a repository whose issues all go to that agent first (before labels, columns and design-first); only the exclusive agent's own label still wins.",
             "x-paperclip-item-title": "{kind} = {match} → {agentId|agent}",
             items: {
               type: "object",
               "x-paperclip-layout": "row",
               properties: {
-                kind: { type: "string", title: "Type", enum: ["state", "project_column", "label", "user_mapping"] },
+                kind: { type: "string", title: "Type", enum: ["state", "project_column", "label", "user_mapping", "repository"] },
                 match: {
                   type: "string",
                   title: "Value",
