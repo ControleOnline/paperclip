@@ -5,7 +5,7 @@ import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch
 import { agentProviderLimitCooldown } from "../native-runtime/native-startup-retry.js";
 import { parseObject } from "../../adapters/utils.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
-import { and, eq, gt, isNotNull, isNull, max, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, max, or, sql } from "drizzle-orm";
 import {
   applyModelFallbackAfterFailure, hasNextModelOption, modelSwitchedSince, SHORT_LIMIT_MAX_MS,
 } from "../model-fallback.js";
@@ -78,6 +78,10 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     // ControleOnline fork (#5): the limit belonged to the model the agent used
     // then. An agent that moved to another model option since must not wait.
     if (await modelChangedSinceLimit(db, agent, cooldown.sourceRunId)) return false;
+    // ControleOnline fork: agents of one adapter share the provider account. A
+    // later run of any of them that the provider answered shows the allowance
+    // is back, so this agent does not wait out its own old limit.
+    if (cooldown.sourceRunId && await allowanceRestoredSinceLimit(db, agent, cooldown.sourceRunId)) return false;
     const resetAt = cooldown.resetAt.toISOString();
     // #97: an agent with a model option left does not wait out a long limit.
     // It moves to that option now and this work starts again on it.
@@ -195,7 +199,10 @@ async function allowanceRestoredSinceLimit(db: Db, agent: Agent, sourceRunId: st
     .select({ id: heartbeatRuns.id })
     .from(heartbeatRuns)
     .where(and(
-      eq(heartbeatRuns.agentId, agent.id),
+      // Any agent on the same adapter: they share the provider account.
+      eq(heartbeatRuns.companyId, agent.companyId),
+      inArray(heartbeatRuns.agentId, db.select({ id: agents.id }).from(agents)
+        .where(and(eq(agents.companyId, agent.companyId), eq(agents.adapterType, agent.adapterType)))),
       gt(heartbeatRuns.finishedAt, observedAt),
       // Succeeded, or the provider produced output without reporting a limit.
       or(
