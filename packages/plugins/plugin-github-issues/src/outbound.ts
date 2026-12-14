@@ -80,12 +80,24 @@ export class OutboundEngine {
     await this.postComment(link, `backlink:${issue.id}`, `Tracked in Paperclip as [${issueLabel(issue)}](${url}).`, issue);
   }
 
+  /** True when moveColumn left the issue alone on purpose (not a failure). */
+  private forwardOnlySkip(link: TaskLink, column: string): boolean {
+    const order = (this.deps.config.project?.columns ?? []).map((c) => normalizeName(c));
+    const target = order.indexOf(normalizeName(column));
+    const current = order.indexOf(normalizeName(link.baseSnapshot.stateName ?? ""));
+    return order.length > 0 && target >= 0 && (current < 0 || current >= target);
+  }
+
   private async moveColumn(link: TaskLink, column: string): Promise<string | null> {
     const project = this.deps.config.project;
     if (!project) {
       this.deps.health.warnings.push(`transition column "${column}" needs project config`);
       return null;
     }
+    // #171: a status transition only moves the issue forward along the
+    // configured columns. An issue in a later column (Deploy), or in one the
+    // list does not name (Backlog, Blocked, In Review), stays where it is.
+    if (this.forwardOnlySkip(link, column)) return null;
     this.projectMeta ??= await this.deps.client.projectMeta(project);
     const option = this.projectMeta.options.find((o) => normalizeName(o.name) === normalizeName(column));
     if (!option) {
@@ -142,7 +154,7 @@ export class OutboundEngine {
         if (moved) {
           link.expectedExternalState = moved;
           result.transitioned = moved;
-        } else {
+        } else if (!this.forwardOnlySkip(link, mapping.column)) {
           note = `The configured project column "${mapping.column}" could not be set.`;
         }
       }
