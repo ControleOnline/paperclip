@@ -1,5 +1,5 @@
 import { PLUGIN_RPC_ERROR_CODES, definePlugin, runWorker, type PluginContext, type PluginWebhookInput } from "@paperclipai/plugin-sdk";
-import { createGitHubClient } from "./auth.js";
+import { clearSecretCache, createGitHubClient, resolveSecretCached } from "./auth.js";
 import { connectorInstanceId, normalizeName, parseConfig, type GitHubConnectorConfig } from "./config.js";
 import type { FetchLike } from "./github-client.js";
 import { HealthStore, LinkStore, emptyHealth, recordError } from "./link-store.js";
@@ -78,6 +78,8 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
         const health = engine?.health ?? (await store.read());
         const category = typeof error === "object" && error !== null && "category" in error ? (error as { category: never }).category : "provider_request";
         recordError(health, { category, message: error instanceof Error ? error.message : String(error), at: now().toISOString() });
+        // A rejected or rotated token must not stay cached.
+        if (category === "provider_auth") clearSecretCache();
         if (!engine) await store.write(health);
         throw error;
       } finally {
@@ -235,7 +237,7 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
         if (hint.ownerLogin && normalizeName(hint.ownerLogin) !== normalizeName(config.owner)) continue;
         let verified = false;
         if (config.webhookSecret) {
-          const secret = await ctx.secrets.resolve(config.webhookSecret, { companyId, configPath: "webhookSecret" });
+          const secret = await resolveSecretCached(ctx, config.webhookSecret, { companyId, configPath: "webhookSecret" });
           if (!verifySignature(input.rawBody, input.headers, secret)) {
             const store = new HealthStore(ctx, companyId, connectorInstanceId(companyId, config));
             const health = await store.read();
@@ -254,6 +256,7 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
     },
 
     async onConfigChanged(_config, context) {
+      clearSecretCache();
       const ctx = host;
       const companyId = context?.companyId ?? null;
       if (companyId) deliveredCompanies.add(companyId);
