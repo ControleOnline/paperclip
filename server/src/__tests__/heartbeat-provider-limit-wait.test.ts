@@ -386,6 +386,24 @@ describePostgres("heartbeat provider usage limit wait", () => {
     expect(keptRetry.scheduledRetryAt!.getTime()).toBeGreaterThan(now.getTime() + 30 * 60_000);
   }, 60_000);
 
+  // ControleOnline fork: agents on one adapter share the provider account, so a
+  // later answered run of another agent there ends this agent's old limit.
+  it("dispatches work once another agent on the same adapter got an answer after the limit", async () => {
+    const limited = await seed([rateLimited(30)]);
+    const otherAgent = randomUUID();
+    await db.insert(agents).values({ id: otherAgent, companyId: limited.companyId, name: "Sibling", adapterType, status: "idle", adapterConfig: {} });
+    await db.insert(heartbeatRuns).values({ companyId: limited.companyId, agentId: otherAgent, invocationSource: "automation",
+      triggerDetail: "system", status: "succeeded", startedAt: new Date(Date.now() - 5 * 60_000), finishedAt: new Date(Date.now() - 4 * 60_000) });
+    expect(dispatched.has((await wake(limited)).id)).toBe(true);
+
+    const alone = await seed([rateLimited(30)]);
+    const foreign = randomUUID();
+    await db.insert(agents).values({ id: foreign, companyId: alone.companyId, name: "Other adapter", adapterType: "process", status: "idle", adapterConfig: {} });
+    await db.insert(heartbeatRuns).values({ companyId: alone.companyId, agentId: foreign, invocationSource: "automation",
+      triggerDetail: "system", status: "succeeded", startedAt: new Date(Date.now() - 5 * 60_000), finishedAt: new Date(Date.now() - 4 * 60_000) });
+    expect(await wake(alone)).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait" });
+  }, 60_000);
+
   // ControleOnline fork: a run the task flow cancelled still shows the provider
   // accepted work when it produced output, so the old limit no longer holds.
   it("dispatches work and brings retries forward after a later run with provider output", async () => {
