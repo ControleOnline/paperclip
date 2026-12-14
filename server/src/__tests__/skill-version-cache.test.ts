@@ -265,6 +265,26 @@ describePostgres("immutable skill version cache", () => {
     expect((await sweepSkillVersionCache(db, { companyId: f.companyId })).evicted).toBe(1);
   });
 
+  it.each(["failed", "cancelled", "timed_out"])("releases a %s run that never executed even without finishedAt", async status => {
+    const f = await fixture();
+    await f.resolve(f.versions[0]!.id);
+    await touchSkillVersionCache(f.companyId, f.skillId, f.versions[0]!.id, Date.now() - 7_200_000);
+    const run = await activeRun(f.companyId, null);
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+    expect((await sweepSkillVersionCache(db, { companyId: f.companyId })).skipped.unknown_run_pins).toBe(1);
+    await db.update(heartbeatRuns).set({ status }).where(eq(heartbeatRuns.id, run.id));
+    expect((await sweepSkillVersionCache(db, { companyId: f.companyId })).evicted).toBe(1);
+  });
+
+  it("keeps a failed run without finishedAt protected once it shows execution evidence", async () => {
+    const f = await fixture();
+    await f.resolve(f.versions[0]!.id);
+    await touchSkillVersionCache(f.companyId, f.skillId, f.versions[0]!.id, Date.now() - 7_200_000);
+    const run = await activeRun(f.companyId, null);
+    await db.update(heartbeatRuns).set({ status: "failed", startedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+    expect((await sweepSkillVersionCache(db, { companyId: f.companyId })).skipped.unknown_run_pins).toBe(1);
+  });
+
   async function legacyNativeRun(companyId: string, skills: Array<{ key: string; versionId: string | null }> = []) {
     const run = await activeRun(companyId, null);
     const [issue] = await db.insert(issues).values({ companyId, title: "Saved native selection" }).returning();
