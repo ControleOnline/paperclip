@@ -6234,6 +6234,7 @@ const costSummaryPaths = [
   "by-agent",
   "by-user",
   "by-agent-model",
+  "by-issue",
   "by-provider",
   "by-biller",
   "by-project",

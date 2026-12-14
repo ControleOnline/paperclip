@@ -83,6 +83,31 @@ export interface IssueCostSummary {
   /** sum of wall-clock duration of each run in the tree (ms);
    * still-running runs contribute (now - startedAt) so this ticks up live */
   runtimeMs: number;
+  /** API-equivalent cost of the usage recorded on the tree's runs, priced at
+   * the provider's standard rate card. Display only: subscription runs are
+   * recorded at $0, so this is what the work would cost on the API. */
+  equivalentCostCents?: number;
+  equivalentPricedRunCount?: number;
+  equivalentUnpricedRunCount?: number;
+  equivalentUnpricedModels?: string[];
+  equivalentByModel?: Array<{ model: string | null; runCount: number; equivalentCostCents: number | null }>;
+}
+
+/** Cost per task over a date range. `equivalentCostCents` is the API-equivalent
+ * estimate of the runs' recorded usage (display only, never a charge). */
+export interface CostByIssue {
+  issueId: string;
+  identifier: string | null;
+  title: string;
+  status: string;
+  runCount: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  /** real cost recorded on the runs (API billing); 0 for subscription runs */
+  costCents: number;
+  equivalentCostCents: number;
+  equivalentUnpricedRunCount: number;
 }
 
 export interface CostByUser {

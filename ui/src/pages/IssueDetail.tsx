@@ -438,6 +438,16 @@ type StopAndFinalizeRunError = Error & {
   runCancelledBeforeStatusUpdateFailed?: boolean;
 };
 
+
+function formatUsdCents(cents: number): string {
+  return (cents / 100).toLocaleString(undefined, {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
 function createRunCancelledStatusUpdateError(
   err: unknown,
 ): StopAndFinalizeRunError {
@@ -3046,6 +3056,7 @@ function IssueDetailActivityTab({
       issueTreeCostTokens > 0 ||
       issueTreeCostSummary.cachedInputTokens > 0 ||
       issueTreeCostSummary.runtimeMs > 0 ||
+      (issueTreeCostSummary.equivalentCostCents ?? 0) > 0 ||
       issueTreeCostSummary.issueCount > 1);
   const shouldShowCostSummary =
     (linkedRuns && linkedRuns.length > 0) || hasIssueTreeCost;
@@ -3126,6 +3137,37 @@ function IssueDetailActivityTab({
                     {issueTreeCostSummary.issueCount} task
                     {issueTreeCostSummary.issueCount === 1 ? "" : "s"}
                   </span>
+                </div>
+              ) : null}
+              {issueTreeCostSummary &&
+              ((issueTreeCostSummary.equivalentCostCents ?? 0) > 0 ||
+                (issueTreeCostSummary.equivalentUnpricedRunCount ?? 0) > 0) ? (
+                <div
+                  className="flex flex-wrap gap-3"
+                  title="Usage recorded on this task's runs priced at the provider's standard API rates. Subscription runs are recorded at $0; this is what the same work would cost on the API. Not a charge."
+                >
+                  <span className="font-medium text-foreground">
+                    API-equivalent cost{" "}
+                    {formatUsdCents(issueTreeCostSummary.equivalentCostCents ?? 0)}
+                  </span>
+                  {(issueTreeCostSummary.equivalentByModel ?? [])
+                    .filter((row) => row.equivalentCostCents !== null && row.equivalentCostCents > 0)
+                    .slice(0, 4)
+                    .map((row) => (
+                      <span key={row.model ?? "unknown"}>
+                        {row.model ?? "unknown"} {formatUsdCents(row.equivalentCostCents ?? 0)} ({row.runCount} run
+                        {row.runCount === 1 ? "" : "s"})
+                      </span>
+                    ))}
+                  {(issueTreeCostSummary.equivalentUnpricedRunCount ?? 0) > 0 ? (
+                    <span>
+                      {issueTreeCostSummary.equivalentUnpricedRunCount} run
+                      {issueTreeCostSummary.equivalentUnpricedRunCount === 1 ? "" : "s"} without a known price
+                      {issueTreeCostSummary.equivalentUnpricedModels?.length
+                        ? ` (${issueTreeCostSummary.equivalentUnpricedModels.join(", ")})`
+                        : ""}
+                    </span>
+                  ) : null}
                 </div>
               ) : null}
             </div>

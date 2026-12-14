@@ -3,8 +3,8 @@ import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 
 // Immutable, reviewed rate card. Existing receipts retain their selected rates.
 // https://developers.openai.com/api/docs/pricing (retrieved 2026-09-30)
-const VERSION = "openai-standard-2026-09-30";
-const RATES: Record<string, readonly [string, string, string, string]> = {
+export const CODEX_RATE_VERSION = "openai-standard-2026-09-30";
+export const CODEX_RATES: Record<string, readonly [string, string, string, string]> = {
   "gpt-6-astra": ["10", "1", "12.5", "50"],
   "gpt-6-sol": ["2", "0.2", "2.5", "10"],
   "gpt-6.1-sol": ["2", "0.1", "2.5", "10"],
@@ -32,7 +32,7 @@ export function priceCodexReceipt(
   )
     return receipt;
   const model = receipt.model ?? "";
-  const rates = Object.hasOwn(RATES, model) ? RATES[model] : undefined;
+  const rates = Object.hasOwn(CODEX_RATES, model) ? CODEX_RATES[model] : undefined;
   if (!rates) return receipt;
   const usage = receipt.usage;
   const counts = [
@@ -85,7 +85,7 @@ export function priceCodexReceipt(
     costStatus: "estimated",
     pricingProvenance: {
       source: "rate_card",
-      version: VERSION,
+      version: CODEX_RATE_VERSION,
       evidence: `https://developers.openai.com/api/docs/pricing; ${assumptions.join("; ")}`
         + (receipt.pricingProvenance?.evidence ? `; ${receipt.pricingProvenance.evidence}` : ""),
       inputCentsPerMillion: unitsToCents(usdToUnits(rates[0])),
