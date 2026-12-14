@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createEnv } from "./env.js";
+import { REPO } from "./fake-github.js";
 
 // #168: a repository rule sends every issue of that repository to one agent,
 // before labels, columns and design-first; only the exclusive agent's own label
@@ -17,7 +18,7 @@ const BOARD = { runMode: "symphony_compatible", repositories: ["app", "gov"], pr
 
 async function ready(env: Awaited<ReturnType<typeof createEnv>>, number: number, title: string, labels: string[], repo?: string) {
   env.fake.addIssue({ number, title, labels, repo });
-  env.fake.setColumn(number, "Ready");
+  env.fake.setColumn(number, "Ready", repo ?? REPO);
 }
 
 describe("repository routing (#168)", () => {
