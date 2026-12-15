@@ -148,7 +148,6 @@ function valid() {
           enabled: true,
           selectors: {
             agentId: "ceo",
-            projectId: "project",
             connectionId: "connection",
             applicationId: "application",
             toolName: "notes_launch_update",
@@ -218,11 +217,9 @@ it("rejects early calls, wrong actor/target/phase and broader policy despite sup
       o.state.trustRules[0]!.selectors.connectionId = "unrelated";
     },
     (o: ReturnType<typeof valid>) => {
-      delete (
-        o.state.trustRules[0]!.selectors as Partial<
-          (typeof o.state.trustRules)[0]["selectors"]
-        >
-      ).projectId;
+      // A project-pinned rule is narrower than the displayed company-wide scope.
+      (o.state.trustRules[0]!.selectors as Record<string, string>).projectId =
+        "project";
     },
     (o: ReturnType<typeof valid>) => {
       o.state.trustRules[0]!.selectors.toolName = "*";
