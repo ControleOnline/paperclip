@@ -206,6 +206,25 @@ export class GitHubClient {
     return repos.filter((r) => r.full_name && !r.archived && r.has_issues !== false).map((r) => r.full_name as string);
   }
 
+  /** JSON content of a repository file; null when the file does not exist. */
+  async fileJson(repository: string, path: string, ref: string | null): Promise<unknown> {
+    const query = ref ? `?ref=${encodeURIComponent(ref)}` : "";
+    const filePath = path.split("/").map(encodeURIComponent).join("/");
+    let file: { content?: string; encoding?: string } | undefined;
+    try {
+      file = await this.request<{ content?: string; encoding?: string }>("GET", `${repoPath(repository)}/contents/${filePath}${query}`);
+    } catch (error) {
+      if (error instanceof GitHubError && error.status === 404) return null;
+      throw error;
+    }
+    if (!file?.content || file.encoding !== "base64") throw new GitHubError("provider_payload", `GitHub returned no content for ${repository}/${path}`);
+    try {
+      return JSON.parse(Buffer.from(file.content, "base64").toString("utf8"));
+    } catch {
+      throw new GitHubError("provider_payload", `${repository}/${path} is not valid JSON`);
+    }
+  }
+
   async listIssues(repository: string, options: { since: string | null; labels: string[]; state: "open" | "all" }, limit = 1000): Promise<GitHubRawIssue[]> {
     const query = new URLSearchParams({ state: options.state, sort: "updated", direction: "asc", per_page: "100" });
     if (options.since) query.set("since", options.since);

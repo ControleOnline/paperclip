@@ -101,6 +101,9 @@ export class FakeGitHub {
     return this.comments.filter((c) => c.issueId === issue.id && c.login === SERVICE_LOGIN);
   }
 
+  /** Repository files served by the contents API, keyed by "owner/repo/path". */
+  files = new Map<string, string>();
+
   writes(): FakeRequest[] {
     return this.requests.filter((r) => r.method !== "GET" && !(r.url.endsWith("/graphql") && !String((r.body as { query?: string })?.query ?? "").startsWith("mutation")));
   }
@@ -143,6 +146,12 @@ export class FakeGitHub {
 
     if (path === "/user") return this.viewerForbidden ? json({ message: "forbidden" }, 403) : json({ login: SERVICE_LOGIN });
     if (path === `/orgs/${OWNER}/repos`) return json([{ full_name: REPO, archived: false, has_issues: true }, { full_name: "acme/old", archived: true }]);
+    const file = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)$/.exec(path);
+    if (file && method === "GET") {
+      const content = this.files.get(`${decodeURIComponent(file[1] ?? "")}/${decodeURIComponent(file[2] ?? "")}`);
+      if (content === undefined) return json({ message: "Not Found" }, 404);
+      return json({ encoding: "base64", content: Buffer.from(content).toString("base64") });
+    }
     if (path === "/graphql" && method === "POST") return this.graphql(body as { query: string; variables: Record<string, unknown> }, json);
 
     const list = /^\/repos\/([^/]+\/[^/]+)\/issues$/.exec(path);

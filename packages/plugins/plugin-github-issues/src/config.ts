@@ -1,4 +1,5 @@
 import type { ImportBody, ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } from "./types.js";
+import { parseGovernanceSource, type GovernanceSource } from "./governance.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -134,6 +135,11 @@ export interface GitHubConnectorConfig {
   pollOverlapMinutes: number;
   serviceAccountLogin: string | null;
   writeBack: WriteBackPolicy;
+  /**
+   * ControleOnline fork (#45): the governance board file that provides the
+   * status lists, repositories and admission. null = the panel alone.
+   */
+  governance: GovernanceSource | null;
 }
 
 export interface ParsedConfig {
@@ -370,6 +376,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
       allowPaperclipClosure: bool(writeBackRaw.allowPaperclipClosure, false),
       transitions,
     },
+    governance: parseGovernanceSource(input.governance, owner, warnings),
   };
 
   if (config.enabled) {
