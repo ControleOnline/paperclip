@@ -4,6 +4,7 @@ import {
   restorePrimaryModelIfDue, SHORT_LIMIT_MAX_MS,
 } from "../model-fallback.js";
 import { classifyProviderLimitFailure, type ProviderLimitFailure } from "../provider-limit-failure.js";
+import { logAgentQuotaExhausted } from "../agent-quota-exhausted.js";
 import { CONVERSATION_CONTINUATION_POLICY } from "../conversation-continuation.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
@@ -1163,6 +1164,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       const current = await getAgent(finalizedRun.agentId);
       if (!current) return;
       if (outcome === "failed") {
+        // #106: record the quota stop with the adapter that hit it, before any
+        // model fallback changes the agent's adapter.
+        if (providerLimit) {
+          await logAgentQuotaExhausted(db, { agent: current, runId: finalizedRun.id, issueId, limit: providerLimit });
+        }
         const switched = await applyModelFallbackAfterFailure(db, {
           agent: current,
           runId: finalizedRun.id,
