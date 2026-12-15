@@ -2064,15 +2064,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     return selectors;
   }
 
+  // projectId is optional: a human "Always allow" on a task card grants the
+  // agent + connection + tool pair across every task of the company, so the
+  // rule must not be pinned to the project of the task where it was approved.
   const REQUIRED_REVIEWED_TRUST_RULE_SELECTOR_KEYS = [
     "agentId",
-    "projectId",
     "applicationId",
     "connectionId",
     "toolName",
   ] as const;
 
-  const OPTIONAL_REVIEWED_TRUST_RULE_SELECTOR_KEYS = ["issueId", "catalogEntryId"] as const;
+  const OPTIONAL_REVIEWED_TRUST_RULE_SELECTOR_KEYS = ["projectId", "issueId", "catalogEntryId"] as const;
 
   function reviewedTrustRuleSelectorValues(input: {
     invocation: typeof toolInvocations.$inferSelect;

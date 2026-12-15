@@ -68,10 +68,11 @@ jobs:
             grep -vxF -f "$RUNNER_TEMP/node-tests.txt" "$RUNNER_TEMP/tests.txt" > "$RUNNER_TEMP/vitest.txt" || true
             mv "$RUNNER_TEMP/vitest.txt" "$RUNNER_TEMP/tests.txt"
           fi
-          # Group files by the nearest directory that has a package.json.
+          # Group files by the nearest directory that has a package.json or its own
+          # vitest config (e.g. tests/runner-e2e is a vitest project without a package.json).
           while read -r file; do
             dir=$(dirname "$file")
-            while [ "$dir" != "." ] && [ ! -f "$dir/package.json" ]; do dir=$(dirname "$dir"); done
+            while [ "$dir" != "." ] && [ ! -f "$dir/package.json" ] && [ ! -f "$dir/vitest.config.ts" ]; do dir=$(dirname "$dir"); done
             printf '%s\t%s\n' "$dir" "${file#"$dir"/}"
           done < "$RUNNER_TEMP/tests.txt" | sort > "$RUNNER_TEMP/grouped.tsv"
           for pkg in $(cut -f1 "$RUNNER_TEMP/grouped.tsv" | uniq); do
