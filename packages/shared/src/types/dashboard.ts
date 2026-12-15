@@ -24,6 +24,33 @@ export interface DashboardRunActivityDay {
   failedByErrorCode: Record<string, number>;
 }
 
+import type { AgentHeartbeatHealth } from "../agent-heartbeat-health.js";
+
+/** An agent whose last heartbeat is older than its alert threshold. */
+export interface DashboardHeartbeatAlertAgent {
+  id: string;
+  name: string;
+  role: string;
+  status: string;
+  lastHeartbeatAt: string | null;
+  silenceSeconds: number;
+  thresholdHours: number;
+  heartbeatHealth: Exclude<AgentHeartbeatHealth, "healthy">;
+}
+
+export interface DashboardHeartbeatAlerts {
+  /** Default per-agent threshold, in hours, used when an agent has no override. */
+  defaultThresholdHours: number;
+  /** Global silence after which an agent is "no pulse". */
+  noPulseHours: number;
+  late: number;
+  noPulse: number;
+  /** Agents watched (not paused/terminated/muted) and currently healthy. */
+  healthy: number;
+  /** Out-of-pulse agents, worst first (no_pulse, then longest silence). */
+  agents: DashboardHeartbeatAlertAgent[];
+}
+
 export interface DashboardSummary {
   companyId: string;
   agents: {
@@ -51,4 +78,5 @@ export interface DashboardSummary {
     pausedProjects: number;
   };
   runActivity: DashboardRunActivityDay[];
+  heartbeatAlerts: DashboardHeartbeatAlerts;
 }

@@ -27,7 +27,7 @@ import { ActivityList } from "../components/ActivityList";
 import { timeAgo } from "../lib/timeAgo";
 import { cn, formatCents } from "../lib/utils";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
-import { Bot, CircleDot, DollarSign, ShieldCheck, LayoutDashboard, PauseCircle } from "lucide-react";
+import { Activity, Bot, CircleDot, DollarSign, ShieldCheck, LayoutDashboard, PauseCircle } from "lucide-react";
 import { ActiveAgentsPanel } from "../components/ActiveAgentsPanel";
 import { ChartCard, RunActivityChart, PriorityChart, IssueStatusChart, SuccessRateChart } from "../components/ActivityCharts";
 import { PageSkeleton } from "../components/PageSkeleton";
@@ -38,6 +38,12 @@ import { InlineBanner } from "../components/InlineBanner";
 import type { Agent, CompactIssue, Issue, IssueSummary } from "@paperclipai/shared";
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { SmokeLabDashboardCard } from "../components/SmokeLabDashboardCard";
+import {
+  AGENT_PULSE_CARD_ID,
+  AgentPulseCard,
+  heartbeatAttentionDetail,
+  heartbeatAttentionTitle,
+} from "../components/AgentPulseCard";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 const DASHBOARD_ACTIVITY_LIMIT = 10;
@@ -410,6 +416,32 @@ export function Dashboard() {
             </div>
           ) : null}
 
+          {(() => {
+            // Attention summary for agents silent past their heartbeat threshold (#113).
+            const alerts = data.heartbeatAlerts;
+            const title = heartbeatAttentionTitle(alerts);
+            if (!alerts || !title) return null;
+            return (
+              <InlineBanner
+                tone={alerts.noPulse > 0 ? "danger" : "warning"}
+                icon={Activity}
+                title={title}
+                actions={
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => document.getElementById(AGENT_PULSE_CARD_ID)?.scrollIntoView({ behavior: "smooth", block: "start" })}
+                    data-testid="dashboard-heartbeat-review"
+                  >
+                    Review
+                  </Button>
+                }
+              >
+                {heartbeatAttentionDetail(alerts)}
+              </InlineBanner>
+            );
+          })()}
+
           <div className={cn("grid grid-cols-2 xl:grid-cols-4", designSandbox ? "gap-4" : "gap-1 sm:gap-2")}>
             <MetricCard
               appearance={designSandbox ? "card" : "plain"}
@@ -422,6 +454,14 @@ export function Dashboard() {
                   {data.agents.running} running{", "}
                   {data.agents.paused} paused{", "}
                   {data.agents.error} errors
+                  {data.heartbeatAlerts && data.heartbeatAlerts.late + data.heartbeatAlerts.noPulse > 0 ? (
+                    <>
+                      {", "}
+                      <span className="text-amber-700 dark:text-amber-300">
+                        {data.heartbeatAlerts.late + data.heartbeatAlerts.noPulse} out of pulse
+                      </span>
+                    </>
+                  ) : null}
                 </span>
               }
             />
@@ -467,6 +507,10 @@ export function Dashboard() {
               }
             />
           </div>
+
+          {data.heartbeatAlerts ? (
+            <AgentPulseCard alerts={data.heartbeatAlerts} companyId={selectedCompanyId!} />
+          ) : null}
 
           <SmokeLabDashboardCard companyId={selectedCompanyId!} />
 
