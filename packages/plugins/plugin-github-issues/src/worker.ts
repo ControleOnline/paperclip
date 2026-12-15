@@ -1,7 +1,8 @@
 import { PLUGIN_RPC_ERROR_CODES, definePlugin, runWorker, type PluginContext, type PluginWebhookInput } from "@paperclipai/plugin-sdk";
 import { clearSecretCache, createGitHubClient, resolveSecretCached } from "./auth.js";
 import { connectorInstanceId, normalizeName, parseConfig, type GitHubConnectorConfig } from "./config.js";
-import type { FetchLike } from "./github-client.js";
+import type { FetchLike, GitHubClient } from "./github-client.js";
+import { applyGovernance, parseBoard, type GovernanceBoard } from "./governance.js";
 import type { ErrorCategory } from "./types.js";
 import { HealthStore, LinkStore, emptyHealth, recordError } from "./link-store.js";
 import { PLUGIN_ID, SYNC_JOB_KEY } from "./manifest.js";
@@ -50,8 +51,41 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
     return next;
   }
 
+  // ControleOnline fork (#45): the governance board is read at most every
+  // few minutes per company; a failed read keeps the last good board.
+  const boards = new Map<string, { key: string; at: number; board: GovernanceBoard }>();
+  const BOARD_TTL_MS = 5 * 60_000;
+  const rawConfigs = new Map<string, Record<string, unknown>>();
+
+  async function governed(companyId: string, config: GitHubConnectorConfig, client: GitHubClient): Promise<{ config: GitHubConnectorConfig; warnings: string[] }> {
+    const source = config.governance;
+    if (!source) return { config, warnings: [] };
+    const key = `${source.repository}:${source.path}:${source.ref ?? ""}`;
+    const cached = boards.get(companyId);
+    let board = cached?.key === key ? cached.board : null;
+    const warnings: string[] = [];
+    if (!board || now().getTime() - (cached?.at ?? 0) > BOARD_TTL_MS) {
+      try {
+        const raw = await client.fileJson(source.repository, source.path, source.ref);
+        if (raw === null) throw new Error("file not found");
+        const parsed = parseBoard(raw);
+        if (!parsed.board) throw new Error(parsed.errors.join("; "));
+        board = parsed.board;
+        boards.set(companyId, { key, at: now().getTime(), board });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        warnings.push(`governance: could not read ${source.repository}/${source.path} (${reason}); ${board ? "using the last board read" : "using the panel config"}`);
+      }
+    }
+    if (!board) return { config, warnings };
+    const applied = applyGovernance(config, board, rawConfigs.get(companyId) ?? {}, source.overrides);
+    return { config: applied.config, warnings: [...warnings, ...applied.warnings] };
+  }
+
   async function loadConfig(ctx: PluginContext, companyId: string): Promise<GitHubConnectorConfig | null> {
-    const parsed = parseConfig(await ctx.config.get(companyId));
+    const raw = await ctx.config.get(companyId);
+    rawConfigs.set(companyId, raw ?? {});
+    const parsed = parseConfig(raw);
     if (!parsed.config.enabled) return null;
     if (parsed.errors.length > 0) {
       const store = new HealthStore(ctx, companyId, connectorInstanceId(companyId, parsed.config));
@@ -66,13 +100,17 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
 
   async function withEngine<T>(ctx: PluginContext, companyId: string, fn: (engine: SyncEngine) => Promise<T>): Promise<T | null> {
     return serialize(companyId, async () => {
-      const config = await loadConfig(ctx, companyId);
-      if (!config) return null;
+      const panelConfig = await loadConfig(ctx, companyId);
+      if (!panelConfig) return null;
+      let config = panelConfig;
       const fetchImpl: FetchLike = options.fetch ?? ((url, init) => ctx.http.fetch(url, init));
       let engine: SyncEngine | null = null;
       try {
         const client = await createGitHubClient(ctx, companyId, config, fetchImpl);
+        const governance = await governed(companyId, config, client);
+        config = governance.config;
         engine = await SyncEngine.open({ ctx, pluginId: ctx.manifest.id ?? PLUGIN_ID, companyId, config, client, now });
+        engine.health.warnings.push(...governance.warnings);
         return await fn(engine);
       } catch (error) {
         const store = new HealthStore(ctx, companyId, connectorInstanceId(companyId, config));

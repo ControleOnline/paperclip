@@ -70,6 +70,7 @@ const manifest: PaperclipPluginManifestV1 = {
       "review by {routing.reviewerAgent|agent}",
       "{routing.rules|count} routing rules",
       "reopen on {reopenStatuses|join}",
+      { text: "board from {governance.repository}", when: { field: "governance.repository", notEmpty: true } },
     ],
     properties: {
       enabled: { type: "boolean", title: "Enabled", default: false, "x-paperclip-section": "connection" },
@@ -185,6 +186,23 @@ const manifest: PaperclipPluginManifestV1 = {
         items: { type: "string", "x-paperclip-suggestions": { fromFields: ["/project/columns"] } },
         description: "Project columns that reopen a task already done or in review, for a new round (see the reopen policy). Example: Deploy. They never create a task.",
         "x-paperclip-section": "import",
+      },
+      governance: {
+        type: "object",
+        title: "Governance board",
+        description: "Optional. A board file (board.json) in the governance repository declares the columns and their meaning, the repositories and the admission. When set, it provides \"Status that open a task\" (queue and in_progress columns), \"Status that reopen a task\" (deploy columns), the human work statuses, the repositories and the admission; the panel values of those fields are ignored, with a warning when they differ, unless listed in Overrides.",
+        "x-paperclip-section": "import",
+        properties: {
+          repository: { type: "string", title: "Governance repository", description: "owner/repo (or repo of the owner above) that holds the board file. Empty: the panel alone." },
+          path: { type: "string", title: "Board file", default: "board.json", description: "Path of the board file in the repository." },
+          ref: { type: "string", title: "Branch or tag", description: "Empty: the default branch." },
+          overrides: {
+            type: "array",
+            title: "Overrides",
+            items: { type: "string", enum: ["openStatuses", "reopenStatuses", "humanWorkStatuses", "repositories", "admission"] },
+            description: "Fields that keep the panel value instead of the board's. The health shows a warning while they diverge.",
+          },
+        },
       },
       reopenPolicy: {
         type: "string",
