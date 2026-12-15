@@ -13,7 +13,7 @@ import { materializeManagedProjectWorkspace, ensureManagedRepositoriesIgnored } 
 import { addNestedRepositoryWorktree, isVerifiedNestedRepositoryBase, nestedRepositoryBaseCandidates, readLinkedNestedCheckout, repairMovedNestedRepositoryWorktree } from "../nested-repository-worktrees.js";
 export { materializeManagedProjectWorkspace } from "../managed-repository-checkout.js";
 import { sql } from "drizzle-orm";
-import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
+import { isIsolatedTaskDirectoryPath, materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readConnectionFailure, type GitConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
 import { paperclipRunnerSessionAdapterConfig, sessionAgentRuntimeConfig, sessionEnvironment } from "./session-fingerprint-inputs.js";
@@ -1032,6 +1032,15 @@ export async function assertGitWorktreeBaseWorkspaceReady(input: {
   }
 
   const checkoutProbe = await probeGitWorktreeBase(input.base.baseCwd);
+  // paperclip#116: the base is the task's own repository-free directory (for
+  // example a finished fresh attempt) and an explicit strategy still demands a
+  // worktree. Name the configuration to change instead of a generic remediation.
+  if (!checkoutProbe.isCheckout && input.base.source === "task_session" && isIsolatedTaskDirectoryPath(input.base.baseCwd)) {
+    fail(
+      "git_worktree_base_task_directory",
+      `Issue ${issueLabel} requested ${input.requestedExecutionWorkspaceMode} with git_worktree, but its bound workspace "${input.base.baseCwd}" is a repository-free task directory and the git_worktree strategy pins a branch or setup/teardown hook that needs a Git checkout. Bind the issue to a project workspace with a repository, or remove existingBranch/provisionCommand/teardownCommand from the git_worktree strategy (agent, project or issue execution workspace settings), then retry.`,
+    );
+  }
   if (!checkoutProbe.isCheckout) {
     const knownLocalPathMismatch = checkoutProbe.notRepository &&
       input.anchor?.localPathOnlyWorkspace === true &&

@@ -4,7 +4,9 @@ import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { materializeIsolatedTaskDirectory, shouldUseIsolatedTaskDirectory } from "./isolated-task-directory.js";
+import { isIsolatedTaskDirectoryPath, materializeIsolatedTaskDirectory, shouldUseIsolatedTaskDirectory,
+  strategyYieldsToBoundTaskDirectory } from "./isolated-task-directory.js";
+import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { prepareSandboxManagedRuntime, type SandboxManagedRuntimeClient, type SandboxSyncOperation } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 
 const execFile = promisify(execFileCallback);
@@ -17,6 +19,42 @@ const policy = {
   projectWorkspaceId: null,
   workspaceStrategies: [undefined, null, {}],
 };
+
+// paperclip#116: a bound task directory continues instead of failing on a
+// git_worktree default that has no Git base to work from.
+describe("bound task directory strategy precedence", () => {
+  it.each([
+    undefined, null, {}, { type: "project_primary" },
+    { type: "git_worktree" },
+    { type: "git_worktree", baseRef: "origin/master", branchTemplate: "{{issue.identifier}}", worktreeParentDir: ".wt" },
+    { type: "git_worktree", provisionCommand: null, teardownCommand: "" },
+  ])("yields to the task directory: %j", (strategy) => {
+    expect(strategyYieldsToBoundTaskDirectory(strategy)).toBe(true);
+  });
+
+  it.each([
+    { type: "project_primary", provisionCommand: "setup" },
+    { type: "git_worktree", existingBranch: "main" },
+    { type: "git_worktree", provisionCommand: "setup" },
+    { type: "git_worktree", runtimeProvisionCommand: "setup" },
+    { type: "git_worktree", teardownCommand: "cleanup" },
+    { type: "adapter_managed" },
+    { type: "cloud_sandbox" },
+    { existingBranch: "main" },
+  ])("keeps an explicit requirement: %j", (strategy) => {
+    expect(strategyYieldsToBoundTaskDirectory(strategy)).toBe(false);
+  });
+
+  it("recognizes only the task-directory namespaces", () => {
+    const root = resolvePaperclipInstanceRoot();
+    expect(isIsolatedTaskDirectoryPath(path.join(root, "isolated-workspaces", "c", "i"))).toBe(true);
+    expect(isIsolatedTaskDirectoryPath(path.join(root, "isolated-workspace-attempts", "c", "i", "r"))).toBe(true);
+    expect(isIsolatedTaskDirectoryPath(path.join(root, "isolated-workspace-attempts", "c", "i", "r", "workspace"))).toBe(true);
+    expect(isIsolatedTaskDirectoryPath(path.join(root, "isolated-workspace-attempts", "c", "i"))).toBe(false);
+    expect(isIsolatedTaskDirectoryPath(path.join(root, "projects", "c", "p"))).toBe(false);
+    expect(isIsolatedTaskDirectoryPath(null)).toBe(false);
+  });
+});
 
 describe("repository-free low-trust workspace selection", () => {
   it("selects a private directory for sandbox tasks without a repository", () => {

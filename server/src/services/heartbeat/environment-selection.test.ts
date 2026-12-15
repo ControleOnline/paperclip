@@ -152,6 +152,31 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
       expect(result.useIsolatedTaskDirectory).toBe(binding === "bound");
     });
 
+  it.each([
+    [{ type: "git_worktree", branchTemplate: "{{issue.identifier}}" }, true],
+    [{ type: "git_worktree", provisionCommand: "setup" }, false],
+  ] as const)("continues a finished fresh attempt directory under a git_worktree policy (paperclip#116, %j)", async (strategy, expected) => {
+    const { input, issue } = await fixture();
+    await db.update(issues).set({ projectId: null }).where(eq(issues.id, issue.id));
+    const attemptCwd = await materializeIsolatedTaskDirectory({ companyId: input.agent.companyId, issueId: issue.id, attemptId: randomUUID() });
+    const created = await executionWorkspaceService(db).create({ companyId: input.agent.companyId, projectId: null,
+      sourceIssueId: issue.id, name: "Fresh attempt", mode: "isolated_workspace", strategyType: "project_primary",
+      providerType: "local_fs", cwd: attemptCwd });
+    if (!created) throw new Error("Attempt workspace fixture was not created");
+    await db.update(issues).set({ executionWorkspaceId: created.id, executionWorkspacePreference: "reuse_existing",
+      executionWorkspaceSettings: { mode: "isolated_workspace" } }).where(eq(issues.id, issue.id));
+    input.task.issueRef = { ...input.task.issueRef!, projectId: null, executionWorkspaceId: created.id,
+      executionWorkspacePreference: "reuse_existing" };
+    input.task.executionProjectId = null;
+    input.task.freshWorkspace = null;
+    input.policy.requestedExecutionWorkspaceMode = "isolated_workspace";
+    input.policy.issueExecutionWorkspaceSettings = { mode: "isolated_workspace" };
+    input.policy.projectExecutionWorkspacePolicy = { enabled: true, workspaceStrategy: strategy } as never;
+    const result = await selectHeartbeatEnvironment(db, input);
+    expect(result.reusableExistingExecutionWorkspace?.id).toBe(created.id);
+    expect(result.useIsolatedTaskDirectory).toBe(expected);
+  });
+
   it("selects the saved execution workspace without inspecting live Git delivery state", async () => {
     const { input, workspace, recover } = await fixture();
     const saved = await workspace();

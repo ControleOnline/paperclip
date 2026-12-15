@@ -19,7 +19,7 @@ import {
   type ParsedExecutionWorkspaceMode,
 } from "../execution-workspace-policy.js";
 import { assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAccess } from "../task-workspace-access.js";
-import { isBoundIsolatedTaskDirectory, shouldUseIsolatedTaskDirectory } from "../isolated-task-directory.js";
+import { isBoundIsolatedTaskDirectory, shouldUseIsolatedTaskDirectory, strategyYieldsToBoundTaskDirectory } from "../isolated-task-directory.js";
 import { readTaskDirectoryRetention } from "../isolated-task-directory-retention.js";
 import { isBoundFreshPluginTaskDirectory } from "../provider-fresh-workspace.js";
 import {
@@ -575,10 +575,9 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
           owner: { agentId: agent.id, environmentId: selectedEnvironmentForConfig.id,
             pluginKey: parseObject(selectedEnvironmentForConfig.config).pluginKey ?? null,
             driverKey: parseObject(selectedEnvironmentForConfig.config).driverKey ?? null } })));
-  const reuseTaskDirectory = boundTaskDirectory && explicitDirectoryStrategies.every(value => {
-    const strategy = parseObject(value);
-    return Object.keys(strategy).length === 0 || (Object.keys(strategy).length === 1 && strategy.type === "project_primary");
-  });
+  // A placement-only git_worktree default yields here; otherwise the continuation
+  // would try to build a worktree from this non-Git directory (paperclip#116).
+  const reuseTaskDirectory = boundTaskDirectory && explicitDirectoryStrategies.every(strategyYieldsToBoundTaskDirectory);
   if (retainedDirectory && !boundTaskDirectory) throw new WorkspaceValidationFailure("The saved Retry task directory is unavailable.", {
     workspaceValidation: { reason: "isolated_task_directory_binding_mismatch", issueId },
   });

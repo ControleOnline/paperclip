@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { agents } from "@paperclipai/db";
 import { sessionCodec as codexSessionCodec } from "@paperclipai/adapter-codex-local/server";
 import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
+import { materializeIsolatedTaskDirectory } from "../services/isolated-task-directory.js";
 import {
   applyPersistedExecutionWorkspaceConfig,
   assertGitSensitiveAdapterWorkspaceValid,
@@ -591,6 +592,27 @@ describe("assertGitWorktreeBaseWorkspaceReady", () => {
       });
     } finally {
       await fs.rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("names the strategy to change when the base is the task's repository-free directory (paperclip#116)", async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-task-directory-base-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    try {
+      const cwd = await materializeIsolatedTaskDirectory({ companyId: "company-1", issueId: "issue-1", attemptId: "run-1" });
+      await expect(assertGitWorktreeBaseWorkspaceReady({
+        requestedExecutionWorkspaceMode: "isolated_workspace",
+        config: { workspaceStrategy: { type: "git_worktree", provisionCommand: "setup" } },
+        issue: { id: "issue-1", identifier: "PAP-1", projectId: null, projectWorkspaceId: null },
+        base: { baseCwd: cwd, source: "task_session", projectId: null, workspaceId: null, repoUrl: null, repoRef: null },
+      })).rejects.toMatchObject({
+        code: "workspace_validation_failed",
+        message: expect.stringContaining("repository-free task directory"),
+        resultJson: { workspaceValidation: expect.objectContaining({ reason: "git_worktree_base_task_directory" }) },
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      await fs.rm(home, { recursive: true, force: true });
     }
   });
 

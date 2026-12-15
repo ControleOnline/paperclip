@@ -22,6 +22,35 @@ export function shouldUseIsolatedTaskDirectory(input: {
     && input.workspaceStrategies.every((value) => Object.keys(parseObject(value)).length === 0);
 }
 
+// Keys that only place a Core Git worktree. A repository-free task directory
+// has no Git base, so they cannot change where or how that directory runs.
+const GIT_PLACEMENT_ONLY_KEYS = new Set(["type", "baseRef", "branchTemplate", "worktreeParentDir"]);
+
+/**
+ * Whether a configured strategy may yield to the task's bound repository-free
+ * directory. A plain `git_worktree` default (agent override, project policy or issue setting)
+ * cannot be satisfied without a project workspace, and the fresh attempt that
+ * created the directory already ran without it; failing the continuation would
+ * strand the task. A pinned branch or a setup/teardown hook stays an explicit
+ * requirement and is never discarded.
+ */
+export function strategyYieldsToBoundTaskDirectory(value: unknown): boolean {
+  const strategy = parseObject(value);
+  const keys = Object.keys(strategy);
+  if (keys.length === 0) return true;
+  if (strategy.type === "project_primary") return keys.length === 1;
+  return strategy.type === "git_worktree" && keys.every((key) =>
+    GIT_PLACEMENT_ONLY_KEYS.has(key) || strategy[key] === null || strategy[key] === undefined || strategy[key] === "");
+}
+
+/** Lexical check: `cwd` is inside this instance's task-directory namespaces. */
+export function isIsolatedTaskDirectoryPath(cwd: string | null | undefined): boolean {
+  if (!cwd) return false;
+  const segments = path.relative(path.resolve(resolvePaperclipInstanceRoot()), path.resolve(cwd)).split(path.sep);
+  return (segments[0] === "isolated-workspaces" && segments.length === 3) ||
+    (segments[0] === "isolated-workspace-attempts" && (segments.length === 4 || (segments.length === 5 && segments[4] === "workspace")));
+}
+
 /** Stable across turns, separate from project roots and shared agent homes. */
 export async function materializeIsolatedTaskDirectory(input: {
   companyId: string;
