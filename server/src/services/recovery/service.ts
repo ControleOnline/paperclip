@@ -4829,7 +4829,7 @@ export function recoveryService(
     const updated = await issuesSvc.update(input.issue.id, {
       ...transition.patch,
       ...(previousPolicy?.monitor ? { executionPolicy: policy } : {}),
-      status: "blocked",
+      status: "blocked" as const,
     });
     if (!updated) return null;
 
