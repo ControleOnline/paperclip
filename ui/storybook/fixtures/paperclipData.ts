@@ -1371,6 +1371,25 @@ export const storybookDashboardSummary: DashboardSummary = {
     { date: "2026-04-19", succeeded: 5, failed: 2, recovered: 6, other: 1, total: 14, failedByErrorCode: { process_lost: 2 } },
     { date: "2026-04-20", succeeded: 4, failed: 1, recovered: 3, other: 2, total: 10, failedByErrorCode: { process_lost: 1 } },
   ],
+  heartbeatAlerts: {
+    defaultThresholdHours: 6,
+    noPulseHours: 24,
+    late: 1,
+    noPulse: 0,
+    healthy: 2,
+    agents: [
+      {
+        id: "agent-storybook-qa",
+        name: "QA",
+        role: "qa",
+        status: "idle",
+        lastHeartbeatAt: "2026-04-20T03:00:00.000Z",
+        silenceSeconds: 7 * 60 * 60,
+        thresholdHours: 6,
+        heartbeatHealth: "late",
+      },
+    ],
+  },
 };
 
 export const storybookLiveRuns: LiveRunForIssue[] = [

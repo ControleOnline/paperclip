@@ -8,6 +8,7 @@ export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";
 export * from "./responsibility-bars.js";
 export * from "./responsibility-dashboard.js";
+export * from "./agent-heartbeat-health.js";
 export * from "./responsibility-metrics.js";
 export * from "./responsibility-runs.js";
 export * from "./responsibility-status-reports.js";
@@ -1446,6 +1447,8 @@ export type {
   LiveDeliveryServerMessage,
   DashboardRunActivityDay,
   DashboardSummary,
+  DashboardHeartbeatAlertAgent,
+  DashboardHeartbeatAlerts,
   TimelineActorType,
   TimelineEventKind,
   TimelineEdgeKind,

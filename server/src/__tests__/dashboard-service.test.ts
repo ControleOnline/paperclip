@@ -5,7 +5,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { dashboardService, getUtcMonthStart } from "../services/dashboard.ts";
+import { buildHeartbeatAlerts, dashboardService, getUtcMonthStart } from "../services/dashboard.ts";
 import { selectDashboardRunIds } from "../services/dashboard-run-selection.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -35,6 +35,29 @@ describe("getUtcMonthStart", () => {
     expect(getUtcMonthStart(new Date("2026-04-01T00:30:00.000+14:00")).toISOString()).toBe(
       "2026-03-01T00:00:00.000Z",
     );
+  });
+});
+
+describe("buildHeartbeatAlerts", () => {
+  const now = new Date("2026-12-15T12:00:00.000Z");
+  const hoursAgo = (hours: number) => new Date(now.getTime() - hours * 3600_000);
+  const row = (id: string, hours: number | null, runtimeConfig: Record<string, unknown> = {}) => ({
+    id, name: id, role: "engineer", status: "idle",
+    lastHeartbeatAt: hours === null ? null : hoursAgo(hours), createdAt: hoursAgo(24 * 30), runtimeConfig,
+  });
+
+  it("lists out-of-pulse agents worst first and skips muted and within-threshold ones", () => {
+    const alerts = buildHeartbeatAlerts([
+      row("late-10h", 10),
+      row("nopulse-33h", 33),
+      row("custom-12h-threshold", 8, { heartbeatAlert: { thresholdHours: 12 } }),
+      row("muted", 40, { heartbeatAlert: { muted: true } }),
+      row("never", null),
+      row("late-7h", 7),
+    ], 8, now);
+    expect(alerts.agents.map((agent) => agent.id)).toEqual(["never", "nopulse-33h", "late-10h", "late-7h"]);
+    expect(alerts).toMatchObject({ late: 2, noPulse: 2, healthy: 3, defaultThresholdHours: 6, noPulseHours: 24 });
+    expect(alerts.agents[0]).toMatchObject({ heartbeatHealth: "no_pulse", lastHeartbeatAt: null });
   });
 });
 
@@ -323,5 +346,23 @@ describeEmbeddedPostgres("dashboard service", () => {
       total: 3,
       failedByErrorCode: {},
     });
+  });
+  it("reports agents without heartbeat past their threshold and ignores paused ones", async () => {
+    const companyId = randomUUID();
+    const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3600_000);
+    const longAgo = hoursAgo(24 * 30);
+    await db.insert(companies).values({ id: companyId, name: "Pulse", issuePrefix: "PULSE" });
+    const base = { companyId, role: "engineer", adapterType: "codex_local", adapterConfig: {}, permissions: {}, createdAt: longAgo };
+    await db.insert(agents).values([
+      { ...base, name: "Fresh", status: "idle", runtimeConfig: {}, lastHeartbeatAt: hoursAgo(1) },
+      { ...base, name: "Late", status: "idle", runtimeConfig: {}, lastHeartbeatAt: hoursAgo(10) },
+      { ...base, name: "Silent", status: "idle", runtimeConfig: {}, lastHeartbeatAt: hoursAgo(33) },
+      { ...base, name: "Paused", status: "paused", runtimeConfig: {}, lastHeartbeatAt: hoursAgo(80) },
+    ]);
+
+    const summary = await dashboardService(db).summary(companyId);
+
+    expect(summary.heartbeatAlerts.agents.map((agent) => agent.name)).toEqual(["Silent", "Late"]);
+    expect(summary.heartbeatAlerts).toMatchObject({ late: 1, noPulse: 1, healthy: 1 });
   });
 });
