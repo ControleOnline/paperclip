@@ -21,6 +21,18 @@ function agent(overrides: Partial<AgentEligibilityAgent> = {}): AgentEligibility
 }
 
 describe("agent work eligibility", () => {
+  // #95: an agent left in `error` by one issue's failed run must still be
+  // invoked for its other assigned issues; recovery relies on this.
+  it("keeps an agent in error invokable for its other work", () => {
+    const agents = [
+      agent({ status: "error" }),
+      agent({ id: "manager-1", name: "CTO", status: "active", reportsTo: null }),
+    ];
+
+    expect(isAgentInvokable({ agent: agents[0]!, agents })).toBe(true);
+    expect(isAgentAssignableToWork({ agent: agents[0]!, agents })).toBe(true);
+  });
+
   it("allows healthy active agents to accept work and be invoked", () => {
     const agents = [
       agent(),
