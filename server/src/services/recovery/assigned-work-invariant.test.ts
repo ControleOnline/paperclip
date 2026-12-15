@@ -209,6 +209,20 @@ describe("assigned-work invariant", () => {
       expect(evaluateAssignedWork(facts(), now)).toEqual({ kind: "violation", reason: "no_pending_path", stale: false });
     });
 
+    // #95: an issue-scoped failure (e.g. workspace_validation_failed) once left
+    // the agent in `error`, and its other in_progress issues sat idle. An agent
+    // in `error`, or just returned to `idle`, stays invokable, so the sweep
+    // still continues its assigned work without a manual wake.
+    for (const status of ["error", "idle"] as const) {
+      it(`an in_progress task whose agent is ${status} after a workspace validation failure`, () => {
+        expect(evaluateAssignedWork(facts({
+          agent: { status, invokable: true },
+          latestRun: { id: "run-1", status: "failed", errorCode: "workspace_validation_failed",
+            finishedAt: ago(10 * 60_000), settlingUntil: null, operatorStopped: false },
+        }), now)).toEqual({ kind: "violation", reason: "no_pending_path", stale: false });
+      });
+    }
+
     it("a task offering a Retry only the system can act on", () => {
       expect(evaluateAssignedWork(facts({ interruption: { responsibility: "system", state: "failed", userAction: null,
         nextRetryAt: null, canRetry: true } }), now)).toEqual({ kind: "violation", reason: "retry_offered", stale: false });
