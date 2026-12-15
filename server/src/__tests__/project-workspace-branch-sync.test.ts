@@ -127,16 +127,57 @@ describe("syncCheckoutToRemoteBranch", () => {
     expect(state).toMatchObject({ status: "ahead", headCommit: local });
   });
 
-  it("does not switch away from another checked-out branch", async () => {
+  it("switches a clean checkout back from a task branch and fast-forwards it", async () => {
+    const repos = await createRepositories(await newRoot());
+    const merged = await repos.pushUpstream("v2\n");
+    await git(repos.checkout, "checkout", "-q", "-b", "task-865");
+    const taskCommit = await commitFile(repos.checkout, "TASK.md", "task work\n");
+
+    const state = await syncCheckoutToRemoteBranch({ cwd: repos.checkout, branch: "master" });
+
+    expect(state).toMatchObject({ status: "synced", headCommit: merged, remoteCommit: merged });
+    expect(state.message).toContain('from branch "task-865"');
+    expect(await git(repos.checkout, "rev-parse", "--abbrev-ref", "HEAD")).toBe("master");
+    expect(await readGovernance(repos.checkout)).toBe("v2\n");
+    // The task work stays on its own branch.
+    expect(await git(repos.checkout, "rev-parse", "task-865")).toBe(taskCommit);
+  });
+
+  it("keeps another branch checked out while it has local changes", async () => {
     const repos = await createRepositories(await newRoot());
     await repos.pushUpstream("v2\n");
     await git(repos.checkout, "checkout", "-q", "-b", "experiment");
+    await writeFile(path.join(repos.checkout, "GOVERNANCE.md"), "local edit\n");
     const before = await git(repos.checkout, "rev-parse", "HEAD");
 
     const state = await syncCheckoutToRemoteBranch({ cwd: repos.checkout, branch: "master" });
 
     expect(state).toMatchObject({ status: "branch_mismatch", headCommit: before });
     expect(await git(repos.checkout, "rev-parse", "--abbrev-ref", "HEAD")).toBe("experiment");
+    expect(await readGovernance(repos.checkout)).toBe("local edit\n");
+  });
+
+  it("switches back from a detached HEAD that is on a branch", async () => {
+    const repos = await createRepositories(await newRoot());
+    const merged = await repos.pushUpstream("v2\n");
+    await git(repos.checkout, "checkout", "-q", "--detach");
+
+    const state = await syncCheckoutToRemoteBranch({ cwd: repos.checkout, branch: "master" });
+
+    expect(state).toMatchObject({ status: "synced", headCommit: merged });
+    expect(await git(repos.checkout, "rev-parse", "--abbrev-ref", "HEAD")).toBe("master");
+  });
+
+  it("keeps a detached HEAD whose commit is on no branch", async () => {
+    const repos = await createRepositories(await newRoot());
+    await repos.pushUpstream("v2\n");
+    await git(repos.checkout, "checkout", "-q", "--detach");
+    const orphan = await commitFile(repos.checkout, "ORPHAN.md", "detached work\n");
+
+    const state = await syncCheckoutToRemoteBranch({ cwd: repos.checkout, branch: "master" });
+
+    expect(state).toMatchObject({ status: "branch_mismatch", headCommit: orphan });
+    expect(await git(repos.checkout, "rev-parse", "HEAD")).toBe(orphan);
   });
 
   it("records a failure for a missing remote branch", async () => {
