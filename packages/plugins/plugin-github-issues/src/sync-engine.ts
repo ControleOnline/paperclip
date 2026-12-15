@@ -20,7 +20,8 @@ export interface EngineDeps {
   now: () => Date;
 }
 
-export type ApplyOutcome = "created" | "updated" | "linked_existing" | "skipped";
+// "unchanged": a linked issue whose GitHub revision was already synced.
+export type ApplyOutcome = "created" | "updated" | "linked_existing" | "skipped" | "unchanged";
 
 interface RawEntry {
   raw: GitHubRawIssue;
@@ -149,6 +150,26 @@ export class SyncEngine {
   }
 
   private async updateIssue(issueId: string, patch: Parameters<PluginContext["issues"]["update"]>[1]): Promise<Issue> {
+    if (patch.reviewerAgentId !== undefined) {
+      const current = await this.issue(issueId);
+      if (current) {
+        const wanted = patch.reviewerAgentId ? [patch.reviewerAgentId] : [];
+        const have = reviewerIds(current);
+        const sameReviewer = have.length === wanted.length && have.every((id, i) => id === wanted[i]);
+        const sameAssignee = patch.assigneeAgentId === undefined || patch.assigneeAgentId === current.assigneeAgentId;
+        // The host refuses any reviewer patch while a review is in progress,
+        // even one that changes nothing; keep the reviewer and say so (#225).
+        if (current.executionState && !sameReviewer) {
+          const warning = `${issueId}: reviewer kept while a review is in progress`;
+          if (!this.health.warnings.includes(warning)) this.health.warnings.push(warning);
+        }
+        if (current.executionState || (sameReviewer && sameAssignee)) {
+          patch = { ...patch };
+          delete patch.reviewerAgentId;
+          if (Object.keys(patch).length === 0) return current;
+        }
+      }
+    }
     const updated = await this.deps.ctx.issues.update(issueId, patch, this.deps.companyId);
     this.issueCache.set(issueId, updated);
     return updated;
@@ -393,7 +414,12 @@ export class SyncEngine {
     for (const entry of entries) {
       seen.add(String(entry.raw.id));
       try {
-        const outcome = await this.applyEntry(entry, true);
+        // A manual (full) sync revisits every linked issue; a scheduled one
+        // only those GitHub changed since the last pass.
+        const outcome = await this.applyEntry(entry, true, full);
+        // An unchanged issue stays eligible for the reconcile window, which
+        // repairs drift on the Paperclip side.
+        if (outcome === "unchanged") seen.delete(String(entry.raw.id));
         if (outcome === "created" || outcome === "linked_existing") stats.created += 1;
         if (outcome === "updated") stats.updated += 1;
       } catch (error) {
@@ -436,7 +462,9 @@ export class SyncEngine {
         } else {
           const entry = { raw, repository: link.repository };
           await this.loadProjectStates([entry]);
-          await this.applyEntry(entry, false);
+          // Reconcile always runs the full pass: it repairs drift on the
+          // Paperclip side, which never changes the GitHub revision.
+          await this.applyEntry(entry, false, true);
           const fresh = await this.links.get(link.externalTaskId);
           if (fresh) {
             fresh.lastReconcileAt = this.nowIso();
@@ -452,10 +480,10 @@ export class SyncEngine {
     return count;
   }
 
-  async applyEntry(entry: RawEntry, fromCandidates: boolean): Promise<ApplyOutcome> {
+  async applyEntry(entry: RawEntry, fromCandidates: boolean, force = false): Promise<ApplyOutcome> {
     const task = this.normalize(entry);
     const link = await this.links.get(task.externalId);
-    if (link) return this.updateLinked(link, task);
+    if (link) return this.updateLinked(link, task, force);
     // Only a status that opens a task creates one, or a label rule (#131).
     if (!fromCandidates || !this.isCandidate(task)) return "skipped";
     if (task.state.category !== "active" && !(await this.labelOpens(task))) return "skipped";
@@ -518,7 +546,7 @@ export class SyncEngine {
     const entry = { raw, repository: target.repository };
     if (raw.node_id) this.projectCache.delete(raw.node_id);
     await this.loadProjectStates([entry]);
-    return this.applyEntry(entry, true);
+    return this.applyEntry(entry, true, true);
   }
 
   private async findExistingIssue(task: ExternalTask): Promise<Issue | null> {
@@ -731,7 +759,13 @@ export class SyncEngine {
     }
   }
 
-  async updateLinked(link: TaskLink, task: ExternalTask): Promise<ApplyOutcome> {
+  async updateLinked(link: TaskLink, task: ExternalTask, force = false): Promise<ApplyOutcome> {
+    // With a project configured every poll lists all open issues (a column
+    // move does not change updated_at). The revision covers both updated_at
+    // and the column, so an issue whose revision is the one last synced has
+    // nothing new: skip it instead of refetching comments and rewriting the
+    // link on every poll (#225).
+    if (!force && link.status === "healthy" && task.revision !== null && link.lastExternalRevision === task.revision) return "unchanged";
     this.passLinks.add(link.id);
     try {
       return await this.updateLinkedPass(link, task);
