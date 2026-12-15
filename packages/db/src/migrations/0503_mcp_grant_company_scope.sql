@@ -1,0 +1,2 @@
+-- paperclip:migration-compat online_compatible: a new NOT NULL text column with a constant default ('single'), which PostgreSQL 11+ adds catalog-only. Every existing grant keeps the single-company authority it was consented with; the previous release never selects the column by name and its inserts receive the default. IF NOT EXISTS keeps it idempotent if a later upstream merge renumbers this fork migration (ControleOnline #167).
+ALTER TABLE "mcp_oauth_grants" ADD COLUMN IF NOT EXISTS "company_scope" text DEFAULT 'single' NOT NULL;

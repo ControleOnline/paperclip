@@ -44,7 +44,8 @@ function setup(device = false, agentPairingOnly = false) {
   return {
     client, container, render,
     connect: () => Array.from(container.querySelectorAll("button")).find(item => item.textContent === "Connect organization")!,
-    checkbox: () => container.querySelector('[role="checkbox"]') as HTMLButtonElement,
+    checkbox: () => container.querySelector('#mcp-allow-writes') as HTMLButtonElement,
+    allCompanies: () => container.querySelector('#mcp-all-companies') as HTMLButtonElement | null,
     cleanup: () => { flushSync(() => root.unmount()); container.remove(); client.clear(); },
   };
 }
@@ -149,6 +150,17 @@ it("identifies the receiving app and registered callback origin before approval"
     expect(page.connect().disabled).toBe(false);
     // Registration metadata is text, never an executable link or verified-app badge.
     expect(page.container.querySelector('a[href="https://assistant.example.test"]')).toBeNull();
+  } finally { page.cleanup(); }
+});
+
+it("sends a multi-organization scope only when the person opts in", async () => {
+  const page = setup();
+  try {
+    await vi.waitFor(() => expect(page.allCompanies()).not.toBeNull());
+    expect(page.allCompanies()!.getAttribute("aria-checked")).toBe("false");
+    flushSync(() => page.allCompanies()!.click());
+    flushSync(() => page.connect().click());
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith("/mcp/requests/request-one/consent", expect.objectContaining({ decision: "approve", companyId: "company-one", companyScope: "memberships" })));
   } finally { page.cleanup(); }
 });
 

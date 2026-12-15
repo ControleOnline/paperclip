@@ -9,6 +9,9 @@ export const mcpConsentSchema = z.object({
   companyId: z.string().uuid().optional(),
   allowWrites: z.boolean().default(false),
   allowConfiguration: z.boolean().default(false),
+  /** `memberships` lets one personal connection act in every company the person
+   * is an active member of, chosen by an explicit companyId on each tool call. */
+  companyScope: z.enum(["single", "memberships"]).default("single"),
 }).strict();
 
 export interface McpConnectionRequest {
@@ -44,6 +47,8 @@ export interface McpConnection {
   /** The signed-in person who authorized this connection; absent on older servers. */
   user?: { name: string; image: string | null } | null;
   scopes: string[];
+  /** `memberships`: usable in every company the person belongs to; absent on older servers. */
+  companyScope?: "single" | "memberships";
   createdAt: string;
   revokedAt: string | null;
 }
