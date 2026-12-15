@@ -42,7 +42,7 @@ jobs:
     steps:
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version: 24 # policy: major only; same ABI as the servers' 24.x
 
       - name: Build the managed-install payload
         env:

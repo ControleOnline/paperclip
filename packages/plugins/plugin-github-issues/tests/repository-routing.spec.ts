@@ -39,6 +39,33 @@ describe("repository routing (#168)", () => {
     expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-qa");
   });
 
+  // #224: the repository rule picks the first owner; a stage label then routes
+  // the issue through the delivery pipeline.
+  it("routes an issue of the repository with a stage label to that stage's agent", async () => {
+    const env = await createEnv(BOARD);
+    await ready(env, 6, "Governance delivered", ["paperclip", "agent:developer:done", "agent:qa"], GOV);
+    await ready(env, 7, "Governance new", ["paperclip", "agent:developer:done"], GOV);
+    await env.sync();
+    const issues = await env.issues();
+    expect(issues.find((i) => i.title.includes("delivered"))!.assigneeAgentId).toBe("agent-qa");
+    expect(issues.find((i) => i.title.includes("new"))!.assigneeAgentId).toBe("agent-triage");
+  });
+
+  it("hands an issue of the repository to QA when its owner applies agent:qa", async () => {
+    const env = await createEnv(BOARD);
+    await ready(env, 8, "Governance task", ["paperclip"], GOV);
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    expect(issue.assigneeAgentId).toBe("agent-triage");
+    await env.updateIssue(issue.id, { status: "blocked" });
+    env.clock.advance(3_600_000);
+    env.fake.touch(8, { labels: ["paperclip", "agent:qa"] }, GOV);
+    await env.sync();
+    const after = (await env.issues())[0]!;
+    expect(after.assigneeAgentId).toBe("agent-qa");
+    expect(after.status).toBe("todo");
+  });
+
   it("admits the repository's issues first when the priority names it", async () => {
     const env = await createEnv({ ...BOARD, routing: { ...routing, rules: [] }, admission: { maxOpenPerAgent: 1, priority: [GOV] } });
     await ready(env, 4, "Feature", ["paperclip"]);

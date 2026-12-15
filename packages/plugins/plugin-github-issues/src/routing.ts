@@ -159,8 +159,15 @@ export function resolveRoute(
   // example governance and internal tools owned by the CTO) goes to that agent
   // before labels, columns and design-first. Only the exclusive (incident)
   // agent's own label still wins, so an outage filed there reaches it.
+  // #224: the repository rule picks only the first owner. Once the issue
+  // carries a stage label (`agent:<role>` with no suffix, such as agent:qa
+  // after the owner's delivery), the delivery pipeline routes it to that
+  // stage's agent, skipping design-first: the work is already past it.
   const repository = normalizeName(task.envelope.repository ?? "");
-  if (repository) {
+  const repositoryRules = repository
+    ? config.routingRules.filter((r) => r.enabled && r.kind === "repository" && normalizeName(r.match) === repository)
+    : [];
+  if (repositoryRules.length > 0) {
     const exclusive = config.admission.exclusiveAgent ? findAgentByName(agents, config.admission.exclusiveAgent) : null;
     const prefix = config.agentLabelPrefix;
     const incident = exclusive !== null && Boolean(prefix) && task.labels.some((label) => {
@@ -169,8 +176,17 @@ export function resolveRoute(
       return named?.id === exclusive.id;
     });
     if (!incident) {
-      for (const rule of config.routingRules.filter((r) => r.enabled && r.kind === "repository")) {
-        if (normalizeName(rule.match) === repository && usable(rule.agentId, `repository ${rule.match}`)) return decide(rule.agentId, "repository");
+      if (prefix) {
+        for (const label of task.labels) {
+          if (!label.startsWith(prefix)) continue;
+          const name = label.slice(prefix.length);
+          if (!name || name.includes(":")) continue;
+          const stage = findAgentForLabelName(agents, name);
+          if (stage && usable(stage.id, `stage label ${label}`)) return decide(stage.id, "agent_label");
+        }
+      }
+      for (const rule of repositoryRules) {
+        if (usable(rule.agentId, `repository ${rule.match}`)) return decide(rule.agentId, "repository");
       }
     }
   }
