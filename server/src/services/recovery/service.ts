@@ -194,6 +194,7 @@ import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js"
 import { rehomeStrandedLegacyWorkspaceTasks } from "./legacy-workspace-rehome.js";
 import { continueTasksAfterWorkspaceWriterReleased } from "./released-writer-escalation.js";
 import { retryReviewsAfterReviewerRecovered } from "./reviewer-recovered-retry.js";
+import { retryTasksAfterConfigurationRecovered } from "./configuration-recovered-retry.js";
 import {
   collectDispositionRepairSourceState,
   readDispositionRepairDurableWaitingState,
@@ -3753,6 +3754,10 @@ export function recoveryService(
     // that reviewer is repaired, instead of waiting for a person's Retry.
     await retryReviewsAfterReviewerRecovered(db, deps.resumeTaskRetry ?? null, { companyId: opts?.companyId })
       .catch(error => { logger.warn({ err: error }, "Recovered-reviewer Retry deferred to the next sweep"); });
+    // A configuration escalation is retried once the agent's configuration
+    // was repaired after it, instead of waiting for a person's Retry.
+    await retryTasksAfterConfigurationRecovered(db, deps.resumeTaskRetry ?? null, { companyId: opts?.companyId })
+      .catch(error => { logger.warn({ err: error }, "Repaired-configuration Retry deferred to the next sweep"); });
     const rows = await db
       .select({
         action: issueRecoveryActions,
