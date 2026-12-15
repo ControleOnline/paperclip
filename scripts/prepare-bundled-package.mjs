@@ -81,12 +81,19 @@ export function configureBundledProviderOverrides(installManifest, bundledDepend
   ]) {
     if (!bundledDependencies.includes(serverPackage)) continue;
     const profile = profileData?.profiles?.[agent];
+    // ControleOnline fork (paperclip#52): a caret/tilde range anchored at the qualified version is
+    // accepted and pinned here, so a workspace package can bundle the bridge without a lockfile
+    // specifier change (the fork cannot refresh pnpm-lock.yaml from a PR). Any other range is refused.
+    const declared = result.dependencies?.[serverPackage];
+    const anchored = typeof declared === "string" && /^[\^~]?\d+\.\d+\.\d+$/.test(declared)
+      ? declared.replace(/^[\^~]/, "") : undefined;
     if (profileData?.schema !== "paperclip.acpx-profiles.v1" || profile?.agentServerPackage !== serverPackage
       || profile.agentRuntimePackage !== runtimePackage || !/^\d+\.\d+\.\d+$/.test(profile.agentServerVersion ?? "")
       || !/^\d+\.\d+\.\d+$/.test(profile.agentRuntimeVersion ?? "")
-      || result.dependencies?.[serverPackage] !== profile.agentServerVersion) {
+      || anchored !== profile.agentServerVersion) {
       throw new Error(`Bundled ${agent} bridge must match its exact qualified profile`);
     }
+    result.dependencies[serverPackage] = profile.agentServerVersion;
     const selector = `${serverPackage}@${profile.agentServerVersion}>${runtimePackage}`;
     if (rootPackage.pnpm?.overrides?.[selector] !== profile.agentRuntimeVersion) {
       throw new Error(`Bundled ${agent} runtime override must match its qualified profile`);
@@ -465,7 +472,7 @@ export function prepareBundledPackage(sourceDir, destinationDir, { sourceRoot = 
   const deployedPackagePath = resolve(destinationDir, "package.json");
   const publishManifest = materializePublishManifest(sourcePackage);
   const rootPackage = JSON.parse(readFileSync(resolve(sourceRoot, "package.json"), "utf8"));
-  const profileData = bundledDependencies.includes("@agentclientprotocol/codex-acp")
+  const profileData = ["@agentclientprotocol/codex-acp", "@agentclientprotocol/claude-agent-acp"].some(name => bundledDependencies.includes(name))
     ? JSON.parse(readFileSync(resolve(sourceRoot, "packages/paperclip-runner/acpx-profiles.json"), "utf8")) : undefined;
   const { installManifest, profiles } = configureBundledProviderOverrides(
     createBundledInstallManifest(publishManifest, bundledDependencies), bundledDependencies, rootPackage, profileData,
