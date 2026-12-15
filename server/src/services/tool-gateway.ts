@@ -3129,7 +3129,8 @@ export function createToolGatewayService(
             input.session.agentId &&
             input.tool.connectionId
               ? {
-                  rememberActionScope: `This agent may use this action with different arguments on this connection${input.session.projectId ? " within this project" : ""}.`,
+                  rememberActionScope:
+                    "This agent may use this action with different arguments on this connection in every task of this company.",
                 }
               : {}),
             previewMarkdown,

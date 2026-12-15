@@ -39,7 +39,7 @@ const readRequest: RequestConfirmationInteraction = {
         "Read the 10 most recently edited pages in your connected Notion workspace.",
       argumentsSummaryJson: '{"sort":"last_edited_time","page_size":10}',
       rememberActionScope:
-        "This agent can read recent pages on this Notion connection, with different search options, within this project.",
+        "This agent can read recent pages on this Notion connection, with different search options, in every task of this company.",
     },
   },
 };

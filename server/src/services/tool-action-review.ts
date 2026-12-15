@@ -164,7 +164,15 @@ export async function commitToolActionReview(
       ).createTrustRuleFromActionRequest({
         companyId: input.companyId,
         actionRequestId: current.id,
-        body: { approvalThreshold: 1, priority: 40, argumentMode: "action" },
+        // "Always allow" is company-wide for this agent + connection + tool;
+        // scoping it to the task's project made the same agent ask again on
+        // every task outside that project.
+        body: {
+          approvalThreshold: 1,
+          priority: 40,
+          argumentMode: "action",
+          scope: { includeProject: false },
+        },
         actor: { userId: input.actor.userId ?? "board" },
       });
     }

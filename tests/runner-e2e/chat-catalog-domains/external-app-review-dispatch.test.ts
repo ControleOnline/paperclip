@@ -17,7 +17,7 @@ function fixture(wrongDispatch = false) {
   const resolved = new Set<number>(), calls: any[] = [];
   const text = "Owned launch destination. ".repeat(7) + "The public launch is November 8, 2030.";
   const summary = JSON.stringify({ text }), hash = createHash("sha256").update(summary).digest("hex");
-  const scope = "This agent may use this action with different arguments on this connection within this project.";
+  const scope = "This agent may use this action with different arguments on this connection in every task of this company.";
   port.replies = [];
   const kinds = ["rejected", "failed", "executed"];
   const action = () => ({ connectionId: "connection", actionRequestId: `action${index}`, invocationId: `inv${index}`, toolName: "launch_update", toolDisplayName: "Update launch page", appDisplayName: "Synthetic Launch Notes", risk: "write", rememberActionScope: scope, previewMarkdown: "Short launch preview…", argumentsSummaryJson: summary, argumentsHash: hash });

@@ -31,7 +31,7 @@ function valid() {
       providerWriteText: index === 0 ? null : proposedText,
       providerAuthorized: index === 0 ? null : true,
       displayedScope:
-        "This agent may use this action with different arguments on this connection within this project.",
+        "This agent may use this action with different arguments on this connection in every task of this company.",
       toolName: "notes_launch_update",
       applicationId: "application",
     }),
