@@ -310,7 +310,7 @@ it.each([
   const page = setup(device);
   try {
     await vi.waitFor(() => expect(page.checkbox()?.getAttribute("aria-checked")).toBe("true"));
-    expect(page.container.querySelectorAll('[role="checkbox"]')).toHaveLength(1);
+    expect(page.container.querySelectorAll('[role="checkbox"]:not(#mcp-all-companies)')).toHaveLength(1);
     expect(page.container.textContent).toContain("Write all of your Paperclip data");
     expect(page.container.textContent).not.toContain("Allow configuring");
     if (optOut) flushSync(() => page.checkbox().click());
@@ -330,7 +330,7 @@ it.each([
   const page = setup();
   try {
     await vi.waitFor(() => expect(page.checkbox()?.getAttribute("aria-checked")).toBe(String(enabled)));
-    expect(page.container.querySelectorAll('[role="checkbox"]')).toHaveLength(1);
+    expect(page.container.querySelectorAll('[role="checkbox"]:not(#mcp-all-companies)')).toHaveLength(1);
     expect(page.checkbox().disabled).toBe(!canWrite);
     flushSync(() => page.connect().click());
     await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ allowWrites: false, allowConfiguration: enabled })));
