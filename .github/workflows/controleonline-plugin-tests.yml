@@ -42,5 +42,8 @@ jobs:
         run: |
           corepack enable
           pnpm install --frozen-lockfile --filter "@paperclipai/${{ matrix.plugin }}..."
+      - name: Build dependencies
+        # Workspace packages (plugin SDK and its deps) export dist/, so build them first.
+        run: pnpm --filter "@paperclipai/${{ matrix.plugin }}^..." build
       - name: Test
         run: pnpm --filter "@paperclipai/${{ matrix.plugin }}" test
