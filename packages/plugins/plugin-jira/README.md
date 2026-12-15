@@ -98,6 +98,12 @@ Saving the settings applies `routing.deliveryAgent` and `routing.reviewerAgent` 
 An issue moves to the delivery agent only while it still has the agent that the default route or the triage fallback gave it. Rule-routed and hand-assigned issues keep their assignee.
 To respect one active issue per agent, the connector wakes at most one moved issue per agent, and only when that agent has no issue in progress.
 
+### Unavailable agents in the settings
+
+Every route, including the triage fallback, skips an agent that is missing, `terminated`, `paused`, or `pending_approval`.
+On every sync and every settings save, the connector health lists each setting (`deliveryAgent`, `reviewerAgent`, `defaultAgentId`, `triageAgentId`, enabled rules) that references such an agent.
+When no available agent is left for a task, the import fails with a `config_invalid` error that names the unavailable agents, instead of assigning the task to an agent that can never run it.
+
 ## Known limits
 
 - OAuth token freshness: the host refreshes the Jira connection token only when that connection is

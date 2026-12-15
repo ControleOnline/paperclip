@@ -5,7 +5,7 @@ import { JiraError, type JiraClient, type JiraRawIssue } from "./jira-client.js"
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { normalizeComment, normalizeIssue, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
-import { hash, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { auditAgentRefs, hash, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, renderPacket, renderPointer, renderRejection, renderTitle } from "./task-packet.js";
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
@@ -242,6 +242,7 @@ export class SyncEngine {
    * poll itself could not run (the search failed), which fails the job.
    */
   async poll(full: boolean): Promise<{ created: number; updated: number; reconciled: number; errors: number; failed: boolean }> {
+    await this.reportAgentRefs();
     try {
       const backfilled = await this.backfillExternalUrls();
       if (backfilled > 0) this.deps.ctx.logger.info("external links backfilled", { companyId: this.deps.companyId, issues: backfilled });
@@ -381,6 +382,7 @@ export class SyncEngine {
    */
   async applyAssignmentConfig(): Promise<{ reassigned: number; reviewersSet: number; woken: number }> {
     const agents = await this.agentList();
+    await this.reportAgentRefs();
     const delivery = resolveDeliveryAgent(this.deps.config, agents);
     const moved = new Map<string, Array<{ link: TaskLink; issue: Issue }>>();
     let reassigned = 0;
@@ -427,6 +429,13 @@ export class SyncEngine {
     return { reassigned, reviewersSet, woken };
   }
 
+  /** Surfaces settings that reference missing or unavailable agents (paperclip#35). */
+  private async reportAgentRefs(): Promise<void> {
+    for (const warning of auditAgentRefs(this.deps.config, await this.agentList())) {
+      if (!this.health.warnings.includes(warning)) this.health.warnings.push(warning);
+    }
+  }
+
   /** The configured reviewer for a task the given agent executes, if any. */
   private async reviewerFor(assigneeAgentId: string | null): Promise<string | undefined> {
     const reviewer = resolveReviewer(this.deps.config, await this.agentList(), assigneeAgentId);
@@ -436,7 +445,10 @@ export class SyncEngine {
 
   async importTask(task: ExternalTask): Promise<ApplyOutcome> {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
-    if (!route.agentId) throw new JiraError("config_invalid", `no routing target for ${task.externalKey}; configure routing.deliveryAgent`);
+    if (!route.agentId) {
+      const why = route.warnings.length > 0 ? ` (${route.warnings.join("; ")})` : "";
+      throw new JiraError("config_invalid", `no available routing target for ${task.externalKey}${why}; configure routing.deliveryAgent with an active agent`);
+    }
     const comments = await this.fetchComments(task);
     const existing = await this.findExistingIssue(task);
     const description = await this.renderBody(task, route.ruleKind, comments);
