@@ -1,6 +1,9 @@
 import type { Db } from "@paperclipai/db";
-import { agents, heartbeatRuns, aiSubscriptions } from "@paperclipai/db";
+import { agents, heartbeatRuns, aiSubscriptions, issues } from "@paperclipai/db";
+import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
+import { logActivity } from "../activity-log.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { agentProviderLimitCooldown } from "../native-runtime/native-startup-retry.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -281,6 +284,94 @@ export async function advanceStaleProviderLimitRetries(
   }
   return advanced;
 }
+
+/**
+ * ControleOnline fork (#110): the issue quota monitor ("AI provider quota") is
+ * scheduled for the reported reset, which can be hours or days away. When the
+ * allowance is shown to be back earlier (a later answered run on the same
+ * provider account, or the agent moved to another adapter/model option), the
+ * monitor still waited for its old time, so the task sat idle until someone
+ * pressed Retry. Bring such monitors forward to now: the monitor tick then
+ * wakes the agent through the same path as a scheduled check, and the dispatch
+ * gate re-checks the limit before any provider work.
+ */
+export async function advanceProviderQuotaMonitors(
+  db: Db,
+  scope: { companyId?: string } = {},
+  now = new Date(),
+): Promise<string[]> {
+  const waiting = await db
+    .select({
+      id: issues.id, companyId: issues.companyId, identifier: issues.identifier,
+      monitorNextCheckAt: issues.monitorNextCheckAt,
+      sourceRunId: sql<string | null>`${issues.executionPolicy} #>> '{monitor,externalRef}'`,
+    })
+    .from(issues)
+    .where(and(
+      sql`${issues.executionPolicy} #>> '{monitor,serviceName}' = ${PROVIDER_QUOTA_MONITOR_SERVICE_NAME}`,
+      gt(issues.monitorNextCheckAt, now),
+      isNull(issues.monitorWakeRequestedAt),
+      inArray(issues.status, ["in_progress", "in_review"]),
+      scope.companyId ? eq(issues.companyId, scope.companyId) : undefined,
+    ))
+    .limit(100);
+  const advanced: string[] = [];
+  for (const issue of waiting) {
+    try {
+      const sourceRunId = text(issue.sourceRunId);
+      if (!sourceRunId || !UUID_RE.test(sourceRunId)) continue;
+      const [source] = await db
+        .select({ agentId: heartbeatRuns.agentId })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, sourceRunId), eq(heartbeatRuns.companyId, issue.companyId)))
+        .limit(1);
+      if (!source) continue;
+      const [agent] = await db.select().from(agents).where(eq(agents.id, source.agentId)).limit(1);
+      if (!agent) continue;
+      const changed = await modelChangedSinceLimit(db, agent, sourceRunId);
+      const restored = !changed && await allowanceRestoredSinceLimit(db, agent, sourceRunId);
+      if (!changed && !restored) continue;
+      const nowIso = now.toISOString();
+      const updated = await db.transaction(async (tx) => {
+        const rows = await tx
+          .update(issues)
+          .set({
+            monitorNextCheckAt: now,
+            executionPolicy: sql`jsonb_set(${issues.executionPolicy}, '{monitor,nextCheckAt}', to_jsonb(${nowIso}::text))`,
+            executionState: sql`case when ${issues.executionState} #> '{monitor}' is not null
+              then jsonb_set(${issues.executionState}, '{monitor,nextCheckAt}', to_jsonb(${nowIso}::text))
+              else ${issues.executionState} end`,
+            updatedAt: now,
+          })
+          .where(and(
+            eq(issues.id, issue.id),
+            eq(issues.monitorNextCheckAt, issue.monitorNextCheckAt!),
+            isNull(issues.monitorWakeRequestedAt),
+          ))
+          .returning({ id: issues.id });
+        if (rows.length > 0) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+        return rows;
+      });
+      if (updated.length === 0) continue;
+      advanced.push(issue.id);
+      await logActivity(db, {
+        companyId: issue.companyId, actorType: "system", actorId: "recovery", agentId: null, runId: null,
+        action: "issue.monitor_advanced", entityType: "issue", entityId: issue.id,
+        details: {
+          identifier: issue.identifier, source: "recovery.provider_quota", serviceName: PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
+          previousNextCheckAt: issue.monitorNextCheckAt!.toISOString(), nextCheckAt: nowIso, sourceRunId,
+          reason: changed ? "model_changed_since_limit" : "allowance_restored_since_limit",
+        },
+      }).catch((err: unknown) => logger.warn({ err, issueId: issue.id }, "failed to record the quota monitor advance"));
+      logger.info({ issueId: issue.id, sourceRunId }, "provider quota is back; issue quota monitor brought forward");
+    } catch (err) {
+      logger.warn({ err, issueId: issue.id }, "failed to re-check an issue provider quota monitor");
+    }
+  }
+  return advanced;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * True when the run that reported the limit was dispatched to an adapter other

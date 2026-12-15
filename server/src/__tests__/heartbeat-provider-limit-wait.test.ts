@@ -7,7 +7,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { advanceStaleProviderLimitRetries, createProviderLimitWait } from "../services/heartbeat/provider-limit-wait.js";
+import { advanceProviderQuotaMonitors, advanceStaleProviderLimitRetries, createProviderLimitWait } from "../services/heartbeat/provider-limit-wait.js";
+import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
@@ -424,5 +425,38 @@ describePostgres("heartbeat provider usage limit wait", () => {
     const retry = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, parked.agentId)))
       .find(run => run.retryOfRunId != null && run.scheduledRetryReason === "ai_connection_pool_wait")!;
     expect(advanced).toContain(retry.id);
+  }, 60_000);
+
+  // ControleOnline fork (#110): the issue quota monitor waited for the old reset
+  // even after the provider answered again, so the task sat until a manual Retry.
+  it("brings an issue quota monitor forward once the provider answered after the limit", async () => {
+    const park = async () => {
+      const f = await seed([]);
+      const [source] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+        invocationSource: "automation", triggerDetail: "system", issueId: f.issueId, ...rateLimited(5) }).returning();
+      const nextCheckAt = new Date(Date.now() + 6 * 60 * 60_000);
+      await db.update(issues).set({
+        status: "in_progress", monitorNextCheckAt: nextCheckAt,
+        executionPolicy: { monitor: { serviceName: PROVIDER_QUOTA_MONITOR_SERVICE_NAME, externalRef: source.id,
+          nextCheckAt: nextCheckAt.toISOString() } },
+      }).where(eq(issues.id, f.issueId));
+      return { ...f, nextCheckAt };
+    };
+    const restored = await park();
+    const kept = await park();
+    await db.insert(heartbeatRuns).values({ companyId: restored.companyId, agentId: restored.agentId,
+      invocationSource: "on_demand", triggerDetail: "manual", status: "succeeded",
+      startedAt: new Date(Date.now() - 30_000), finishedAt: new Date() });
+
+    const now = new Date(Date.now() + 1_000);
+    const advanced = await advanceProviderQuotaMonitors(db, {}, now);
+    expect(advanced).toContain(restored.issueId);
+    expect(advanced).not.toContain(kept.issueId);
+    const [restoredIssue] = await db.select().from(issues).where(eq(issues.id, restored.issueId));
+    const [keptIssue] = await db.select().from(issues).where(eq(issues.id, kept.issueId));
+    expect(restoredIssue.monitorNextCheckAt!.getTime()).toBe(now.getTime());
+    expect(keptIssue.monitorNextCheckAt!.getTime()).toBe(kept.nextCheckAt.getTime());
+    // Idempotent: a monitor already due is not touched again.
+    expect(await advanceProviderQuotaMonitors(db, { companyId: restored.companyId }, now)).toEqual([]);
   }, 60_000);
 });
