@@ -57,6 +57,7 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
   const [companyId, setCompanyId] = useState("");
   const [pairingCode, setPairingCode] = useState("");
   const [writeEnabled, setWriteEnabled] = useState(true);
+  const [allCompanies, setAllCompanies] = useState(false);
   const [deviceResult, setDeviceResult] = useState<"approved" | "denied" | null>(null);
   const request = useQuery({ queryKey: [device ? "mcp-device" : agentPairingOnly ? "dot-mcp-request" : "mcp-request", id], queryFn: () => api.get<McpConnectionRequest>(device ? `/mcp/device?user_code=${encodeURIComponent(id)}` : `${requestPrefix}/${encodeURIComponent(id)}`) });
   const requestView = useQueryView(request);
@@ -86,8 +87,11 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
   const canApproveWrites = Boolean(!data?.agentConnection && company?.canWrite && writeEnabled);
   const allowWrites = Boolean(data?.requestedWrite && canApproveWrites);
   const allowConfiguration = Boolean(data?.requestedConfigure && canApproveWrites);
+  // Opt-in: one personal connection usable in every organization the person belongs to.
+  const offerAllCompanies = Boolean(data && !data.agentConnection && !agentPairingOnly && data.companies.length > 1 && !data.requestedCompanyId);
+  const companyScope = offerAllCompanies && allCompanies ? "memberships" as const : "single" as const;
   const consent = useMutation({
-    mutationFn: (decision: "approve" | "deny") => api.post<{ redirectUrl?: string; status?: "approved" | "denied" }>(device ? "/mcp/device/consent" : `/mcp/requests/${encodeURIComponent(id)}/consent`, { decision, companyId: selectedCompanyId || undefined, allowWrites: decision === "approve" && allowWrites, allowConfiguration: decision === "approve" && allowConfiguration, ...(device ? { userCode: id } : {}) }),
+    mutationFn: (decision: "approve" | "deny") => api.post<{ redirectUrl?: string; status?: "approved" | "denied" }>(device ? "/mcp/device/consent" : `/mcp/requests/${encodeURIComponent(id)}/consent`, { decision, companyId: selectedCompanyId || undefined, allowWrites: decision === "approve" && allowWrites, allowConfiguration: decision === "approve" && allowConfiguration, ...(decision === "approve" && companyScope === "memberships" ? { companyScope } : {}), ...(device ? { userCode: id } : {}) }),
     onSuccess: ({ redirectUrl, status }) => { if (device && status) setDeviceResult(status); else if (redirectUrl) window.location.assign(redirectUrl); },
   });
   const pairDot = useMutation({
@@ -143,6 +147,12 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
             </label>)}
             {!data.companies.length && <p className="text-sm text-muted-foreground">This account has no available organizations. Ask an organization owner to add you, then reconnect from your assistant.</p>}
           </fieldset>}
+          {offerAllCompanies && <label htmlFor="mcp-all-companies" className="flex items-start gap-3 text-sm leading-6">
+            <span className="flex h-6 shrink-0 items-center">
+              <Checkbox id="mcp-all-companies" checked={allCompanies} disabled={consent.isPending} onCheckedChange={(checked) => setAllCompanies(checked === true)} />
+            </span>
+            <span>Also allow access to all my other organizations. Your assistant picks the organization on each request, and your role in each one still applies.</span>
+          </label>}
           <p className="text-sm">{data.agentConnection ? "Connect Dot as a Paperclip agent. Pair it with an agent after connecting; assigned work uses that agent’s permissions." : "Read all of your Paperclip data"}</p>
           {(data.requestedWrite || data.requestedConfigure) && !data.agentConnection && <label htmlFor="mcp-allow-writes" className="flex items-start gap-3 text-sm leading-6">
             <span className="flex h-6 shrink-0 items-center">
@@ -180,7 +190,7 @@ export function AssistantConnectionsPage() {
     {active?.length === 0 && <p className="text-sm">No assistant connections.</p>}
     {active?.map((connection) => <Card key={connection.id} className="block space-y-2 p-4">
       <h2 className="font-medium"><Identity name={assistantConnectionDisplayName(connection)} avatarUrl={connection.user?.image} initials={deriveInitials(connection.user?.name ?? "You")} /></h2>
-      <p className="text-sm text-muted-foreground">Organization: {connection.companyName}</p>
+      <p className="text-sm text-muted-foreground">{connection.companyScope === "memberships" ? `Organizations: all of yours (home: ${connection.companyName})` : `Organization: ${connection.companyName}`}</p>
       {connection.agent && <p className="text-sm">Works as <Link className="underline" to={`/${connection.companyPrefix ?? connection.companyId}/agents/${connection.agent.id}/runtime`}>{connection.agent.name}</Link>{connection.user ? ` · Authorized by ${connection.user.name}` : ""}</p>}
       <p className="text-sm">{connection.scopes.includes("paperclip:agent") ? "Agent connection" : connection.scopes.includes("paperclip:write") ? "Read and edit work" : "Read only"}</p>
       {connection.scopes.includes("paperclip:configure") && <p className="text-sm">Configure agents, projects and skills</p>}

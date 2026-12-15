@@ -44,7 +44,8 @@ function setup(device = false, agentPairingOnly = false) {
   return {
     client, container, render,
     connect: () => Array.from(container.querySelectorAll("button")).find(item => item.textContent === "Connect organization")!,
-    checkbox: () => container.querySelector('[role="checkbox"]') as HTMLButtonElement,
+    checkbox: () => container.querySelector('#mcp-allow-writes') as HTMLButtonElement,
+    allCompanies: () => container.querySelector('#mcp-all-companies') as HTMLButtonElement | null,
     cleanup: () => { flushSync(() => root.unmount()); container.remove(); client.clear(); },
   };
 }
@@ -149,6 +150,17 @@ it("identifies the receiving app and registered callback origin before approval"
     expect(page.connect().disabled).toBe(false);
     // Registration metadata is text, never an executable link or verified-app badge.
     expect(page.container.querySelector('a[href="https://assistant.example.test"]')).toBeNull();
+  } finally { page.cleanup(); }
+});
+
+it("sends a multi-organization scope only when the person opts in", async () => {
+  const page = setup();
+  try {
+    await vi.waitFor(() => expect(page.allCompanies()).not.toBeNull());
+    expect(page.allCompanies()!.getAttribute("aria-checked")).toBe("false");
+    flushSync(() => page.allCompanies()!.click());
+    flushSync(() => page.connect().click());
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith("/mcp/requests/request-one/consent", expect.objectContaining({ decision: "approve", companyId: "company-one", companyScope: "memberships" })));
   } finally { page.cleanup(); }
 });
 
@@ -298,7 +310,7 @@ it.each([
   const page = setup(device);
   try {
     await vi.waitFor(() => expect(page.checkbox()?.getAttribute("aria-checked")).toBe("true"));
-    expect(page.container.querySelectorAll('[role="checkbox"]')).toHaveLength(1);
+    expect(page.container.querySelectorAll('[role="checkbox"]:not(#mcp-all-companies)')).toHaveLength(1);
     expect(page.container.textContent).toContain("Write all of your Paperclip data");
     expect(page.container.textContent).not.toContain("Allow configuring");
     if (optOut) flushSync(() => page.checkbox().click());
@@ -318,7 +330,7 @@ it.each([
   const page = setup();
   try {
     await vi.waitFor(() => expect(page.checkbox()?.getAttribute("aria-checked")).toBe(String(enabled)));
-    expect(page.container.querySelectorAll('[role="checkbox"]')).toHaveLength(1);
+    expect(page.container.querySelectorAll('[role="checkbox"]:not(#mcp-all-companies)')).toHaveLength(1);
     expect(page.checkbox().disabled).toBe(!canWrite);
     flushSync(() => page.connect().click());
     await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ allowWrites: false, allowConfiguration: enabled })));
