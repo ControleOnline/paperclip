@@ -40,7 +40,9 @@ const manifest: PaperclipPluginManifestV1 = {
       jobKey: SYNC_JOB_KEY,
       displayName: "GitHub Issues sync",
       description: "Polls the selected repositories, imports new issues, applies changes, and reconciles linked issues.",
-      schedule: "*/5 * * * *",
+      // A full poll lists every open issue of the scope; every 15 min keeps the
+      // host light (webhooks bring changes sooner when configured).
+      schedule: "*/15 * * * *",
     },
   ],
   webhooks: [
