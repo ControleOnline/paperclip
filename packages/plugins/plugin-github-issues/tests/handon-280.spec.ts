@@ -140,6 +140,15 @@ describe("hand-on / hand-off guards (#280)", () => {
     expect(env.fake.columnMoves).toEqual([{ itemId: item, optionId: "opt-Working" }]);
   });
 
+  it("hand-on still projects a checkout on a linked issue GitHub did not change (#225)", async () => {
+    const { env, issue, item } = await board([], "Ready");
+    // The scheduled poll skips the unchanged issue's full pass, but the
+    // silent checkout (no issue.updated event) must still reach Working.
+    await env.harness.ctx.issues.update(issue.id, { status: "in_progress" } as never, "co-1");
+    await env.sync();
+    expect(env.fake.columnMoves).toEqual([{ itemId: item, optionId: "opt-Working" }]);
+  });
+
   it("worker hand-on moves Deploy HLG back to Working", async () => {
     const { env, issue, item } = await board([], "Deploy HLG");
     await env.updateIssue(issue.id, { status: "in_progress" });
