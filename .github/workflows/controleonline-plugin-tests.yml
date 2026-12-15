@@ -1,0 +1,46 @@
+# Controle Online fork: runs the unit tests of the fork's own plugins, which the
+# root vitest projects list does not cover.
+name: Controle Online plugin tests
+
+on:
+  pull_request:
+    branches: [controleonline]
+    paths:
+      - "packages/plugins/plugin-jira/**"
+      - "packages/plugins/plugin-github-issues/**"
+      - "packages/plugins/plugin-trello/**"
+      - ".github/workflows/controleonline-plugin-tests.yml"
+  push:
+    branches: [controleonline]
+    paths:
+      - "packages/plugins/plugin-jira/**"
+      - "packages/plugins/plugin-github-issues/**"
+      - "packages/plugins/plugin-trello/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: controleonline-plugin-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: [plugin-jira, plugin-github-issues, plugin-trello]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile --filter "@paperclipai/${{ matrix.plugin }}..."
+      - name: Test
+        run: pnpm --filter "@paperclipai/${{ matrix.plugin }}" test
