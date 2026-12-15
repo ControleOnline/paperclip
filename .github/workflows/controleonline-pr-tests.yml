@@ -59,6 +59,15 @@ jobs:
         run: |
           set -uo pipefail
           status=0
+          # node:test suites (e.g. scripts/*.test.mjs) are not vitest files; run them with node --test.
+          grep -lE "from ['\"]node:test['\"]" $(cat "$RUNNER_TEMP/tests.txt") > "$RUNNER_TEMP/node-tests.txt" 2>/dev/null || true
+          if [ -s "$RUNNER_TEMP/node-tests.txt" ]; then
+            echo "::group::node --test: $(tr '\n' ' ' < "$RUNNER_TEMP/node-tests.txt")"
+            node --test $(cat "$RUNNER_TEMP/node-tests.txt") || status=1
+            echo "::endgroup::"
+            grep -vxF -f "$RUNNER_TEMP/node-tests.txt" "$RUNNER_TEMP/tests.txt" > "$RUNNER_TEMP/vitest.txt" || true
+            mv "$RUNNER_TEMP/vitest.txt" "$RUNNER_TEMP/tests.txt"
+          fi
           # Group files by the nearest directory that has a package.json.
           while read -r file; do
             dir=$(dirname "$file")

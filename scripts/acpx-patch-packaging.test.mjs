@@ -112,6 +112,9 @@ const runnerPackage = JSON.parse(
 const serverPackage = JSON.parse(
   await readFile(new URL("../server/package.json", import.meta.url), "utf8"),
 );
+const claudeLocalPackage = JSON.parse(
+  await readFile(new URL("../packages/adapters/claude-local/package.json", import.meta.url), "utf8"),
+);
 const dbPackage = JSON.parse(
   await readFile(new URL("../packages/db/package.json", import.meta.url), "utf8"),
 );
@@ -212,6 +215,29 @@ test("published Claude bridge pins its qualified SDK and provider dependency clo
   });
 });
 
+// ControleOnline fork (paperclip#52): the claude_local adapter resolves claude-agent-acp from its own
+// package root. Unless it bundles the bridge, the git-install npm graph hoists the unpatched bridge with
+// the SDK it pins (0.3.257 / Claude Code 2.1.257) and ignores the pnpm patch and SDK override.
+test("claude_local adapter bundles the patched Claude bridge with the qualified SDK", () => {
+  const published = materializePublishManifest(claudeLocalPackage);
+  assert.equal(published.dependencies["@agentclientprotocol/claude-agent-acp"], "^0.73.0");
+  assert.deepEqual(published.bundleDependencies, ["@agentclientprotocol/claude-agent-acp"]);
+  assert.equal(
+    rootPackage.pnpm.patchedDependencies["@agentclientprotocol/claude-agent-acp@0.73.0"],
+    "patches/@agentclientprotocol__claude-agent-acp@0.73.0.patch",
+  );
+  const { installManifest } = configureBundledProviderOverrides(
+    createBundledInstallManifest(published, published.bundleDependencies),
+    published.bundleDependencies, rootPackage, profileData,
+  );
+  // The producer graph installs the exact qualified bridge so the override selector and patch apply.
+  assert.equal(installManifest.dependencies["@agentclientprotocol/claude-agent-acp"], "0.73.0");
+  assert.equal(
+    installManifest.overrides["@agentclientprotocol/claude-agent-acp@0.73.0"]["@anthropic-ai/claude-agent-sdk"],
+    rootPackage.pnpm.overrides["@agentclientprotocol/claude-agent-acp@0.73.0>@anthropic-ai/claude-agent-sdk"],
+  );
+});
+
 test("published Codex bridge uses its qualified producer closure without consumer overrides", () => {
   const published = materializePublishManifest(serverPackage);
   const { installManifest, profiles } = configureBundledProviderOverrides(
@@ -230,7 +256,7 @@ test("published Codex bridge uses its qualified producer closure without consume
   bad.pnpm.overrides["@agentclientprotocol/codex-acp@1.6.2>@openai/codex"] = "0.156.1";
   assert.throws(() => configureBundledProviderOverrides(installManifest, serverPackage.bundleDependencies, bad, profileData), /runtime override must match/);
   const unpinned = createBundledInstallManifest(published, serverPackage.bundleDependencies);
-  unpinned.dependencies["@agentclientprotocol/codex-acp"] = "^1.6.2";
+  unpinned.dependencies["@agentclientprotocol/codex-acp"] = "^1.5.0";
   assert.throws(() => configureBundledProviderOverrides(unpinned, serverPackage.bundleDependencies, rootPackage, profileData), /exact qualified profile/);
   const conflict = createBundledInstallManifest(published, serverPackage.bundleDependencies);
   conflict.overrides = { "@agentclientprotocol/codex-acp@1.6.2": { "@openai/codex": "0.156.1" } };
