@@ -864,14 +864,19 @@ export class SyncEngine {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (!route.agentId) return issue;
     // #236: the fingerprint covers labels/column/assignee only, so it does not
-    // change when a deploy, a code fix or a config change alters the decision
-    // for an issue that already carried those labels when it was last synced
-    // under the old decision. An equal fingerprint therefore suppresses
-    // re-routing only when the decision itself is unchanged too; while the
-    // issue is in progress the hand-off comment below fires on the
-    // fingerprint-changing event, not on every pass.
+    // change when a deploy or a code fix alters the decision for an issue that
+    // already carried those labels when it was last synced under the old
+    // decision (#224: stage label synced while the repository rule still won).
+    // An equal fingerprint therefore suppresses re-routing except for that one
+    // transition — repository decision giving way to a stage-label route —
+    // which a code change can produce without any GitHub-side change. Every
+    // other equal-fingerprint case keeps the standing decision: a comment
+    // command's assignment (#92) and Paperclip-side reassignments must not be
+    // walked back by the next sync. While the issue is in progress the
+    // hand-off comment below fires on the fingerprint-changing event.
     const sameDecision = route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind;
-    if (route.fingerprint === link.routing.fingerprint && (sameDecision || issue.status === "in_progress")) return issue;
+    const stageOverRepository = route.ruleKind === "agent_label" && link.routing.ruleKind === "repository";
+    if (route.fingerprint === link.routing.fingerprint && (sameDecision || !stageOverRepository || issue.status === "in_progress")) return issue;
     link.routing.fingerprint = route.fingerprint;
     for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
     // #131: a label added, removed, or switched routes like a column move.
