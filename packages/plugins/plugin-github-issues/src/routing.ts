@@ -61,6 +61,20 @@ export function findAgentByName(agents: RoutableAgent[], name: string): Routable
 const LEGACY_DESIGN_UX = new Set(["design", "ux"]);
 
 /** The single Design/UX agent: urlKey design-ux, or name Design/UX / Design-UX. */
+/**
+ * A `repository` rule match against "owner/repo", case-insensitive. "*" is a
+ * wildcard (ControleOnline, 2026-12-18): "ControleOnline/api-*" claims every
+ * api- repository, new ones included, with no rule per repository.
+ */
+export function repositoryMatches(match: string, repository: string): boolean {
+  const wanted = normalizeName(match);
+  const actual = normalizeName(repository ?? "");
+  if (!wanted || !actual) return false;
+  if (!wanted.includes("*")) return wanted === actual;
+  const pattern = wanted.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\/]/g, "\\$&")).join("[^/]*");
+  return new RegExp(`^${pattern}$`).test(actual);
+}
+
 export function designUxAgent(agents: RoutableAgent[]): RoutableAgent | null {
   const live = agents.filter((a) => !UNAVAILABLE.has(a.status));
   for (const pool of [live, agents]) {
@@ -165,7 +179,10 @@ export function resolveRoute(
   // stage's agent, skipping design-first: the work is already past it.
   const repository = normalizeName(task.envelope.repository ?? "");
   const repositoryRules = repository
-    ? config.routingRules.filter((r) => r.enabled && r.kind === "repository" && normalizeName(r.match) === repository)
+    ? config.routingRules
+      .filter((r) => r.enabled && r.kind === "repository" && repositoryMatches(r.match, repository))
+      // An exact repository rule beats a wildcard one.
+      .sort((a, b) => Number(a.match.includes("*")) - Number(b.match.includes("*")))
     : [];
   if (repositoryRules.length > 0) {
     const exclusive = config.admission.exclusiveAgent ? findAgentByName(agents, config.admission.exclusiveAgent) : null;
