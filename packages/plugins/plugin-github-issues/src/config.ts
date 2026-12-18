@@ -24,6 +24,13 @@ export interface AdmissionConfig {
   priority: string[];
   /** Agent (name or ID) whose active task stops every new admission to other agents. */
   exclusiveAgent: string | null;
+  /**
+   * Agents (names or IDs) in priority order, highest first. An agent in the list
+   * receives a new task only while no agent before it has an open task or a
+   * candidate waiting this poll, so one task runs to the end of the pipeline
+   * before the next one starts. Agents outside the list are not gated.
+   */
+  stages: string[];
 }
 
 export interface RoutingRuleConfig {
@@ -169,6 +176,7 @@ function parseAdmission(value: unknown): AdmissionConfig {
     maxOpenPerAgent: typeof max === "number" && Number.isInteger(max) && max > 0 ? max : null,
     priority: strings(raw.priority).map(normalizeName),
     exclusiveAgent: optStr(raw.exclusiveAgent),
+    stages: strings(raw.stages),
   };
 }
 

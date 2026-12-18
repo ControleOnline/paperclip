@@ -83,6 +83,7 @@ export function parseBoard(raw: unknown): ParsedBoard {
       maxOpenPerAgent: typeof max === "number" && Number.isInteger(max) && max > 0 ? max : null,
       priority: list(a.priority).map(normalizeName),
       exclusiveAgent: typeof a.exclusiveAgent === "string" && a.exclusiveAgent.trim() ? a.exclusiveAgent.trim() : null,
+      stages: list(a.stages),
     };
   }
   return { board: errors.length === 0 ? { columns, repositories, admission } : null, errors };
@@ -104,7 +105,7 @@ export function boardValues(board: GovernanceBoard, owner: string): Pick<GitHubC
     reopenStatuses: names(board, "deploy"),
     humanWorkStatuses: names(board, "in_progress"),
     repositories: (board.repositories ?? []).map((r) => (r.includes("/") ? r : `${owner}/${r}`)),
-    admission: board.admission ?? { maxOpenPerAgent: null, priority: [], exclusiveAgent: null },
+    admission: board.admission ?? { maxOpenPerAgent: null, priority: [], exclusiveAgent: null, stages: [] },
   };
   return values;
 }
