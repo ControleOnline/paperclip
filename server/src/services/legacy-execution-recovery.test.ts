@@ -1,6 +1,8 @@
 import { isPreDispatchReviewWait } from "./pre-dispatch-review-wait.js";
 import { expect, it } from "vitest";
 import { legacyExecutionNeedsReconciliation } from "./legacy-execution-recovery.js";
+import { isNeverDispatchedLegacyRunCandidate } from "./pre-dispatch-execution-evidence.js";
+import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 
 const stopped = {
   runtimeMode: "legacy", status: "cancelled", errorCode: "cancelled",
@@ -106,4 +108,28 @@ it("recognizes only an unclaimed pre-dispatch review wait receipt", () => {
     { resultJson: { ...run.resultJson, stopReason: "cancelled" } },
     { resultJson: { ...run.resultJson, workspaceRestoreFailure: "restore_unsafe_archive" } },
   ]) expect(isPreDispatchReviewWait({ ...run, ...patch })).toBe(false);
+});
+
+const neverDispatched = { runtimeMode: "legacy", status: "failed", errorCode: null, resultJson: null,
+  startedAt: null, runtimeModeResolvedAt: null, processPid: null, processGroupId: null,
+  processStartedAt: null, nativeIssueId: null, nativeSessionId: null, sessionIdAfter: null,
+  controllerBootId: null, controllerLeaseExpiresAt: null, executionStage: null };
+
+it.each(["failed", "cancelled"])("treats a %s legacy run with no dispatch field as a never-dispatched candidate (#249)", status => {
+  expect(isNeverDispatchedLegacyRunCandidate({ ...neverDispatched, status })).toBe(true);
+  // The synchronous classifier has no retained-execution proof and stays conservative.
+  expect(legacyExecutionNeedsReconciliation({ ...neverDispatched, status })).toBe(true);
+});
+
+it("keeps the hold candidate-free once any dispatch field, saved-file recovery or other runtime is recorded (#249)", () => {
+  for (const patch of [
+    { startedAt: new Date() }, { runtimeModeResolvedAt: new Date() }, { processPid: 123 }, { processGroupId: 123 },
+    { processStartedAt: new Date() }, { nativeIssueId: "native-task" }, { nativeSessionId: "provider-session" },
+    { sessionIdAfter: "provider-session" }, { controllerBootId: "controller" }, { controllerLeaseExpiresAt: new Date() },
+    { executionStage: "preparing" }, { startedAt: undefined },
+    { status: "timed_out" }, { status: "interrupted" }, { status: "succeeded" }, { runtimeMode: "native" },
+    { resultJson: { workspaceRestoreFailure: "restore_unsafe_archive" } },
+    { resultJson: { workspaceRestoreFailure: "restore_lock_timeout",
+      workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA, leaseIds: ["lease"] } } },
+  ]) expect(isNeverDispatchedLegacyRunCandidate({ ...neverDispatched, ...patch })).toBe(false);
 });
