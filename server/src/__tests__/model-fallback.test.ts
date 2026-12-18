@@ -18,6 +18,13 @@ describe("model fallback trigger", () => {
     // Claude Code with a model it cannot use (an option that names another provider's model).
     ["ACP agent reported a terminal request failure.\nThere's an issue with the selected model (gemini-3.8-flash). It may not exist or you may not have access to it.", "acpx_turn_failed", null],
     ["Claude usage limit reached", "provider_quota", "provider_quota"],
+    // Weekly/session limit of the ACP/Claude adapter, with or without a provider_quota code.
+    ["ACP agent reported a terminal limit failure.\nYou've hit your weekly limit · resets 8am (America/Sao_Paulo)", null, null],
+    ["You've hit your session limit · resets 3pm", "acpx_turn_failed", null],
+    ["ACP agent reported a terminal limit failure.", null, null],
+    // The model is overloaded or unavailable.
+    ["API Error: 529 Overloaded", null, null],
+    ["503 Service Unavailable: the model is temporarily unavailable", null, null],
     // #15: Google appends a seconds-long retry hint even to a daily quota.
     ["Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 250, model: gemini-flash-latest (quotaId: GenerateRequestsPerDayPerProjectPerModel-FreeTier). Please retry in 23.6s.", null, "transient_upstream"],
     ["You have exhausted your daily quota on this model. Please retry in 41s.", null, null],
