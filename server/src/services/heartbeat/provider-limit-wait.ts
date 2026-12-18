@@ -89,7 +89,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       ? await applyModelFallbackAfterFailure(db, {
         agent, runId: run.id, errorCode: "provider_quota", errorFamily: "provider_quota",
         errorMessage: `The provider usage limit (${cooldown.category}) is expected to reset at ${resetAt}`,
-        longLimit: true, now,
+        longLimit: true, resetAt: cooldown.resetAt, now,
       }).catch((err: unknown) => {
         logger.warn({ err, runId: run.id }, "failed to move the agent to its next model option");
         return null;

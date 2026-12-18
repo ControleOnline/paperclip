@@ -1178,6 +1178,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // #97: a quota the agent would wait out for longer than a rate limit
           // moves it to its next option instead of waiting.
           longLimit: providerLimit?.kind === "quota" && providerLimit.retryAt.getTime() - Date.now() > SHORT_LIMIT_MAX_MS,
+          resetAt: providerLimit?.reported ? providerLimit.retryAt : null,
         });
         if (switched && issueId) {
           await enqueueWakeup(current.id, {
