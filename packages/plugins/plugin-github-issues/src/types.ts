@@ -154,6 +154,13 @@ export interface TaskLink {
   expectedExternalState: string | null;
   status: LinkStatus;
   statusBeforePause: LinkStatus | null;
+  /**
+   * Set while a person owns the task (#190): who held it, since when and the
+   * issue status the orchestrator had. Optional so links stored before it load.
+   */
+  humanRelease?: { login: string; at: string; column: string | null; previousStatus: string } | null;
+  /** The column the orchestrator itself moved the issue to, and the humans assigned at that move (#190). */
+  agentHandOn?: { column: string; humans: string[] } | null;
   statusDetail: string | null;
   routing: { ruleKind: RoutingRuleKind; agentId: string; fingerprint: string };
   importedCommentIds: string[];
