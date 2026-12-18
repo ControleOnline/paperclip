@@ -4828,7 +4828,7 @@ export function recoveryService(
       : { patch: {} };
     const updated = await issuesSvc.update(input.issue.id, {
       ...transition.patch,
-      ...(previousPolicy?.monitor ? { executionPolicy: policy } : {}),
+      ...(previousPolicy?.monitor ? { executionPolicy: policy as Record<string, unknown> | null } : {}),
       status: "blocked" as const,
     });
     if (!updated) return null;
