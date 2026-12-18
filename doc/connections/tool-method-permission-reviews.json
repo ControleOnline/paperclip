@@ -1353,8 +1353,8 @@
       "capability": "write",
       "supportedActions": "Create/contribute repositories and schedule/run jobs; users must enable those tools in HF MCP settings. Paid compute still requires an eligible account.",
       "evidence": [
-        "https://huggingface.co/docs/hub/en/agents-mcp",
-        "https://huggingface.co/docs/hub/agents-mcp",
+        "https://huggingface.co/docs/hub/en/agents-brain-community",
+        "https://huggingface.co/docs/hub/agents-brain-community",
         "https://huggingface.co/.well-known/oauth-protected-resource"
       ],
       "reviewedAt": "2026-09-30",
@@ -2779,7 +2779,7 @@
       "capability": "read",
       "supportedActions": "Anonymous public Hub lookups only: hf_whoami returns the current auth context without credential values; hub_repo_search searches public model, dataset, and Space repositories; hub_repo_details reads public repo overview, dataset structure, and bounded dataset preview; hf_fs exposes only ls, cat, attach, stat, find, and search against canonical hf:// URIs. No write, inference, dynamic Space, or job tool was advertised in the live anonymous tool catalog. Hugging Face documents that anonymous use is rate-limited.",
       "evidence": [
-        "https://huggingface.co/docs/hub/agents-mcp",
+        "https://huggingface.co/docs/hub/agents-brain-community",
         "https://huggingface.co/blog/building-hf-mcp",
         "https://github.com/huggingface/hf-mcp-server"
       ],
