@@ -35,7 +35,7 @@ export const DAILY_LIMIT_RE = /daily quota|per[s-]?day|rpd/i;
 const PER_MINUTE_LIMIT_RE =
   /per[\s-]?minute|\b(?:rpm|tpm)\b|requests? per min|tokens? per min|retry in \d+(?:\.\d+)?\s*s(?:ec(?:onds?)?)?\b|reset after \d+(?:\.\d+)?s\b/i;
 const LONG_LIMIT_RE =
-  /exceeded your current quota|daily quota|per[\s-]?day|exhausted your (?:daily )?quota|quota (?:has been )?exceeded|insufficient[_\s](?:quota|credits?|balance|funds)|credit balance|out of credits|no (?:remaining )?credits|payment required|\b402\b|billing|usage limit/i;
+  /exceeded your current quota|daily quota|per[\s-]?day|exhausted your (?:daily )?quota|quota (?:has been )?exceeded|insufficient[_\s](?:quota|credits?|balance|funds)|credit balance|out of credits|no (?:remaining )?credits|payment required|\b402\b|billing|usage limit|(?:weekly|monthly|session|five[\s-]?hour|5[\s-]?hour) limit|hit your [\w -]{0,20}limit|terminal limit failure|limit (?:reached|exceeded)|\b(?:503|529)\b|overloaded|service unavailable|temporarily unavailable|at capacity/i;
 // Claude Code: "There's an issue with the selected model (x). It may not exist or you may not have access to it."
 const SELECTED_MODEL_REJECTED_RE = /issue with the selected model\b/i;
 const MODEL_UNAVAILABLE_RE =
