@@ -862,7 +862,16 @@ export class SyncEngine {
 
   private async syncRouting(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
-    if (route.fingerprint === link.routing.fingerprint || !route.agentId) return issue;
+    if (!route.agentId) return issue;
+    // #236: the fingerprint covers labels/column/assignee only, so it does not
+    // change when a deploy, a code fix or a config change alters the decision
+    // for an issue that already carried those labels when it was last synced
+    // under the old decision. An equal fingerprint therefore suppresses
+    // re-routing only when the decision itself is unchanged too; while the
+    // issue is in progress the hand-off comment below fires on the
+    // fingerprint-changing event, not on every pass.
+    const sameDecision = route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind;
+    if (route.fingerprint === link.routing.fingerprint && (sameDecision || issue.status === "in_progress")) return issue;
     link.routing.fingerprint = route.fingerprint;
     for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
     // #131: a label added, removed, or switched routes like a column move.
@@ -871,7 +880,7 @@ export class SyncEngine {
     // #92: the same decision as before is not a new routing. A change that
     // leaves the rule's agent as it was (another label, an assignee, a field)
     // keeps whoever Paperclip assigned since (verdict, escalation, hand-off).
-    if (route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind) return issue;
+    if (sameDecision) return issue;
     if (labelDriven) return this.applyLabelRoute(link, issue, task, route);
     return this.applyAssignment(link, issue, route);
   }
