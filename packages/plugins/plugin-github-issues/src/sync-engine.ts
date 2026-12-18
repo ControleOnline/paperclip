@@ -66,6 +66,8 @@ export class SyncEngine {
   private agents: RoutableAgent[] | null = null;
   private issueCache = new Map<string, Issue>();
   private readonly deferred = new Map<string, string[]>();
+  /** Earliest stage with a candidate waiting this poll (admission.stages). */
+  private stageWaiting = Number.POSITIVE_INFINITY;
   private projectCache = new Map<string, ProjectItemState>();
   private commentCache = new Map<string, ExternalComment[]>();
   /** Links reopened during the current inbound pass. */
@@ -403,13 +405,20 @@ export class SyncEngine {
       return stats;
     }
     entries = entries.filter((e) => this.inScope(e.repository));
-    // Highest priority first, so a free slot goes to it (admission.priority).
-    if (this.deps.config.admission.priority.length > 0) {
-      const ranked = entries.map((entry) => ({ entry, rank: this.priorityRank(this.normalize(entry)) }));
-      ranked.sort((a, b) => a.rank - b.rank);
+    // Highest priority first, so a free slot goes to it: the agent's place in
+    // admission.stages, then admission.priority.
+    const { priority, stages } = this.deps.config.admission;
+    if (priority.length > 0 || stages.length > 0) {
+      const agents = stages.length > 0 ? await this.agentList() : [];
+      const ranked = entries.map((entry) => {
+        const task = this.normalize(entry);
+        return { entry, stage: stages.length > 0 ? this.stageRank(resolveRoute(task, this.deps.config, agents).agentId, agents) : 0, rank: this.priorityRank(task) };
+      });
+      ranked.sort((a, b) => a.stage - b.stage || a.rank - b.rank);
       entries = ranked.map((r) => r.entry);
     }
     this.deferred.clear();
+    this.stageWaiting = Number.POSITIVE_INFINITY;
     const seen = new Set<string>();
     for (const entry of entries) {
       seen.add(String(entry.raw.id));
@@ -491,6 +500,13 @@ export class SyncEngine {
     return this.importTask(task);
   }
 
+  /** Place of the agent in admission.stages (lower first); agents outside the list are not gated. */
+  private stageRank(agentId: string | null | undefined, agents: RoutableAgent[]): number {
+    if (!agentId) return Number.POSITIVE_INFINITY;
+    const index = this.deps.config.admission.stages.findIndex((s) => findAgentByName(agents, s)?.id === agentId);
+    return index === -1 ? Number.POSITIVE_INFINITY : index;
+  }
+
   /** Rank of the task in admission.priority (lower first); unmatched tasks come last. */
   priorityRank(task: ExternalTask): number {
     const priority = this.deps.config.admission.priority;
@@ -506,13 +522,35 @@ export class SyncEngine {
    * maxOpenPerAgent open tasks receives no more. A deferred task stays in GitHub
    * and is tried again on the next poll; running work is never cancelled.
    */
-  private async admissionDeferral(task: ExternalTask): Promise<"exclusive_agent_busy" | "agent_queue_full" | null> {
-    const { maxOpenPerAgent, exclusiveAgent } = this.deps.config.admission;
-    if (!maxOpenPerAgent && !exclusiveAgent) return null;
+  private async admissionDeferral(task: ExternalTask): Promise<"exclusive_agent_busy" | "agent_queue_full" | "earlier_stage_busy" | null> {
+    const { maxOpenPerAgent, exclusiveAgent, stages } = this.deps.config.admission;
+    if (!maxOpenPerAgent && !exclusiveAgent && stages.length === 0) return null;
     const agents = await this.agentList();
     const route = resolveRoute(task, this.deps.config, agents);
     if (!route.agentId) return null;
     const companyId = this.deps.companyId;
+    const stage = stages.length > 0 ? this.stageRank(route.agentId, agents) : Number.POSITIVE_INFINITY;
+    if (Number.isFinite(stage)) {
+      // A candidate of an earlier stage is waiting this poll: it goes first.
+      if (this.stageWaiting < stage) return "earlier_stage_busy";
+      for (const name of stages.slice(0, stage)) {
+        const earlier = findAgentByName(agents, name);
+        if (!earlier || earlier.id === route.agentId) continue;
+        for (const status of ["in_progress", "todo"] as const) {
+          if ((await this.deps.ctx.issues.list({ companyId, assigneeAgentId: earlier.id, status, limit: 1 })).length > 0) {
+            this.stageWaiting = Math.min(this.stageWaiting, stage);
+            return "earlier_stage_busy";
+          }
+        }
+      }
+    }
+    const reason = await this.agentDeferral(route.agentId, agents, companyId, maxOpenPerAgent, exclusiveAgent);
+    if (reason && Number.isFinite(stage)) this.stageWaiting = Math.min(this.stageWaiting, stage);
+    return reason;
+  }
+
+  private async agentDeferral(agentId: string, agents: RoutableAgent[], companyId: string, maxOpenPerAgent: number | null, exclusiveAgent: string | null): Promise<"exclusive_agent_busy" | "agent_queue_full" | null> {
+    const route = { agentId };
     if (exclusiveAgent) {
       const gate = findAgentByName(agents, exclusiveAgent);
       if (gate && gate.id !== route.agentId) {
@@ -539,6 +577,7 @@ export class SyncEngine {
     const entry = { raw, repository: target.repository };
     if (raw.node_id) this.projectCache.delete(raw.node_id);
     await this.loadProjectStates([entry]);
+    this.stageWaiting = Number.POSITIVE_INFINITY;
     return this.applyEntry(entry, true);
   }
 
