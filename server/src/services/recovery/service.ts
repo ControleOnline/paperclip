@@ -1,3 +1,4 @@
+import { providerQuotaMonitorMaxAttempts, providerQuotaMonitorReschedules } from "./provider-quota-monitor-budget.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
@@ -4726,6 +4727,16 @@ export function recoveryService(
     if (!targetAgentId || input.latestRun.agentId !== targetAgentId)
       return null;
 
+    // ControleOnline fork (#110): bound silent reschedules. Past the limit the
+    // task stops waiting, is blocked with the reason, and a person decides.
+    const maxAttempts = providerQuotaMonitorMaxAttempts();
+    const attempt = (await providerQuotaMonitorReschedules(db, input.issue)) + 1;
+    if (maxAttempts !== null && attempt > maxAttempts) {
+      return blockExhaustedProviderQuotaMonitor({
+        issue: input.issue, latestRun: input.latestRun, targetAgentId, reschedules: attempt - 1, maxAttempts,
+      });
+    }
+
     const previousPolicy = normalizeIssueExecutionPolicy(
       input.issue.executionPolicy ?? null,
     );
@@ -4785,9 +4796,82 @@ export function recoveryService(
         nextCheckAt: input.classification.retryAt.toISOString(),
         parsedResetTime: input.classification.parsedResetTime,
         targetAgentId,
+        // Each reschedule is counted in the task history (#110).
+        attempt,
+        maxAttempts,
+        reason: input.latestRun.error ? redactSensitiveText(input.latestRun.error).slice(0, 300) : "provider_quota",
       },
     });
 
+    return updated;
+  }
+
+  async function blockExhaustedProviderQuotaMonitor(input: {
+    issue: RecoveryIssue;
+    latestRun: NonNullable<LatestIssueRun>;
+    targetAgentId: string;
+    reschedules: number;
+    maxAttempts: number;
+  }) {
+    const previousPolicy = normalizeIssueExecutionPolicy(input.issue.executionPolicy ?? null);
+    const policy = previousPolicy?.monitor ? { ...previousPolicy, monitor: null } : previousPolicy;
+    const transition = previousPolicy?.monitor
+      ? applyIssueMonitorPolicyTransition({
+          issue: input.issue,
+          policy,
+          previousPolicy,
+          requestedStatus: "blocked",
+          requestedAssigneePatch: {},
+          actor: { agentId: null, userId: null },
+          monitorExplicitlyUpdated: false,
+        })
+      : { patch: {} };
+    const updated = await issuesSvc.update(input.issue.id, {
+      ...transition.patch,
+      ...(previousPolicy?.monitor ? { executionPolicy: policy as Record<string, unknown> | null } : {}),
+      status: "blocked" as const,
+    });
+    if (!updated) return null;
+
+    const failure = summarizeRunFailureForIssueComment(input.latestRun);
+    await issuesSvc.addComment(
+      input.issue.id,
+      [
+        `Paperclip stopped waiting for the AI provider quota on this task after ${input.reschedules} automatic reschedules (limit ${input.maxAttempts}).`,
+        "",
+        `- Latest run: ${input.latestRun.id} (${input.latestRun.status})`,
+        failure ? `- Failure: ${failure.trim()}` : "- Failure: provider quota",
+        "",
+        "Next action: restore the provider allowance or move the agent to another model option, then press Retry.",
+      ].join("\n"),
+      {},
+      {
+        authorType: "system",
+        presentation: compactRecoveryPresentation("Recovery: provider quota wait exhausted — blocked"),
+      },
+    );
+    await logActivity(db, {
+      companyId: input.issue.companyId,
+      actorType: "system",
+      actorId: "recovery",
+      agentId: null,
+      runId: input.latestRun.id,
+      action: "issue.monitor_exhausted",
+      entityType: "issue",
+      entityId: input.issue.id,
+      details: {
+        identifier: input.issue.identifier,
+        source: "recovery.provider_quota",
+        serviceName: PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
+        clearReason: "max_attempts_exhausted",
+        reschedules: input.reschedules,
+        maxAttempts: input.maxAttempts,
+        latestRunId: input.latestRun.id,
+        targetAgentId: input.targetAgentId,
+        status: "blocked",
+        previousStatus: input.issue.status,
+      },
+    });
     return updated;
   }
 

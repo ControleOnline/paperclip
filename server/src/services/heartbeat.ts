@@ -19,7 +19,7 @@ import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
-import { advanceStaleProviderLimitRetries, createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
+import { advanceProviderQuotaMonitors, advanceStaleProviderLimitRetries, createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
 import { nativeRecoveryNoticeWork } from "./native-runtime/native-recovery-notice-work.js";
 import { nativeRunProjectionWork } from "./native-runtime/native-run-projection-work.js";
@@ -4753,6 +4753,9 @@ export function heartbeatService(
           // ControleOnline fork (#158): a usage-limit wait that no longer holds is due now.
           await advanceStaleProviderLimitRetries(db, scope)
             .catch((err: unknown) => logger.warn({ err, ...scope }, "failed to re-check provider limit wait retries"));
+          // ControleOnline fork (#110): the issue quota monitor follows the same rule.
+          await advanceProviderQuotaMonitors(db, scope)
+            .catch((err: unknown) => logger.warn({ err, ...scope }, "failed to re-check issue provider quota monitors"));
           return recovery.reconcileActiveRecoveryActions(scope);
         },
         dependencies: reconcileResolvedDependencyWakes,
