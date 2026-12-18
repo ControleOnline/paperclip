@@ -245,11 +245,32 @@ export class SyncEngine {
    * agent login is assigned. Such a task is not the orchestrator's.
    */
   humanOwner(task: ExternalTask): string | null {
+    return this.humanAssignees(task)[0] ?? null;
+  }
+
+  /** Human assignees of a task in a status where people work; empty otherwise. */
+  private humanAssignees(task: ExternalTask): string[] {
     const column = normalizeName(task.envelope.projectColumn ?? "");
-    if (!column || !this.deps.config.humanWorkStatuses.includes(column)) return null;
+    if (!column || !this.deps.config.humanWorkStatuses.includes(column)) return [];
     const agents = new Set(this.deps.config.agentLogins);
-    const human = task.assignees.find((a) => !a.isBot && !a.isConnectorServiceAccount && !agents.has(normalizeName(a.externalUserId)));
-    return human?.externalUserId ?? null;
+    return task.assignees.filter((a) => !a.isBot && !a.isConnectorServiceAccount && !agents.has(normalizeName(a.externalUserId))).map((a) => a.externalUserId);
+  }
+
+  /**
+   * The person that took a linked task, or null. The orchestrator's own
+   * hand-on (#171 moves the issue to Working when the agent starts) is not a
+   * person taking it: the humans already assigned at that move are recorded and
+   * only a person assigned after it, or a Working the orchestrator did not set,
+   * takes the task (#190).
+   */
+  private linkedHumanOwner(link: TaskLink, task: ExternalTask): string | null {
+    const column = normalizeName(task.envelope.projectColumn ?? "");
+    const humans = this.humanAssignees(task);
+    if (link.agentHandOn && normalizeName(link.agentHandOn.column) !== column) link.agentHandOn = null;
+    const ownMove = !!link.expectedExternalState && normalizeName(link.expectedExternalState) === column;
+    if (ownMove && !link.humanRelease && !link.agentHandOn) link.agentHandOn = { column, humans: humans.map(normalizeName) };
+    const known = new Set(link.agentHandOn?.humans ?? []);
+    return humans.find((h) => !known.has(normalizeName(h))) ?? null;
   }
 
   isCandidate(task: ExternalTask): boolean {
@@ -750,7 +771,7 @@ export class SyncEngine {
       await this.links.save(link);
       return "skipped";
     }
-    const human = this.humanOwner(task);
+    const human = this.linkedHumanOwner(link, task);
     if (human) {
       await this.releaseToHuman(link, issue, task, human);
       return "skipped";
@@ -764,6 +785,7 @@ export class SyncEngine {
     if (!observer) issue = await this.syncFields(link, issue, task);
     if (!observer) issue = await this.syncRouting(link, issue, task);
     if (!observer) issue = await this.syncState(link, issue, task, fresh);
+    if (!observer) issue = await this.resumeFromHuman(link, issue, task);
     const reopened = this.reopenedLinks.delete(link.id);
     if (!observer && !reopened) issue = await this.reactToComments(link, issue, task, fresh);
 
@@ -789,6 +811,8 @@ export class SyncEngine {
    */
   private async releaseToHuman(link: TaskLink, issue: Issue, task: ExternalTask, human: string): Promise<void> {
     if (WAKEABLE.has(issue.status)) {
+      const at = this.nowIso();
+      link.humanRelease = { login: human, at, column: task.envelope.projectColumn ?? null, previousStatus: issue.status };
       await this.updateIssue(issue.id, { status: "backlog" });
       await this.comment(issue.id, `${this.keyOf(link, task)} está em **${task.envelope.projectColumn}** com responsável humano (@${human}). A task é dessa pessoa: o orquestrador parou e não vai retomar até ela devolver a task.`);
     }
@@ -797,6 +821,26 @@ export class SyncEngine {
     link.lastExternalRevision = task.revision;
     link.lastInboundAt = this.nowIso();
     await this.links.save(link);
+  }
+
+  /**
+   * The person handed the task back (#190): no human assignee is left, e.g.
+   * the issue was reassigned to an agent login while still in Working. The
+   * handback is recorded on the issue (from whom, to whom, when, column) and a
+   * task the release parked in backlog returns to todo and is woken. A move to
+   * an open status may already have reactivated it in syncState.
+   */
+  private async resumeFromHuman(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
+    const release = link.humanRelease;
+    if (!release) return issue;
+    link.humanRelease = null;
+    const to = task.assignees.map((a) => `@${a.externalUserId}`).join(", ") || "nenhum responsável";
+    const column = task.envelope.projectColumn ?? task.state.name;
+    await this.comment(issue.id, `Transferência registrada: @${release.login} devolveu ${this.keyOf(link, task)} ao orquestrador em ${this.nowIso()} (responsável agora: ${to}; coluna: **${column}**; com a pessoa desde ${release.at}).`);
+    if (issue.status !== "backlog" || this.deps.config.runMode !== "symphony_compatible" || task.state.category === "terminal") return issue;
+    const updated = await this.updateIssue(issue.id, { status: "todo" });
+    await this.wake(link, updated, "github_human_handback");
+    return updated;
   }
 
   private async importNewComments(link: TaskLink, issue: Issue, task: ExternalTask): Promise<ExternalComment[]> {
