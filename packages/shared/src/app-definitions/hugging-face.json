@@ -13,7 +13,7 @@
   "urlPatterns": [
     "https://huggingface.co/*"
   ],
-  "docsUrl": "https://huggingface.co/docs/hub/agents-mcp",
+  "docsUrl": "https://huggingface.co/docs/hub/agents-brain-community",
   "redirectConstraints": "https-or-loopback-http",
   "methods": [
     {
@@ -37,7 +37,7 @@
       "riskTier": "S2",
       "label": "Sign in with Hugging Face",
       "consoleLinks": {
-        "docs": "https://huggingface.co/docs/hub/agents-mcp"
+        "docs": "https://huggingface.co/docs/hub/agents-brain-community"
       },
       "warnings": [
         "A Hugging Face account."
@@ -58,7 +58,7 @@
       "riskTier": "S1",
       "label": "Use public Hugging Face Hub",
       "consoleLinks": {
-        "docs": "https://huggingface.co/docs/hub/agents-mcp"
+        "docs": "https://huggingface.co/docs/hub/agents-brain-community"
       },
       "warnings": [
         "Anonymous requests are rate-limited by Hugging Face.",

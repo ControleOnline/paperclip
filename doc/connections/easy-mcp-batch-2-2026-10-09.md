@@ -50,7 +50,7 @@ Evidence is recorded as text only. Account-profile and domain results are omitte
 - [monday.com MCP integration](https://developer.monday.com/api-reference/docs/integrate-with-monday-mcp).
 - [ClickUp MCP](https://developer.clickup.com/docs/connect-an-ai-assistant-to-clickups-mcp-server).
 - [Klaviyo MCP](https://developers.klaviyo.com/en/docs/connect_to_the_klaviyo_mcp_server).
-- [Hugging Face MCP](https://huggingface.co/docs/hub/agents-mcp) and [official server](https://github.com/huggingface/hf-mcp-server).
+- [Hugging Face MCP](https://huggingface.co/docs/hub/agents-brain-community) and [official server](https://github.com/huggingface/hf-mcp-server).
 
 ## Validation
 
