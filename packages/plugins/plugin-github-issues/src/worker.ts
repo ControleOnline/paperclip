@@ -197,14 +197,19 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
         if (failures.length > 0) throw new Error(`github issues sync failed for ${failures.join("; ")}`);
       });
 
-      ctx.events.on("issue.updated", async (event) => {
+      // A checkout moves the task to in_progress and emits issue.checked_out, not
+      // issue.updated, so the write-back listens to both. A checkout that emits
+      // nothing is caught up by the next poll (SyncEngine.catchUpStatus).
+      const project = async (event: { entityId?: string | null; companyId: string }) => {
         if (!event.entityId) return;
         try {
           await withEngine(ctx, event.companyId, (engine) => engine.onIssueUpdated(event.entityId as string));
         } catch (error) {
           ctx.logger.warn("github issues outbound projection failed", { issueId: event.entityId, error: error instanceof Error ? error.message : String(error) });
         }
-      });
+      };
+      ctx.events.on("issue.updated", project);
+      ctx.events.on("issue.checked_out", project);
 
       ctx.data.register("health", async (params) => {
         const companyId = requireStr(params, "companyId");
