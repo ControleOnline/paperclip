@@ -1,6 +1,7 @@
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import { normalizeName, outboundAllowed, type GitHubConnectorConfig } from "./config.js";
 import type { GitHubClient, ProjectMeta } from "./github-client.js";
+import { stampHandOn } from "./human-ownership.js";
 import { syncMarker } from "./task-packet.js";
 import type { ConnectorHealth, TaskLink } from "./types.js";
 
@@ -153,6 +154,7 @@ export class OutboundEngine {
         const moved = await this.moveColumn(link, mapping.column);
         if (moved) {
           link.expectedExternalState = moved;
+          stampHandOn(link, moved);
           result.transitioned = moved;
         } else if (!this.forwardOnlySkip(link, mapping.column)) {
           note = `The configured project column "${mapping.column}" could not be set.`;
