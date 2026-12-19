@@ -39,6 +39,9 @@ function requireStr(params: Record<string, unknown>, key: string): string {
   return value;
 }
 
+/** The 5-minute cron may fire a few seconds early or late; this keeps a 15-minute interval from slipping to 20. */
+const SYNC_SLACK_MS = 30_000;
+
 export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}) {
   let host: PluginContext | null = null;
   const locks = new Map<string, Promise<unknown>>();
@@ -181,10 +184,20 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
         const companies = await configuredCompanies(ctx, job.companyIds);
         if (companies.length === 0) ctx.logger.info("github issues sync skipped: no company has the connector enabled");
         const failures: string[] = [];
-        for (const { companyId } of companies) {
+        for (const { companyId, config: parsedConfig } of companies) {
           try {
+            const lastKey = { scopeKind: "company" as const, scopeId: companyId, namespace: "github-issues", stateKey: "last-full-read-at" };
+            if (!full) {
+              const last = Date.parse(String((await ctx.state.get(lastKey)) ?? ""));
+              const intervalMs = parsedConfig.config.syncIntervalMinutes * 60_000;
+              if (Number.isFinite(last) && now().getTime() - last < intervalMs - SYNC_SLACK_MS) {
+                ctx.logger.info("github issues sync skipped: interval not reached", { companyId, syncIntervalMinutes: parsedConfig.config.syncIntervalMinutes });
+                continue;
+              }
+            }
             const stats = await withEngine(ctx, companyId, async (engine) => ({ ...(await engine.poll(full)), lastError: engine.health.lastError?.message ?? null }));
             if (stats) ctx.logger.info("github issues sync finished", { companyId, ...stats });
+            if (stats && stats.errors === 0) await ctx.state.set(lastKey, now().toISOString());
             if (stats && stats.errors > 0) failures.push(`${companyId}: ${stats.errors} error(s)${stats.lastError ? `, last: ${stats.lastError}` : ""}`);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);

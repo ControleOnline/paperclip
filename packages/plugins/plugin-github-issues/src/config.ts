@@ -140,6 +140,8 @@ export interface GitHubConnectorConfig {
   wakeDebounceSeconds: number;
   reconcileBatchSize: number;
   pollOverlapMinutes: number;
+  /** Minutes between scheduled reads of GitHub (5-120, default 15). */
+  syncIntervalMinutes: number;
   serviceAccountLogin: string | null;
   writeBack: WriteBackPolicy;
   /**
@@ -375,6 +377,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     wakeDebounceSeconds: num(input.wakeDebounceSeconds, 60, 0, 3600),
     reconcileBatchSize: num(input.reconcileBatchSize, 25, 1, 100),
     pollOverlapMinutes: num(input.pollOverlapMinutes, 5, 1, 1440),
+    syncIntervalMinutes: num(input.syncIntervalMinutes, 15, 5, 120),
     serviceAccountLogin: optStr(input.serviceAccountLogin),
     writeBack: {
       postBacklink: bool(writeBackRaw.postBacklink, true),

@@ -28,6 +28,8 @@ export function baseConfig(overrides: Record<string, unknown> = {}): Record<stri
       rules: [{ kind: "label", match: "bug", agentId: "agent-dev" }],
     },
     syncMode: "import_only",
+    // sync() advances the clock 10 min per round; the interval itself is covered in sync-interval.spec.ts
+    syncIntervalMinutes: 5,
     writeBack: {
       transitions: [
         { paperclipStatus: "in_progress", addLabels: ["in-progress"] },
