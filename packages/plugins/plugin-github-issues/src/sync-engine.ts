@@ -37,7 +37,7 @@ const WAKEABLE = new Set(["todo", "in_progress"]);
 const NOT_STARTED = new Set(["backlog", "todo"]);
 const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
 // Routes a label picked (#131).
-const LABEL_ROUTES = new Set(["label", "agent_label"]);
+const LABEL_ROUTES = new Set(["label", "agent_label", "delivery_gates"]);
 // Statuses a label route activates to todo; a finished round is reopened.
 const LABEL_ACTIVATES = new Set(["backlog", "blocked"]);
 
@@ -1039,15 +1039,22 @@ export class SyncEngine {
     const activate = symphony && LABEL_ROUTES.has(route.ruleKind);
     const target = (await this.agentList()).find((a) => a.id === agentId);
     const name = target?.name ?? agentId;
-    if (issue.status === "in_progress" && issue.assigneeAgentId !== agentId) {
+    if (issue.status === "in_progress" && issue.assigneeAgentId !== agentId && route.ruleKind !== "delivery_gates") {
       await this.comment(issue.id, `GitHub routing (${route.ruleKind}) now points to ${name}. The current owner should hand off this issue.`);
       return issue;
     }
+    // #276: delivery_gates means every validator already accepted, so the
+    // previous owner is done even if the task still says in_progress (the
+    // Security-owned api-platform-mcp#166 never reached DevOps). Reassign,
+    // activate and wake DevOps, and say why: Working + gates complete is
+    // the homologation trigger, not a reason to wait for Deploy.
     link.routing = { ruleKind: route.ruleKind, agentId, fingerprint: link.routing.fingerprint };
     let updated = issue;
     if (issue.assigneeAgentId !== agentId) {
       updated = await this.updateIssue(issue.id, { assigneeAgentId: agentId, reviewerAgentId: await this.reviewerFor(agentId) });
-      await this.comment(issue.id, `GitHub ${link.externalKey} labels (${route.ruleKind}) route this issue to ${name}.`);
+      await this.comment(issue.id, route.ruleKind === "delivery_gates"
+        ? `GitHub ${link.externalKey}: every delivery gate is accepted, so this routes to ${name} for homologation now. Working/Ready + gates complete is the trigger: compose one frozen RC with the eligible tasks, promote staging until it equals the RC tip, validate, move the inventoried tasks to In Review in GitHub, and only then remove agent:devops. Deploy is production after human homologation; never block this for being in Working.`
+        : `GitHub ${link.externalKey} labels (${route.ruleKind}) route this issue to ${name}.`);
     }
     if (!activate) {
       await this.wake(link, updated, "github_label_routed");
