@@ -121,9 +121,10 @@ function routeNamed(
   name: string,
   usable: (agentId: string, source: string) => boolean,
   decide: (agentId: string, ruleKind: RoutingRuleKind) => RoutingDecision,
+  ruleKind: RoutingRuleKind = "agent_label",
 ): RoutingDecision | null {
   const agent = findAgentByName(agents, name);
-  return agent && usable(agent.id, `design-first ${name}`) ? decide(agent.id, "agent_label") : null;
+  return agent && usable(agent.id, `design-first ${name}`) ? decide(agent.id, ruleKind) : null;
 }
 
 export function parseCommand(body: string): CommentCommand | null {
@@ -194,7 +195,7 @@ export function resolveRoute(
     const gatesReady = designOk && has("agent:developer:done") && has("agent:qa:accepted") && has("agent:security:accepted");
     const higherStage = has("agent:sysadmin") || has("agent:cto");
     if (gatesReady && !humanColumn && !higherStage && !has("agent:devops:done") && issueStateKey(task) !== "closed") {
-      const r = routeNamed(agents, "devops", usable, decide);
+      const r = routeNamed(agents, "devops", usable, decide, "delivery_gates");
       if (r) return r;
     }
   }
