@@ -4,6 +4,9 @@ import type { Agent } from "@paperclipai/shared";
 import { classifyProviderLimitFailure } from "./provider-limit-failure.js";
 import { readModelFallbackPolicy } from "./model-fallback.js";
 import { logActivity } from "./activity-log.js";
+import { registerDeadlineWork } from "./deadline-work.js";
+import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "./delivery-work-notifications.js";
 
 /**
  * ControleOnline fork (#43): an agent that a provider quota or rate limit put
@@ -15,7 +18,14 @@ import { logActivity } from "./activity-log.js";
  */
 export interface RecoveredAgent { agentId: string; companyId: string; name: string; kind: "rate_limit" | "quota" }
 
-export async function recoverAgentsFromProviderLimitErrors(db: Db, now = new Date()): Promise<RecoveredAgent[]> {
+export async function recoverAgentsFromProviderLimitErrors(
+  db: Db,
+  now = new Date(),
+  options: {
+    /** Receives the reset time of each ready agent whose limit has not passed yet. */
+    onWaiting?: (retryAt: Date) => void;
+  } = {},
+): Promise<RecoveredAgent[]> {
   const rows = await db.select().from(agents).where(eq(agents.status, "error"));
   const recovered: RecoveredAgent[] = [];
   for (const agent of rows) {
@@ -31,7 +41,11 @@ export async function recoverAgentsFromProviderLimitErrors(db: Db, now = new Dat
     const limit = classifyProviderLimitFailure({ errorMessage: agent.errorReason, now: agent.updatedAt, fallbackWaitMs })
       ?? (lastFailed ? classifyProviderLimitFailure({ errorMessage: lastFailed.error, errorCode: lastFailed.errorCode,
         now: agent.updatedAt, fallbackWaitMs }) : null);
-    if (!limit || limit.retryAt.getTime() > now.getTime()) continue;
+    if (!limit) continue;
+    if (limit.retryAt.getTime() > now.getTime()) {
+      if (agent.lifecycleState === "ready") options.onWaiting?.(limit.retryAt);
+      continue;
+    }
     const updated = await db
       .update(agents)
       .set({ status: "idle", errorReason: null, updatedAt: now })
@@ -50,4 +64,43 @@ export async function recoverAgentsFromProviderLimitErrors(db: Db, now = new Dat
     recovered.push({ agentId: agent.id, companyId: agent.companyId, name: agent.name, kind: limit.kind });
   }
   return recovered;
+}
+
+/**
+ * Registers the recovery with the server's maintenance scheduler: one pass at
+ * startup, then a pass at the earliest provider reset among the agents still
+ * waiting. With none waiting there is no deadline, so an idle instance issues
+ * no queries. An agent settling in `error` wakes the queue (agent-status.ts),
+ * as does a lifecycle change that can make a waiting agent recoverable.
+ */
+export function registerProviderLimitRecoveryWork(
+  db: Db,
+  coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">,
+  input: { canRun: () => boolean; onRecovered: (recovered: RecoveredAgent[]) => Promise<void> },
+) {
+  let nextRetryAt: number | null = null;
+  const worker = registerDeadlineWork(coordinator, DELIVERY_QUEUES.providerLimitRecovery, {
+    canRun: input.canRun,
+    retryMs: 30_000,
+    run: async (signal) => {
+      if (signal.aborted) return;
+      let earliest: number | null = null;
+      const recovered = await recoverAgentsFromProviderLimitErrors(db, new Date(), {
+        onWaiting: (retryAt) => { earliest = earliest === null ? retryAt.getTime() : Math.min(earliest, retryAt.getTime()); },
+      });
+      nextRetryAt = earliest;
+      if (recovered.length > 0) await input.onRecovered(recovered);
+    },
+    next: async () => nextRetryAt,
+  });
+  let unsubscribe = () => {};
+  // Lightweight test doubles have no database work lifecycle to subscribe to.
+  try { unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.agentLifecycle, () => worker.wake()); } catch { /* no signals */ }
+  return {
+    ...worker,
+    stop: async () => {
+      unsubscribe();
+      await worker.stop();
+    },
+  };
 }

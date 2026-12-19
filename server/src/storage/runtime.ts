@@ -17,11 +17,13 @@ export interface StorageRuntimeState {
 }
 
 export const STORAGE_BACKEND_SINGLETON_KEY = "default";
-const REFRESH_INTERVAL_MS = 5_000;
+/** A backend switch another server process made is picked up within this long of the next storage use. */
+const STALE_AFTER_MS = 5_000;
 
 let runtimeDb: Db | null = null;
 let state: StorageRuntimeState = { activeProvider: null, fallbackProvider: null };
-let refreshTimer: NodeJS.Timeout | null = null;
+let refreshedAt = 0;
+let refreshing: Promise<unknown> | null = null;
 
 function asProviderId(value: unknown): StorageProviderId | null {
   return typeof value === "string" && (STORAGE_PROVIDERS as readonly string[]).includes(value)
@@ -44,6 +46,7 @@ export function setStorageRuntimeState(next: StorageRuntimeState): void {
 
 export async function refreshStorageRuntimeState(db: Db | null = runtimeDb): Promise<StorageRuntimeState> {
   if (!db) return state;
+  refreshedAt = Date.now();
   const rows = await db
     .select({ activeProvider: storageBackendState.activeProvider, migration: storageBackendState.migration })
     .from(storageBackendState)
@@ -60,17 +63,26 @@ export async function refreshStorageRuntimeState(db: Db | null = runtimeDb): Pro
 
 /**
  * Registers the server's database for the `database` provider and the admin
- * backend override, loads the current state, and keeps it fresh so every
- * server process follows a backend switch.
+ * backend override and loads the current state. This process refreshes the
+ * state itself on every backend write; a switch made by another server
+ * process is picked up on use (see `refreshStorageRuntimeStateIfStale`), so an
+ * idle server issues no storage queries.
  */
 export async function registerStorageDatabase(db: Db): Promise<void> {
   runtimeDb = db;
   await refreshStorageRuntimeState(db).catch(() => undefined);
-  if (refreshTimer) clearInterval(refreshTimer);
-  refreshTimer = setInterval(() => {
-    void refreshStorageRuntimeState(db).catch(() => undefined);
-  }, REFRESH_INTERVAL_MS);
-  refreshTimer.unref?.();
+}
+
+/**
+ * Called when storage is used: re-reads the backend state in the background
+ * once the cached copy is older than a few seconds. No timer polls it.
+ */
+export function refreshStorageRuntimeStateIfStale(): void {
+  const db = runtimeDb;
+  if (!db || refreshing || Date.now() - refreshedAt < STALE_AFTER_MS) return;
+  refreshing = refreshStorageRuntimeState(db)
+    .catch(() => undefined)
+    .finally(() => { refreshing = null; });
 }
 
 function isNotFound(error: unknown): boolean {

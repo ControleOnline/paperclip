@@ -248,9 +248,11 @@ import {
   type EmbeddedPostgresSupervisor,
   type SupervisedEmbeddedPostgres,
 } from "./embedded-postgres-supervisor.js";
-import { recoverAgentsFromProviderLimitErrors } from "./services/provider-limit-recovery.js";
-import { startTeamPassVersionCheck } from "./services/teampass-vault-work.js";
-const PROVIDER_LIMIT_RECOVERY_INTERVAL_MS = 5 * 60_000;
+import { registerProviderLimitRecoveryWork } from "./services/provider-limit-recovery.js";
+import { registerTeamPassVersionCheckWork } from "./services/teampass-vault-work.js";
+import { registerDeadlineWork } from "./services/deadline-work.js";
+import { INSTANCE_SETTINGS_CHANGED_TOPIC } from "./services/instance-settings-cache.js";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 
 type BetterAuthSessionUser = {
   id: string;
@@ -986,6 +988,7 @@ async function startServerWithDatabaseTeardown(
   // Native auto-update + maintenance history (self-hosted only). The server
   // schedules and requests; the supervisor-owned runner installs and restarts.
   const maintenancePaths = resolveMaintenancePaths();
+  let wakeAutoUpdate = () => {};
   const autoUpdateService = isCloudManagedInstance()
     ? null
     : createAutoUpdateService({
@@ -1008,6 +1011,7 @@ async function startServerWithDatabaseTeardown(
           info: (details, message) => logger.info(details, message),
           warn: (details, message) => logger.warn(details, message),
         },
+        onRequest: () => wakeAutoUpdate(),
       });
   const runServerDatabaseBackup = createDatabaseBackupOwner({
     connectionString: activeDatabaseConnectionString,
@@ -1492,24 +1496,25 @@ async function startServerWithDatabaseTeardown(
   server.on("close", () => { void taskDrainExpiryWork.stop(); });
   // ControleOnline fork (#43): agents a provider quota or rate limit left in
   // `error` go back to idle once the limit passed, and their queue resumes.
+  // Scheduled at the earliest provider reset, never by polling.
   if (heartbeat && config.heartbeatSchedulerEnabled) {
     const providerLimitHeartbeat = heartbeat;
-    const providerLimitRecovery = setInterval(() => {
-      if (heartbeatSchedulerStopped || isWarmStandby()) return;
-      trackHeartbeatSchedulerWork(recoverAgentsFromProviderLimitErrors(db as any).then(async (recovered) => {
-        if (recovered.length === 0) return;
+    const providerLimitRecoveryWork = registerProviderLimitRecoveryWork(db as any, deliveryWork, {
+      canRun: () => !heartbeatSchedulerStopped && !isWarmStandby(),
+      onRecovered: async (recovered) => {
         logger.info({ agents: recovered }, "agents recovered from provider limit errors");
         await providerLimitHeartbeat.resumeQueuedRuns();
-      }).catch((err: unknown) => logger.warn({ err }, "provider limit recovery sweep failed")));
-    }, PROVIDER_LIMIT_RECOVERY_INTERVAL_MS);
-    providerLimitRecovery.unref?.();
-    server.on("close", () => clearInterval(providerLimitRecovery));
+      },
+    });
+    trackHeartbeatSchedulerWork(providerLimitRecoveryWork.ready);
+    server.on("close", providerLimitRecoveryWork.stop);
   }
   // ControleOnline fork (#89): TeamPass vaults check for a newer TeamPass
   // release and open one upgrade task per version.
-  const stopTeamPassVersionCheck = startTeamPassVersionCheck(db as any,
+  const teamPassVersionCheckWork = registerTeamPassVersionCheckWork(db as any, deliveryWork,
     () => !heartbeatSchedulerStopped && !isWarmStandby());
-  server.on("close", stopTeamPassVersionCheck);
+  trackHeartbeatSchedulerWork(teamPassVersionCheckWork.ready);
+  server.on("close", teamPassVersionCheckWork.stop);
   const runEvidenceMigrationWork = registerRunEvidenceMigrationWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(), { storageProvider: config.storageProvider });
   if (runEvidenceMigrationWork) trackHeartbeatSchedulerWork(runEvidenceMigrationWork.ready);
@@ -2208,8 +2213,31 @@ async function startServerWithDatabaseTeardown(
     }).ready));
   }
   
-  if (autoUpdateService && !isWarmStandby()) {
-    autoUpdateService.start();
+  // Native auto-update ticks at the service's own deadline (the daily check
+  // slot, or each minute while an update is pending); disabled means quiet.
+  if (autoUpdateService) {
+    const autoUpdateWork = registerDeadlineWork(deliveryWork, DELIVERY_QUEUES.autoUpdate, {
+      canRun: () => !isWarmStandby(),
+      retryMs: 60_000,
+      run: async (signal) => {
+        if (signal.aborted) return;
+        await autoUpdateService.tick().catch((error) => logger.warn({ err: error }, "auto-update tick failed"));
+      },
+      next: () => autoUpdateService.nextTickAt(),
+    });
+    wakeAutoUpdate = () => autoUpdateWork.wake();
+    // Enabling auto-update or moving its time reschedules the next tick.
+    let unsubscribeAutoUpdateSettings = () => {};
+    try {
+      unsubscribeAutoUpdateSettings = subscribeDatabaseWork(db, INSTANCE_SETTINGS_CHANGED_TOPIC, (event) => {
+        if (event === "settled") autoUpdateWork.wake();
+      });
+    } catch { /* Lightweight test doubles have no database work lifecycle. */ }
+    trackHeartbeatSchedulerWork(autoUpdateWork.ready);
+    server.on("close", () => {
+      unsubscribeAutoUpdateSettings();
+      void autoUpdateWork.stop();
+    });
   }
 
   // Wait for external adapters to finish loading before accepting requests.
