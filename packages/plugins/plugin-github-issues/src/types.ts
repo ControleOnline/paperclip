@@ -21,6 +21,7 @@ export type RoutingRuleKind =
   | "comment_command"
   | "label"
   | "agent_label"
+  | "delivery_gates"
   | "project_column"
   | "state"
   | "user_mapping"
