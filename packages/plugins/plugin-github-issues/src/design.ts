@@ -12,14 +12,16 @@ import type { ExternalTask } from "./types.js";
  * "sem tela", and Design/UX is the last admission stage, so those tasks waited
  * behind every other stage. When the plugin admits a task it now classifies it
  * deterministically. A task without UI gets the decision label
- * agent:design-ux:not-applicable. The label satisfies the design gate, and it
+ * agent:design-ux:design-nao-aplicavel. The label satisfies the design gate, and it
  * neither routes nor moves a column.
  *
  * Fail-safe: anything ambiguous needs UI. A UI signal always beats a no-UI
  * signal. A design label already on the issue means Design/UX is involved, so
  * the classifier stays out.
  */
-export const DESIGN_NOT_APPLICABLE_LABEL = "agent:design-ux:not-applicable";
+export const DESIGN_NOT_APPLICABLE_LABEL = "agent:design-ux:design-nao-aplicavel";
+/** Pre-rename label (#270): still satisfies the gate during migration, never re-applied. */
+export const LEGACY_DESIGN_NOT_APPLICABLE_LABEL = "agent:design-ux:not-applicable";
 
 export interface DesignPolicy {
   /** Off: no classification, no label; only a label someone added counts. */
@@ -69,7 +71,8 @@ export function parseDesignPolicy(value: unknown): DesignPolicy {
     const v = raw[key];
     return Array.isArray(v) ? lower(v.filter((x): x is string => typeof x === "string")) : lower(fallback);
   };
-  const label = typeof raw.label === "string" && raw.label.trim() ? normalizeName(raw.label) : DEFAULT_DESIGN_POLICY.label;
+  const configured = typeof raw.label === "string" && raw.label.trim() ? normalizeName(raw.label) : DEFAULT_DESIGN_POLICY.label;
+  const label = configured === LEGACY_DESIGN_NOT_APPLICABLE_LABEL ? DESIGN_NOT_APPLICABLE_LABEL : configured;
   return {
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_DESIGN_POLICY.enabled,
     label,
@@ -88,7 +91,7 @@ export function designPolicyOf(config: Pick<GitHubConnectorConfig, "design">): D
 
 /** Design labels that show Design/UX is (or was) on the task: the classifier stays out. */
 function designEngaged(labels: string[], policy: DesignPolicy): string | null {
-  return labels.find((l) => l !== policy.label && /^agent:(design-ux|design|ux)(:|$)/.test(l)) ?? null;
+  return labels.find((l) => l !== policy.label && l !== LEGACY_DESIGN_NOT_APPLICABLE_LABEL && /^agent:(design-ux|design|ux)(:|$)/.test(l)) ?? null;
 }
 
 function titleWords(title: string): Set<string> {
@@ -105,7 +108,7 @@ function titleWords(title: string): Set<string> {
  */
 export function classifyDesign(task: Pick<ExternalTask, "labels" | "title"> & { envelope: { repository: string } }, policy: DesignPolicy): DesignDecision {
   const labels = task.labels.map((l) => normalizeName(l));
-  if (labels.includes(policy.label)) return { value: "not_applicable", reason: `label ${policy.label}` };
+  if (labels.includes(policy.label) || labels.includes(LEGACY_DESIGN_NOT_APPLICABLE_LABEL)) return { value: "not_applicable", reason: `label ${policy.label}` };
   const engaged = designEngaged(labels, policy);
   if (engaged) return { value: "required", reason: `design label ${engaged}` };
   const repository = task.envelope.repository ?? "";
@@ -160,7 +163,7 @@ export function designGateSatisfied(labels: string[], policy: DesignPolicy = DEF
   const set = new Set(labels.map((l) => normalizeName(l)));
   const rejected = set.has("agent:design-ux:prototype-rejected") || set.has("agent:design:prototype-rejected") || set.has("agent:ux:prototype-rejected");
   if (rejected) return false;
-  return set.has(policy.label)
+  return set.has(policy.label) || set.has(LEGACY_DESIGN_NOT_APPLICABLE_LABEL)
     || set.has("agent:design-ux:prototype-accepted")
     || (set.has("agent:design:prototype-accepted") && set.has("agent:ux:prototype-accepted"));
 }

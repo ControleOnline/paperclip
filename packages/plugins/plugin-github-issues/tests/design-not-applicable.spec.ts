@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
-import { DEFAULT_DESIGN_POLICY, DESIGN_NOT_APPLICABLE_LABEL, classifyDesign, deliveryGates, parseDesignPolicy } from "../src/design.js";
+import { DEFAULT_DESIGN_POLICY, DESIGN_NOT_APPLICABLE_LABEL, LEGACY_DESIGN_NOT_APPLICABLE_LABEL, classifyDesign, deliveryGates, parseDesignPolicy } from "../src/design.js";
 import { resolveRoute } from "../src/routing.js";
 import { AGENTS, baseConfig, createEnv } from "./env.js";
 
 // Design/UX gate for tasks without UI (ControleOnline/paperclip#268,
-// agents-brain-community#520): the plugin labels agent:design-ux:not-applicable
+// agents-brain-community#520): the plugin labels agent:design-ux:design-nao-aplicavel
 // on admission. The label satisfies the gate, so the task never waits for a prototype.
 
 const policy = DEFAULT_DESIGN_POLICY;
@@ -233,5 +233,13 @@ describe("retroactive reconciliation of linked tasks", () => {
     await env.sync();
     expect(gh.labels).not.toContain(NA);
     expect((await byTitle(env, "Batch job"))?.assigneeAgentId).toBe("agent-dux");
+  });
+});
+
+describe("label rename #270", () => {
+  it("new label is design-nao-aplicavel and legacy still passes gate", () => {
+    expect(DESIGN_NOT_APPLICABLE_LABEL).toBe("agent:design-ux:design-nao-aplicavel");
+    expect(deliveryGates([LEGACY_DESIGN_NOT_APPLICABLE_LABEL]).design).toBe(true);
+    expect(parseDesignPolicy({ label: LEGACY_DESIGN_NOT_APPLICABLE_LABEL }).label).toBe(DESIGN_NOT_APPLICABLE_LABEL);
   });
 });

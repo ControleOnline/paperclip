@@ -11,7 +11,7 @@ import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, rend
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
 import type { WebhookHint } from "./webhook.js";
-import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision } from "./design.js";
+import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -726,16 +726,19 @@ export class SyncEngine {
   }
 
   /**
-   * #268: writes agent:design-ux:not-applicable on the GitHub issue once per
+   * #268: writes agent:design-ux:design-nao-aplicavel on the GitHub issue once per
    * link, and explains it on both sides. If a person removes the label later,
    * it is not added again: that removal is the way to ask for a prototype.
    */
   private async applyDesignNotApplicable(link: TaskLink, issue: Issue, task: ExternalTask, decision: DesignDecision): Promise<ExternalTask> {
     const policy = designPolicyOf(this.deps.config);
-    const key = `${link.id}:design-na`;
+    const key = `${link.id}:design-na-v2`;
     if (link.outboundKeys.includes(key)) return task;
     try {
       await this.deps.client.addLabels(link.repository, link.number, [policy.label]);
+      if (task.labels.map((l) => normalizeName(l)).includes(LEGACY_DESIGN_NOT_APPLICABLE_LABEL)) {
+        await this.deps.client.removeLabel(link.repository, link.number, LEGACY_DESIGN_NOT_APPLICABLE_LABEL);
+      }
     } catch (error) {
       recordError(this.health, { ...errorOf(error), message: `design label ${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
       return task;
@@ -746,7 +749,7 @@ export class SyncEngine {
     const pending = gates.missing.length > 0 ? `Remaining gates: ${gates.missing.join(", ")}.` : "Every gate before the DevOps RC is satisfied.";
     const text = `Design/UX not applicable (${decision.reason}): label \`${policy.label}\` added. The design gate is satisfied and no prototype is needed. ${pending} In Review and Deploy stay human/DevOps as per the flow. If this task has a UI, remove the label and add \`agent:design-ux\`.`;
     await this.comment(issue.id, text);
-    await this.safeOutbound(() => this.outbound.postComment(link, "design:not-applicable", text, issue));
+    await this.safeOutbound(() => this.outbound.postComment(link, "design:design-nao-aplicavel", text, issue));
     this.deps.ctx.logger.info("[plugin] github design gate not applicable", { externalKey: link.externalKey, reason: decision.reason });
     return labelled;
   }
