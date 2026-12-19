@@ -86,6 +86,8 @@ function repoPath(repository: string): string {
  * twice that, so one slow response does not fail the whole sync cycle.
  */
 export const MAX_TRANSIENT_READ_RETRIES = 2;
+/** #266: redirect hops followed for a renamed/transferred repository. */
+export const MAX_REDIRECTS = 3;
 export const TRANSIENT_RETRY_BASE_MS = 500;
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -101,7 +103,47 @@ export class GitHubClient {
     this.base = apiBaseUrl.replace(/\/+$/, "");
   }
 
+  /**
+   * ControleOnline fork (#266): the host's plugin fetch never follows
+   * redirects (SSRF guard), so a renamed or transferred repository answers
+   * 301 (GET) or 307/308 (any method) and every read of its old name failed.
+   * Follow the Location here, only to the same API origin and at most
+   * MAX_REDIRECTS times; each hop goes back through the host's guarded fetch.
+   */
   private async send(method: string, url: string, body?: unknown): Promise<Response> {
+    let target = url;
+    for (let hops = 0; ; hops += 1) {
+      const response = await this.sendWithRetry(method, target, body);
+      const next = this.redirectTarget(method, response);
+      if (!next) return this.check(method, target, response);
+      if (hops >= MAX_REDIRECTS) {
+        throw new GitHubError("provider_status", `GitHub ${method} ${this.pathOf(url)} redirected more than ${MAX_REDIRECTS} times`, response.status);
+      }
+      target = next;
+    }
+  }
+
+  private redirectTarget(method: string, response: Response): string | null {
+    const followable = response.status === 307 || response.status === 308 || (method === "GET" && (response.status === 301 || response.status === 302));
+    if (!followable) return null;
+    const location = response.headers.get("location");
+    if (!location) return null;
+    let next: URL;
+    try {
+      next = new URL(location, `${this.base}/`);
+    } catch {
+      return null;
+    }
+    const base = new URL(this.base);
+    if (next.origin !== base.origin || !next.pathname.startsWith(base.pathname.replace(/\/+$/, ""))) return null;
+    return next.toString();
+  }
+
+  private pathOf(url: string): string {
+    return url.replace(this.base, "").split("?")[0] ?? url;
+  }
+
+  private async sendWithRetry(method: string, url: string, body?: unknown): Promise<Response> {
     for (let retries = 0; ; retries += 1) {
       const canRetry = method === "GET" && retries < MAX_TRANSIENT_READ_RETRIES;
       let response: Response;
@@ -118,7 +160,7 @@ export class GitHubClient {
         await this.sleep(TRANSIENT_RETRY_BASE_MS * 2 ** retries);
         continue;
       }
-      return this.check(method, url, response);
+      return response;
     }
   }
 

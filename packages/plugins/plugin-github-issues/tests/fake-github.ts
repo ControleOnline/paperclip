@@ -45,6 +45,10 @@ export class FakeGitHub {
   projectAdds: string[] = [];
   pageSize = 100;
   viewerForbidden = false;
+  /** #266: renamed repositories, old "owner/name" to new; old paths answer a redirect. */
+  renames = new Map<string, string>();
+  /** #266: where a renamed repository redirects to (another origin is refused by the client). */
+  redirectOrigin = API;
   private seq = 1000;
   private bump = 0;
 
@@ -143,6 +147,13 @@ export class FakeGitHub {
     if (!headers.Authorization?.startsWith("Bearer ")) return json({ message: "Bad credentials" }, 401);
     const parsed = new URL(url);
     const path = parsed.pathname;
+    const moved = /^\/repos\/([^/]+\/[^/]+)(\/.*)?$/.exec(path);
+    const renamed = moved ? this.renames.get(decodeURIComponent(moved[1] ?? "")) : undefined;
+    if (moved && renamed) {
+      // GitHub answers 301 to reads and 307 to writes on a renamed repository.
+      const location = `${this.redirectOrigin}/repos/${renamed}${moved[2] ?? ""}${parsed.search}`;
+      return json({ message: "Moved Permanently", url: location }, method === "GET" ? 301 : 307, { location });
+    }
 
     if (path === "/user") return this.viewerForbidden ? json({ message: "forbidden" }, 403) : json({ login: SERVICE_LOGIN });
     if (path === `/orgs/${OWNER}/repos`) return json([{ full_name: REPO, archived: false, has_issues: true }, { full_name: "acme/old", archived: true }]);

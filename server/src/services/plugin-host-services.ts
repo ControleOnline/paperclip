@@ -2134,9 +2134,22 @@ export function buildHostServices(
         if (patch.reviewerAgentId !== undefined) {
           const reviewerAgentId = typeof patch.reviewerAgentId === "string" && patch.reviewerAgentId ? patch.reviewerAgentId : null;
           delete patch.reviewerAgentId;
-          if (existing.executionState) throw new Error("Cannot change the reviewer of an issue with a review in progress");
-          const assigneeAgentId = typeof patch.assigneeAgentId === "string" ? patch.assigneeAgentId : existing.assigneeAgentId ?? null;
-          patch.executionPolicy = await pluginReviewerPolicy(existing.executionPolicy ?? null, reviewerAgentId, assigneeAgentId, companyId);
+          if (existing.executionState) {
+            // #266: asking for the reviewer the issue already has is not a
+            // change; drop it so the rest of the patch applies. A real change
+            // during a review still fails.
+            const currentReviewers = (normalizeIssueExecutionPolicy(existing.executionPolicy ?? null)?.stages ?? [])
+              .filter((stage) => stage.type === "review")
+              .flatMap((stage) => stage.participants.map((p) => (p as { agentId?: string | null }).agentId ?? null))
+              .filter((id): id is string => Boolean(id));
+            const unchanged = reviewerAgentId
+              ? currentReviewers.length === 1 && currentReviewers[0] === reviewerAgentId
+              : currentReviewers.length === 0;
+            if (!unchanged) throw new Error("Cannot change the reviewer of an issue with a review in progress");
+          } else {
+            const assigneeAgentId = typeof patch.assigneeAgentId === "string" ? patch.assigneeAgentId : existing.assigneeAgentId ?? null;
+            patch.executionPolicy = await pluginReviewerPolicy(existing.executionPolicy ?? null, reviewerAgentId, assigneeAgentId, companyId);
+          }
         }
         if (patch.originKind !== undefined) {
           patch.originKind = normalizePluginOriginKind(patch.originKind);
