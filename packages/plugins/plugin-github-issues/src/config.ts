@@ -33,6 +33,26 @@ export interface AdmissionConfig {
   stages: string[];
 }
 
+/**
+ * ControleOnline fork (#262): when the watched project columns (Ready, Working,
+ * In Review) are empty and no agent is running, the connector moves one
+ * package from the backlog column to the queue column. A package is a GitHub
+ * sub-issue tree: the parent issue and all its sub-issues, of any size. The
+ * first repositories (governance and internal tools) go first, then
+ * admission.priority, then the oldest issue. Only the connector does this.
+ */
+export interface BacklogPromotionConfig {
+  enabled: boolean;
+  /** Column the package leaves. Normalized name. */
+  fromStatus: string;
+  /** Column the package enters. Normalized name. */
+  toStatus: string;
+  /** Columns that must all be empty. Normalized names. */
+  watchStatuses: string[];
+  /** owner/name repositories (wildcards allowed) promoted first, in order. */
+  firstRepositories: string[];
+}
+
 export interface RoutingRuleConfig {
   kind: Extract<RoutingRuleKind, "label" | "project_column" | "state" | "user_mapping" | "repository">;
   match: string;
@@ -136,6 +156,7 @@ export interface GitHubConnectorConfig {
   /** GitHub logins the agents act as. They are not treated as human assignees. */
   agentLogins: string[];
   admission: AdmissionConfig;
+  backlogPromotion: BacklogPromotionConfig;
   allowAutoClose: boolean;
   wakeDebounceSeconds: number;
   reconcileBatchSize: number;
@@ -177,6 +198,18 @@ function parseAdmission(value: unknown): AdmissionConfig {
     priority: strings(raw.priority).map(normalizeName),
     exclusiveAgent: optStr(raw.exclusiveAgent),
     stages: strings(raw.stages),
+  };
+}
+
+export function parseBacklogPromotion(value: unknown, owner: string): BacklogPromotionConfig {
+  const raw = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  const watch = strings(raw.watchStatuses).map(normalizeName);
+  return {
+    enabled: bool(raw.enabled, false),
+    fromStatus: normalizeName(optStr(raw.fromStatus) ?? "Backlog"),
+    toStatus: normalizeName(optStr(raw.toStatus) ?? "Ready"),
+    watchStatuses: watch.length > 0 ? watch : ["ready", "working", "in review"],
+    firstRepositories: strings(raw.firstRepositories).map((r) => (r.includes("/") ? r : `${owner}/${r}`)),
   };
 }
 
@@ -371,6 +404,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     humanWorkStatuses: input.humanWorkStatuses === undefined ? ["working"] : strings(input.humanWorkStatuses).map(normalizeName),
     agentLogins: strings(input.agentLogins).map(normalizeName),
     admission: parseAdmission(input.admission),
+    backlogPromotion: parseBacklogPromotion(input.backlogPromotion, owner),
     allowAutoClose: bool(input.allowAutoClose, false),
     wakeDebounceSeconds: num(input.wakeDebounceSeconds, 60, 0, 3600),
     reconcileBatchSize: num(input.reconcileBatchSize, 25, 1, 100),
