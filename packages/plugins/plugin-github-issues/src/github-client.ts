@@ -91,6 +91,11 @@ const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(r
 
 export class GitHubClient {
   private readonly base: string;
+  /**
+   * Login the token acts as, when the auth layer already knows it (a GitHub App
+   * installation token acts as "<app-slug>[bot]" and cannot call GET /user).
+   */
+  serviceLogin: string | null = null;
 
   constructor(
     apiBaseUrl: string,
@@ -186,6 +191,7 @@ export class GitHubClient {
   }
 
   async viewerLogin(): Promise<string | null> {
+    if (this.serviceLogin) return this.serviceLogin;
     try {
       const me = await this.request<GitHubRawUser>("GET", "/user");
       return me?.login ?? null;
