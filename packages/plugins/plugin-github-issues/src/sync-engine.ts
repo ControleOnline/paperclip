@@ -152,7 +152,35 @@ export class SyncEngine {
   }
 
   private async updateIssue(issueId: string, patch: Parameters<PluginContext["issues"]["update"]>[1]): Promise<Issue> {
-    const updated = await this.deps.ctx.issues.update(issueId, patch, this.deps.companyId);
+    let effective = patch;
+    if (patch.reviewerAgentId !== undefined) {
+      // #266: the host refuses to change the reviewer while a review runs
+      // (executionState set). The reviewer then stays as the review has it;
+      // the rest of the patch (assignee, status, URL) still applies and the
+      // sync does not count an error for it.
+      const current = await this.deps.ctx.issues.get(issueId, this.deps.companyId);
+      if (current?.executionState) {
+        const { reviewerAgentId, ...rest } = patch;
+        const wanted = reviewerAgentId ?? null;
+        const now = reviewerIds(current);
+        const same = wanted ? now.length === 1 && now[0] === wanted : now.length === 0;
+        if (!same) {
+          this.deps.ctx.logger.info("github sync kept the reviewer: review in progress", {
+            companyId: this.deps.companyId,
+            issueId,
+            identifier: current.identifier ?? null,
+            wantedReviewerAgentId: wanted,
+            currentReviewerAgentIds: now,
+          });
+        }
+        if (Object.keys(rest).length === 0) {
+          this.issueCache.set(issueId, current);
+          return current;
+        }
+        effective = rest;
+      }
+    }
+    const updated = await this.deps.ctx.issues.update(issueId, effective, this.deps.companyId);
     this.issueCache.set(issueId, updated);
     return updated;
   }
@@ -233,7 +261,7 @@ export class SyncEngine {
     const raw = await this.deps.client.getIssue(link.repository, link.number);
     if (!raw?.node_id) return null;
     this.projectCache.delete(raw.node_id);
-    await this.loadProjectStates([{ raw, repository: link.repository }]);
+    await this.loadProjectStates([{ raw, repository: repositoryOf(raw, link.repository) }]);
     return this.projectCache.get(raw.node_id)?.itemId ?? null;
   }
 
@@ -467,7 +495,9 @@ export class SyncEngine {
         if (!raw || String(raw.id) !== link.externalTaskId) {
           await this.markDeleted(link);
         } else {
-          const entry = { raw, repository: link.repository };
+          // #266: a renamed repository answers under its new name; the entry
+          // carries it so the link, external key and URL move to it.
+          const entry = { raw, repository: repositoryOf(raw, link.repository) };
           await this.loadProjectStates([entry]);
           await this.applyEntry(entry, false);
           const fresh = await this.links.get(link.externalTaskId);
@@ -577,7 +607,7 @@ export class SyncEngine {
     if (!target || !this.inScope(target.repository)) return "skipped";
     const raw = await this.deps.client.getIssue(target.repository, target.number);
     if (!raw) return "skipped";
-    const entry = { raw, repository: target.repository };
+    const entry = { raw, repository: repositoryOf(raw, target.repository) };
     if (raw.node_id) this.projectCache.delete(raw.node_id);
     await this.loadProjectStates([entry]);
     this.stageWaiting = Number.POSITIVE_INFINITY;
@@ -1194,7 +1224,7 @@ export class SyncEngine {
     if (action === "keep_external" && conflict.kind === "field") {
       const raw = await this.deps.client.getIssue(link.repository, link.number);
       if (raw && issue) {
-        const task = this.normalize({ raw, repository: link.repository });
+        const task = this.normalize({ raw, repository: repositoryOf(raw, link.repository) });
         const description = await this.renderBody(task, link.routing.ruleKind);
         const updated = await this.updateIssue(issue.id, { title: renderTitle(task), description });
         link.baseSnapshot.descriptionHash = this.externalHash(task);

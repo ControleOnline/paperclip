@@ -1764,13 +1764,23 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         if (issuePatch.originKind !== undefined) {
           issuePatch.originKind = normalizePluginOriginKind(issuePatch.originKind);
         }
-        if (reviewerAgentId !== undefined) {
+        if (reviewerAgentId !== undefined && record.executionState) {
+          // Mirrors the host (#266): the same reviewer is a no-op, a different one fails.
+          const current = (record.executionPolicy?.stages ?? [])
+            .filter((stage) => stage.type === "review")
+            .flatMap((stage) => stage.participants.map((p) => p.agentId ?? null))
+            .filter(Boolean);
+          const unchanged = reviewerAgentId ? current.length === 1 && current[0] === reviewerAgentId : current.length === 0;
+          if (!unchanged) throw new Error("Cannot change the reviewer of an issue with a review in progress");
+        }
+        const reviewerChange = reviewerAgentId !== undefined && !record.executionState;
+        if (reviewerChange) {
           assertReviewer(reviewerAgentId, issuePatch.assigneeAgentId ?? record.assigneeAgentId ?? null, companyId);
         }
         const updated: Issue = {
           ...record,
           ...issuePatch,
-          ...(reviewerAgentId !== undefined ? { executionPolicy: withReviewer(record.executionPolicy ?? null, reviewerAgentId) } : {}),
+          ...(reviewerChange ? { executionPolicy: withReviewer(record.executionPolicy ?? null, reviewerAgentId ?? null) } : {}),
           updatedAt: new Date(),
         };
         issues.set(issueId, updated);
