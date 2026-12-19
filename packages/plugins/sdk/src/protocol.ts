@@ -66,6 +66,8 @@ import type {
   PluginIssueRelationSummary,
   PluginIssueSubtree,
   PluginIssueAttachmentContent,
+  PluginPendingToolAction,
+  PluginToolActionApprovalResult,
   PluginIssueWakeupBatchResult,
   PluginIssueWakeupResult,
   PluginJobContext,
@@ -2175,6 +2177,20 @@ export interface WorkerToHostMethods {
       reason?: string | null;
     },
     result: { interaction: IssueThreadInteraction; applied: boolean },
+  ];
+  "issues.listPendingToolActions": [
+    params: { companyId: string; issueId?: string; limit?: number },
+    result: PluginPendingToolAction[],
+  ];
+  "issues.approveToolAction": [
+    params: {
+      companyId: string;
+      issueId: string;
+      interactionId: string;
+      actorUserId?: string | null;
+      rememberAction?: boolean;
+    },
+    result: PluginToolActionApprovalResult,
   ];
   "issues.listAttachments": [
     params: { issueId: string; companyId: string },
