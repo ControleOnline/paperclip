@@ -242,11 +242,11 @@ const manifest: PaperclipPluginManifestV1 = {
       design: {
         type: "object",
         title: "Design/UX gate for tasks without UI",
-        description: "When a task is admitted, a task without UI (API, MCP, SDK, backend, governance) gets the label agent:design-ux:not-applicable. The label satisfies the design gate, so the task never waits for a prototype. A UI signal always wins, and an ambiguous task needs UI (fail-safe). Empty lists use the defaults.",
+        description: "When a task is admitted, a task without UI (API, MCP, SDK, backend, governance) gets the label agent:design-ux:design-nao-aplicavel. The label satisfies the design gate, so the task never waits for a prototype. A UI signal always wins, and an ambiguous task needs UI (fail-safe). Empty lists use the defaults.",
         "x-paperclip-section": "routing",
         properties: {
           enabled: { type: "boolean", default: true, title: "Classify on admission" },
-          label: { type: "string", default: "agent:design-ux:not-applicable", title: "Label" },
+          label: { type: "string", default: "agent:design-ux:design-nao-aplicavel", title: "Label" },
           notApplicableRepositories: { type: "array", items: { type: "string" }, title: "Repositories without UI", description: "owner/repo globs, e.g. */api-*, */*-mcp, */*-sdk." },
           notApplicableLabels: { type: "array", items: { type: "string" }, title: "Labels without UI", description: "e.g. backend, api, mcp, infra, governanca." },
           notApplicableTitleMarkers: { type: "array", items: { type: "string" }, title: "Title markers without UI", description: "e.g. [governanca], deps:, bump:." },
