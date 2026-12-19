@@ -35,7 +35,7 @@ export async function recoverAgentsFromProviderLimitErrors(db: Db, now = new Dat
     const updated = await db
       .update(agents)
       .set({ status: "idle", errorReason: null, updatedAt: now })
-      .where(and(eq(agents.id, agent.id), eq(agents.status, "error"), eq(agents.updatedAt, agent.updatedAt)))
+      .where(and(eq(agents.id, agent.id), eq(agents.lifecycleState, "ready"), eq(agents.status, "error"), eq(agents.updatedAt, agent.updatedAt)))
       .returning({ id: agents.id });
     if (updated.length === 0) continue;
     await logActivity(db, {
