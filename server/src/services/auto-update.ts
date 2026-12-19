@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -31,6 +30,14 @@ const GITHUB_CHECK_INTERVAL_MS = 15 * 60 * 1000;
 const RUNNER_STALE_AFTER_MS = 10 * 60 * 1000;
 /** Re-record an unchanged scheduler outcome at most this often, so the history stays readable. */
 const CHECK_RECORD_DEDUPE_MS = 6 * 60 * 60 * 1000;
+/**
+ * While an update is pending or the runner is applying one, the runner waits
+ * on a fresh `server-activity.json` (it trusts it for 3 minutes), and a due
+ * scheduled check re-tests the idle gate: tick this often then.
+ */
+const ACTIVE_TICK_INTERVAL_MS = 60 * 1000;
+/** A runner record still `running` after this long is abandoned; stop refreshing activity for it. */
+const RUNNER_ACTIVE_FOR_MS = 6 * 60 * 60 * 1000;
 
 type FetchLike = (input: string, init?: { headers?: Record<string, string>; signal?: AbortSignal }) => Promise<{
   ok: boolean;
@@ -54,6 +61,8 @@ export type AutoUpdateServiceOptions = {
   now?: () => Date;
   githubToken?: string | null;
   logger?: Logger;
+  /** Called after a request is written, so the scheduler re-reads `nextTickAt`. */
+  onRequest?: () => void;
 };
 
 type InstallManifestLike = {
@@ -146,6 +155,7 @@ export function createAutoUpdateService(options: AutoUpdateServiceOptions) {
       targetSha,
     };
     writeJsonFileAtomic(options.paths.request, request);
+    options.onRequest?.();
     return request;
   }
 
@@ -268,18 +278,34 @@ export function createAutoUpdateService(options: AutoUpdateServiceOptions) {
     };
   }
 
-  function start(intervalMs = 60_000): () => void {
-    fs.mkdirSync(options.paths.dir, { recursive: true, mode: 0o700 });
-    const run = () => {
-      void tick().catch((error) => options.logger?.warn({ err: error }, "auto-update tick failed"));
-    };
-    run();
-    const timer = setInterval(run, intervalMs);
-    timer.unref?.();
-    return () => clearInterval(timer);
+  function updateInProgress(current: Date): boolean {
+    if (readAutoUpdateRequest(options.paths)) return true;
+    const latest = readAutoUpdateRuns(options.paths)[0];
+    return latest?.status === "running"
+      && current.getTime() - Date.parse(latest.startedAt) < RUNNER_ACTIVE_FOR_MS;
   }
 
-  return { check, tick, getStatus, start };
+  /**
+   * When the next `tick` is due, or null when none is (auto-update disabled
+   * and no update in progress). The server schedules ticks from this deadline
+   * through its maintenance scheduler instead of polling, so an idle instance
+   * with auto-update off stays quiet.
+   */
+  async function nextTickAt(): Promise<number | null> {
+    const current = now();
+    const soon = current.getTime() + ACTIVE_TICK_INTERVAL_MS;
+    if (updateInProgress(current)) return soon;
+    const settings = await options.getSettings();
+    if (!settings.enabled) return null;
+    const due = nextAutoUpdateCheckAt(settings.time, current, lastCompletedScheduledDay()).getTime();
+    if (due > current.getTime()) return due;
+    // Due but not completed today: re-test the idle gate each minute, else
+    // wait for the next GitHub lookup slot.
+    if (readAutoUpdateChecks(options.paths)[0]?.outcome === "waiting_for_idle") return soon;
+    return Math.max(soon, current.getTime() + (lastGitHubLookupAt + GITHUB_CHECK_INTERVAL_MS - Date.now()));
+  }
+
+  return { check, tick, getStatus, nextTickAt };
 }
 
 export type AutoUpdateService = ReturnType<typeof createAutoUpdateService>;
