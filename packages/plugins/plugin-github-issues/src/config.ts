@@ -1,5 +1,6 @@
 import type { ImportBody, ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } from "./types.js";
 import { parseGovernanceSource, type GovernanceSource } from "./governance.js";
+import { parseDesignPolicy, type DesignPolicy } from "./design.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -147,6 +148,11 @@ export interface GitHubConnectorConfig {
    * status lists, repositories and admission. null = the panel alone.
    */
   governance: GovernanceSource | null;
+  /**
+   * Design/UX gate for tasks without UI (#268): the classifier that adds
+   * agent:design-ux:not-applicable on admission. Optional: absent = defaults.
+   */
+  design?: DesignPolicy;
 }
 
 export interface ParsedConfig {
@@ -385,6 +391,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
       transitions,
     },
     governance: parseGovernanceSource(input.governance, owner, warnings),
+    design: parseDesignPolicy(input.design),
   };
 
   if (config.enabled) {
