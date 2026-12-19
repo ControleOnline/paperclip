@@ -170,6 +170,35 @@ export function resolveRoute(
     if (!agent) warnings.push(`comment_command names unknown agent "${commandAgentName}"`);
   }
 
+  // Delivery gates (#272): when every applicable gate is accepted
+  // (design prototype-accepted or design-nao-aplicavel, developer:done,
+  // qa:accepted, security:accepted) the next owner is DevOps, who builds
+  // the frozen RC, promotes staging and only then moves the task to the
+  // human In Review column. The plugin synthesises this hand-off from the
+  // decision labels themselves: it must not depend on Security remembering
+  // to add agent:devops, nor fall back to the repository/default agent
+  // (api-* -> Developer) when DevOps removed its stage label before moving
+  // the column. It never skips DevOps straight to In Review, never touches
+  // human columns (Backlog/Blocked/In Review/Deploy/Done), never re-calls
+  // DevOps after agent:devops:done, and a SysAdmin/CTO stage still wins
+  // (worker priority SysAdmin > CTO > DevOps).
+  {
+    const labels = task.labels.map((l) => normalizeName(l));
+    const has = (l: string) => labels.includes(l);
+    const column = normalizeName(task.envelope.projectColumn ?? "");
+    const humanColumn = ["backlog", "blocked", "in review", "deploy", "deploy hlg", "done"].includes(column);
+    const designOk = !has("agent:design-ux:prototype-rejected")
+      && (has(designPolicyOf(config).label) || has("agent:design-ux:not-applicable")
+        || has("agent:design-ux:prototype-accepted")
+        || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
+    const gatesReady = designOk && has("agent:developer:done") && has("agent:qa:accepted") && has("agent:security:accepted");
+    const higherStage = has("agent:sysadmin") || has("agent:cto");
+    if (gatesReady && !humanColumn && !higherStage && !has("agent:devops:done") && issueStateKey(task) !== "closed") {
+      const r = routeNamed(agents, "devops", usable, decide);
+      if (r) return r;
+    }
+  }
+
   // Repository rules (#168): an issue of a repository owned by one agent (for
   // example governance and internal tools owned by the CTO) goes to that agent
   // before labels, columns and design-first. Only the exclusive (incident)
