@@ -436,6 +436,7 @@ export class SyncEngine {
       this.health.warnings.push(`admission deferred: ${parts.join("; ")}`);
       this.deps.ctx.logger.info("admission deferred", { companyId: this.deps.companyId, deferred: Object.fromEntries([...this.deferred].map(([r, k]) => [r, k])) });
     }
+    await this.catchUpStatus(seen);
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
     stats.reconciled = await this.reconcile(seen);
@@ -445,6 +446,24 @@ export class SyncEngine {
       if (this.health.status !== "paused") this.health.status = "healthy";
     }
     return stats;
+  }
+
+  /**
+   * Projects a Paperclip status change that reached no event. The harness
+   * checks a task out (todo → in_progress) without an issue.updated event, so
+   * without this the column stays in Ready until some later update.
+   */
+  private async catchUpStatus(externalTaskIds: Set<string>): Promise<void> {
+    if (!outboundAllowed(this.deps.config) || !this.deps.config.writeBack.projectStatus) return;
+    for (const externalTaskId of externalTaskIds) {
+      const link = await this.links.get(externalTaskId);
+      if (!link?.issueId) continue;
+      try {
+        await this.onIssueUpdated(link.issueId);
+      } catch (error) {
+        recordError(this.health, { ...errorOf(error), message: `project ${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
+      }
+    }
   }
 
   async reconcile(skip: Set<string>): Promise<number> {
