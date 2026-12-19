@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { normalizeName, type GitHubConnectorConfig } from "./config.js";
 import type { ExternalTask, RoutingRuleKind } from "./types.js";
+import { designPolicyOf } from "./design.js";
 
 export interface RoutableAgent {
   id: string;
@@ -219,7 +220,10 @@ export function resolveRoute(
     const routeDesignUx = () => designUx && usable(designUx.id, "design-first design-ux") ? decide(designUx.id, "agent_label") : null;
     const prototypeRejected = has("agent:design-ux:prototype-rejected")
       || has("agent:design:prototype-rejected") || has("agent:ux:prototype-rejected");
-    const prototypeOk = !prototypeRejected && (has("agent:design-ux:prototype-accepted")
+    // #268: agent:design-ux:design-nao-aplicavel (a task without UI, labelled by
+    // the plugin on admission) satisfies the gate like an accepted prototype.
+    const notApplicable = has(designPolicyOf(config).label);
+    const prototypeOk = !prototypeRejected && (notApplicable || has("agent:design-ux:prototype-accepted")
       || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
     if (prototypeRejected) { const r = routeDesignUx(); if (r) return r; }
     const explicitOther = labels.some((l) => /^agent:(qa|security|sysadmin|devops|marketing|marketing-manager|marketing-analyst|cmo|design-ux|design|ux)(:|$)/.test(l) && !l.includes("prototype"));
@@ -240,6 +244,8 @@ export function resolveRoute(
     for (const label of task.labels) {
       if (!label.startsWith(config.agentLabelPrefix)) continue;
       const name = label.slice(config.agentLabelPrefix.length);
+      // A decision label (agent:<role>:<state>) never routes (#268: not-applicable).
+      if (label === designPolicyOf(config).label) continue;
       const agent = name ? findAgentForLabelName(agents, name) : null;
       if (agent && usable(agent.id, `label ${label}`)) return decide(agent.id, "agent_label");
       if (!agent) warnings.push(`label ${label} names unknown agent`);

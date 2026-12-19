@@ -239,6 +239,22 @@ const manifest: PaperclipPluginManifestV1 = {
           stages: { type: "array", items: { type: "string" }, title: "Stages", description: "Agents (names or IDs), highest priority first, e.g. SysAdmin, CTO, DevOps, Security, QA, Developer, Design/UX. An agent receives a new task only while no agent before it has an open task or one waiting, so a task runs to the end before the next starts." },
         },
       },
+      design: {
+        type: "object",
+        title: "Design/UX gate for tasks without UI",
+        description: "When a task is admitted, a task without UI (API, MCP, SDK, backend, governance) gets the label agent:design-ux:design-nao-aplicavel. The label satisfies the design gate, so the task never waits for a prototype. A UI signal always wins, and an ambiguous task needs UI (fail-safe). Empty lists use the defaults.",
+        "x-paperclip-section": "routing",
+        properties: {
+          enabled: { type: "boolean", default: true, title: "Classify on admission" },
+          label: { type: "string", default: "agent:design-ux:design-nao-aplicavel", title: "Label" },
+          notApplicableRepositories: { type: "array", items: { type: "string" }, title: "Repositories without UI", description: "owner/repo globs, e.g. */api-*, */*-mcp, */*-sdk." },
+          notApplicableLabels: { type: "array", items: { type: "string" }, title: "Labels without UI", description: "e.g. backend, api, mcp, infra, governanca." },
+          notApplicableTitleMarkers: { type: "array", items: { type: "string" }, title: "Title markers without UI", description: "e.g. [governanca], deps:, bump:." },
+          uiRepositories: { type: "array", items: { type: "string" }, title: "Repositories with UI", description: "e.g. */ui-*, */app-*." },
+          uiLabels: { type: "array", items: { type: "string" }, title: "Labels with UI", description: "e.g. ui, ux, frontend." },
+          uiTitleWords: { type: "array", items: { type: "string" }, title: "Title words with UI", description: "e.g. tela, layout, dashboard." },
+        },
+      },
       agentLogins: {
         type: "array",
         items: { type: "string" },

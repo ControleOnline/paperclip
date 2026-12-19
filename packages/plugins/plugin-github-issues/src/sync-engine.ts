@@ -11,6 +11,7 @@ import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, rend
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
 import type { WebhookHint } from "./webhook.js";
+import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -516,13 +517,19 @@ export class SyncEngine {
   }
 
   async applyEntry(entry: RawEntry, fromCandidates: boolean): Promise<ApplyOutcome> {
-    const task = this.normalize(entry);
+    let task = this.normalize(entry);
     const link = await this.links.get(task.externalId);
     if (link) return this.updateLinked(link, task);
     // Only a status that opens a task creates one, or a label rule (#131).
     if (!fromCandidates || !this.isCandidate(task)) return "skipped";
     if (task.state.category !== "active" && !(await this.labelOpens(task))) return "skipped";
     if (this.deps.config.syncMode === "observer") return "skipped";
+    // #268: a task without UI is classified on admission. Admission and routing
+    // see the not-applicable label right away, so the task queues for its real
+    // first stage instead of the last one (Design/UX). The label is written to
+    // GitHub only when the task is actually imported.
+    const designNa = this.designNotApplicable(task);
+    if (designNa) task = withDesignLabel(task, designPolicyOf(this.deps.config));
     const deferral = await this.admissionDeferral(task);
     if (deferral) {
       const keys = this.deferred.get(deferral) ?? [];
@@ -530,7 +537,7 @@ export class SyncEngine {
       this.deferred.set(deferral, keys);
       return "skipped";
     }
-    return this.importTask(task);
+    return this.importTask(task, designNa);
   }
 
   /** Place of the agent in admission.stages (lower first); agents outside the list are not gated. */
@@ -702,7 +709,52 @@ export class SyncEngine {
     return LABEL_ROUTES.has(resolveRoute(task, this.deps.config, await this.agentList()).ruleKind);
   }
 
-  async importTask(task: ExternalTask): Promise<ApplyOutcome> {
+  /**
+   * #268: the not-applicable decision for a task in an operational column
+   * (Ready, or Working without a person on it), or null. It needs outbound
+   * writes: the label has to land on GitHub, or the next sync would route the
+   * task back to Design/UX. Human columns (Backlog, Blocked, In Review) and the
+   * deploy columns are never touched.
+   */
+  private designNotApplicable(task: ExternalTask): DesignDecision | null {
+    if (!outboundAllowed(this.deps.config)) return null;
+    const column = normalizeName(task.envelope.projectColumn ?? "");
+    const operational = new Set([...this.deps.config.openStatuses, ...this.deps.config.humanWorkStatuses].map(normalizeName));
+    if (!column || !operational.has(column)) return null;
+    if (this.humanOwner(task)) return null;
+    return shouldLabelNotApplicable(task, designPolicyOf(this.deps.config));
+  }
+
+  /**
+   * #268: writes agent:design-ux:design-nao-aplicavel on the GitHub issue once per
+   * link, and explains it on both sides. If a person removes the label later,
+   * it is not added again: that removal is the way to ask for a prototype.
+   */
+  private async applyDesignNotApplicable(link: TaskLink, issue: Issue, task: ExternalTask, decision: DesignDecision): Promise<ExternalTask> {
+    const policy = designPolicyOf(this.deps.config);
+    const key = `${link.id}:design-na-v2`;
+    if (link.outboundKeys.includes(key)) return task;
+    try {
+      await this.deps.client.addLabels(link.repository, link.number, [policy.label]);
+      if (task.labels.map((l) => normalizeName(l)).includes(LEGACY_DESIGN_NOT_APPLICABLE_LABEL)) {
+        await this.deps.client.removeLabel(link.repository, link.number, LEGACY_DESIGN_NOT_APPLICABLE_LABEL);
+      }
+    } catch (error) {
+      recordError(this.health, { ...errorOf(error), message: `design label ${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
+      return task;
+    }
+    link.outboundKeys.push(key);
+    const labelled = withDesignLabel(task, policy);
+    const gates = deliveryGates(labelled.labels, policy);
+    const pending = gates.missing.length > 0 ? `Remaining gates: ${gates.missing.join(", ")}.` : "Every gate before the DevOps RC is satisfied.";
+    const text = `Design/UX not applicable (${decision.reason}): label \`${policy.label}\` added. The design gate is satisfied and no prototype is needed. ${pending} In Review and Deploy stay human/DevOps as per the flow. If this task has a UI, remove the label and add \`agent:design-ux\`.`;
+    await this.comment(issue.id, text);
+    await this.safeOutbound(() => this.outbound.postComment(link, "design:design-nao-aplicavel", text, issue));
+    this.deps.ctx.logger.info("[plugin] github design gate not applicable", { externalKey: link.externalKey, reason: decision.reason });
+    return labelled;
+  }
+
+  async importTask(task: ExternalTask, designNa: DesignDecision | null = null): Promise<ApplyOutcome> {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (!route.agentId) throw new GitHubError("config_invalid", `no routing target for ${task.externalKey}; configure routing.deliveryAgent`);
     const comments = await this.fetchComments(task);
@@ -771,6 +823,7 @@ export class SyncEngine {
     };
     recordSeenHumans(this.deps.config, link, task);
     await this.links.save(link);
+    if (designNa) await this.applyDesignNotApplicable(link, issue, task, designNa);
     await this.reportRouting(link, issue, route);
     try {
       await this.outbound.postBacklink(link, issue);
@@ -856,6 +909,13 @@ export class SyncEngine {
     issue = await this.syncExternalUrl(issue, task.url);
 
     if (!observer) issue = await this.syncFields(link, issue, task);
+    // #268: retroactive pass. A linked open task without UI, in an operational
+    // column and never labelled by this link, gets the label before routing,
+    // so a task held by design-first goes on to its next stage.
+    if (!observer && issue.status !== "cancelled") {
+      const decision = this.designNotApplicable(task);
+      if (decision) task = await this.applyDesignNotApplicable(link, issue, task, decision);
+    }
     if (!observer) issue = await this.syncRouting(link, issue, task);
     if (!observer) issue = await this.syncState(link, issue, task, fresh);
     if (!observer) issue = await resumeFromHuman(this.ownership, link, issue, task);
