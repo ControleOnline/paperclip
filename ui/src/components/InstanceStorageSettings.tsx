@@ -34,7 +34,6 @@ export function InstanceStorageSettings() {
   const storageQuery = useQuery({
     queryKey: queryKeys.instance.storage,
     queryFn: () => instanceSettingsApi.getStorage(),
-    retry: false,
     refetchInterval: (query) => ((query.state.data as StorageBackendStatus | undefined)?.migration?.status === "running" ? 2_000 : false),
   });
   const migrateMutation = useMutation({
