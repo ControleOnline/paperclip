@@ -40,9 +40,10 @@ const manifest: PaperclipPluginManifestV1 = {
       jobKey: SYNC_JOB_KEY,
       displayName: "GitHub Issues sync",
       description: "Polls the selected repositories, imports new issues, applies changes, and reconciles linked issues.",
-      // A full poll lists every open issue of the scope; every 15 min keeps the
-      // host light (webhooks bring changes sooner when configured).
-      schedule: "*/15 * * * *",
+      // The SDK cannot change a job schedule at runtime, so the job ticks every
+      // 5 minutes and the handler skips the rounds that come before the
+      // configured syncIntervalMinutes (default 15). Webhooks stay immediate.
+      schedule: "*/5 * * * *",
     },
   ],
   webhooks: [
@@ -116,6 +117,15 @@ const manifest: PaperclipPluginManifestV1 = {
         description: "Optional. Verifies the X-Hub-Signature-256 header.",
         "x-paperclip-section": "connection",
         "x-paperclip-secret-match": "webhook",
+      },
+      syncIntervalMinutes: {
+        type: "integer",
+        title: "Intervalo de leitura do GitHub (minutos)",
+        description: "De quanto em quanto tempo o Paperclip vai ao GitHub buscar as tarefas. Entre 5 e 120 minutos; o padrão é 15. Webhooks continuam imediatos e a sincronização manual ignora este intervalo.",
+        default: 15,
+        minimum: 5,
+        maximum: 120,
+        "x-paperclip-section": "import",
       },
       repositories: {
         type: "array",
