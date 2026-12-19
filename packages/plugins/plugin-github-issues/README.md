@@ -32,6 +32,12 @@ Authentication (`authMode`):
 - `connection`: `connectionId` is the company's shared GitHub app connection. Select one of that connection's credential
   secrets in `connectionCredential`: that binding is what allows the plugin to use the connection. The token is read through
   `ctx.connections.getAccessToken`, so the host refreshes it when it expires and the refresh token never reaches the plugin.
+- `app`: signs in as a GitHub App installed on the owner. Set `appId` (numeric App ID) and `appPrivateKey` (company secret
+  holding the App's `.pem` private key); `appInstallationId` is optional and is looked up from the owner when empty. The
+  plugin signs a short-lived RS256 JWT, exchanges it for an installation token, keeps that token until five minutes before
+  it expires and then renews it. Requests run on the App's own rate limit, not a user's, and comments appear as
+  `<app-slug>[bot]` (used for echo detection without calling `GET /user`). The App needs Issues (read/write), Metadata
+  (read) and, for project columns, organization Projects (read/write).
 
 | Field | Example |
 | --- | --- |

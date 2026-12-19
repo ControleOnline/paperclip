@@ -73,13 +73,15 @@ export interface ProjectConfig {
   autoAddLabelled: boolean;
 }
 
-export type AuthMode = "token" | "connection";
+export type AuthMode = "token" | "connection" | "app";
 
 export interface GitHubConnectorConfig {
   enabled: boolean;
   authMode: AuthMode;
   token: SecretRef | null;
   connectionId: string | null;
+  /** GitHub App auth: the App ID, its private key secret and (optional) the installation ID. */
+  app: { appId: string | null; installationId: string | null; privateKey: SecretRef | null };
   apiBaseUrl: string;
   webBaseUrl: string;
   host: string;
@@ -162,6 +164,12 @@ const NAME = /^[A-Za-z0-9_.-]+$/;
 
 function str(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
+}
+
+/** A numeric ID typed as text or number in the panel. */
+function idStr(value: unknown): string | null {
+  if (typeof value === "number" && Number.isFinite(value)) return String(Math.trunc(value));
+  return optStr(value);
 }
 
 function optStr(value: unknown): string | null {
@@ -338,9 +346,14 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
 
   const config: GitHubConnectorConfig = {
     enabled: bool(input.enabled, false),
-    authMode: pick(input.authMode, ["token", "connection"] as const, "token"),
+    authMode: pick(input.authMode, ["token", "connection", "app"] as const, "token"),
     token: isSecretRef(input.token) ? input.token : null,
     connectionId: optStr(input.connectionId),
+    app: {
+      appId: idStr(input.appId),
+      installationId: idStr(input.appInstallationId),
+      privateKey: isSecretRef(input.appPrivateKey) ? input.appPrivateKey : null,
+    },
     apiBaseUrl,
     webBaseUrl,
     host,
@@ -391,6 +404,11 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     if (!config.owner || !NAME.test(config.owner)) errors.push("owner (GitHub organization or user) is required");
     if (config.authMode === "token" && !config.token) errors.push("token must reference the company secret that holds a GitHub token");
     if (config.authMode === "connection" && !config.connectionId) errors.push("connectionId is required for connection auth");
+    if (config.authMode === "app") {
+      if (!config.app.appId || !/^\d+$/.test(config.app.appId)) errors.push("appId (the numeric GitHub App ID) is required for app auth");
+      if (!config.app.privateKey) errors.push("appPrivateKey must reference the company secret that holds the GitHub App private key (.pem)");
+      if (config.app.installationId && !/^\d+$/.test(config.app.installationId)) errors.push("appInstallationId must be numeric");
+    }
     if (!config.deliveryAgent && !config.defaultAgentId && !config.triageAgentId) {
       errors.push("routing.deliveryAgent is required so every import has an assignee");
     }
