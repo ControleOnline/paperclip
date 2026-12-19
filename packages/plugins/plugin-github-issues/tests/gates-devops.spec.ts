@@ -29,7 +29,7 @@ describe("delivery gates hand off to DevOps (#272)", () => {
   it("routes to DevOps with all gates and no stage label (api-platform-common#49)", () => {
     const d = route(GATES);
     expect(d.agentId).toBe("devops");
-    expect(d.ruleKind).toBe("agent_label");
+    expect(d.ruleKind).toBe("delivery_gates");
   });
   it("design-nao-aplicavel satisfies the design gate", () => {
     expect(route(["agent:design-ux:design-nao-aplicavel", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"], "Ready").agentId).toBe("devops");
