@@ -3214,7 +3214,7 @@ export function createToolGatewayService(
       eventId: randomUUID(),
       eventType: "issue.tool_action.review_requested",
       occurredAt: new Date().toISOString(),
-      actorId: input.session.agentId ?? input.session.actorId,
+      actorId: input.session.agentId ?? input.session.actorId ?? undefined,
       actorType: input.session.agentId ? "agent" : "system",
       entityId: input.session.issueId!,
       entityType: "issue",
