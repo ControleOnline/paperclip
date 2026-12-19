@@ -127,6 +127,7 @@ it("keeps the hold candidate-free once any dispatch field, saved-file recovery o
     { processStartedAt: new Date() }, { nativeIssueId: "native-task" }, { nativeSessionId: "provider-session" },
     { sessionIdAfter: "provider-session" }, { controllerBootId: "controller" }, { controllerLeaseExpiresAt: new Date() },
     { executionStage: "preparing" }, { startedAt: undefined },
+    { status: "cancelled", errorCode: "execution_reconciliation_required" },
     { status: "timed_out" }, { status: "interrupted" }, { status: "succeeded" }, { runtimeMode: "native" },
     { resultJson: { workspaceRestoreFailure: "restore_unsafe_archive" } },
     { resultJson: { workspaceRestoreFailure: "restore_lock_timeout",

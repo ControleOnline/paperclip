@@ -67,8 +67,11 @@ const DISPATCH_FIELDS = ["startedAt", "runtimeModeResolvedAt", "processPid", "pr
   "executionStage"] as const satisfies ReadonlyArray<keyof Run>;
 /** Terminal statuses a legacy run can reach while it is still waiting for dispatch. */
 const NEVER_DISPATCHED_STATUSES = ["failed", "cancelled"] as const;
+/** A dispatch refused behind an existing hold proves itself only through its own
+ * executionWait receipt (pre-dispatch-execution-wait.ts), never by empty fields. */
+const RECEIPT_ONLY_DISPATCH_REFUSAL = "execution_reconciliation_required";
 
-export type NeverDispatchedLegacyRunCandidate = Pick<Run, "runtimeMode" | "status" | "resultJson">
+export type NeverDispatchedLegacyRunCandidate = Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson">
   & Partial<Pick<Run, (typeof DISPATCH_FIELDS)[number]>>;
 
 /**
@@ -80,6 +83,7 @@ export type NeverDispatchedLegacyRunCandidate = Pick<Run, "runtimeMode" | "statu
 export function isNeverDispatchedLegacyRunCandidate(run: NeverDispatchedLegacyRunCandidate): boolean {
   return run.runtimeMode === "legacy"
     && (NEVER_DISPATCHED_STATUSES as readonly string[]).includes(run.status)
+    && run.errorCode !== RECEIPT_ONLY_DISPATCH_REFUSAL
     && DISPATCH_FIELDS.every(field => run[field] === null)
     && run.resultJson?.workspaceRestoreFailure !== "restore_unsafe_archive"
     && !hasRequiredWorkspaceRecovery(run.resultJson);
@@ -91,6 +95,7 @@ export function neverDispatchedLegacyRunPredicate() {
   return and(
     eq(heartbeatRuns.runtimeMode, "legacy"),
     inArray(heartbeatRuns.status, [...NEVER_DISPATCHED_STATUSES]),
+    sql`${heartbeatRuns.errorCode} is distinct from ${RECEIPT_ONLY_DISPATCH_REFUSAL}`,
     noRetainedExecutionPredicate(),
   );
 }

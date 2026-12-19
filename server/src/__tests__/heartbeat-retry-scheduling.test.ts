@@ -2263,7 +2263,9 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       errorFamily: null,
     });
 
-    await db.update(heartbeatRuns).set({ resultJson: null }).where(eq(heartbeatRuns.id, runId));
+    // A harness crash comes from a dispatched attempt; a run that never left
+    // the queue has nothing to reconcile (#249).
+    await db.update(heartbeatRuns).set({ resultJson: null, startedAt: now }).where(eq(heartbeatRuns.id, runId));
 
     const scheduled = await heartbeat.scheduleBoundedRetry(runId, {
       now,
