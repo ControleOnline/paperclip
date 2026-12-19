@@ -5,7 +5,7 @@ import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemSt
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
-import { findAgentByName, hash, isAgentUnavailable, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { findAgentByName, hash, isAgentUnavailable, parseCommand, repositoryMatches, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, renderPacket, renderPointer, renderRejection, renderTitle } from "./task-packet.js";
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
@@ -439,12 +439,95 @@ export class SyncEngine {
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
     stats.reconciled = await this.reconcile(seen);
+    try {
+      await this.promoteBacklog();
+    } catch (error) {
+      this.health.warnings.push(`backlog promotion failed: ${errorOf(error).message}`);
+    }
     if (stats.errors === 0) {
       // A clean sync clears the error the last failure left behind, as the Jira connector does.
       this.health.lastError = null;
       if (this.health.status !== "paused") this.health.status = "healthy";
     }
     return stats;
+  }
+
+  /**
+   * ControleOnline fork (#262): with every watched column (Ready, Working, In
+   * Review) empty and no agent running, one package leaves the backlog column
+   * for the queue column. A package is a GitHub sub-issue tree; whichever
+   * issue ranks first, parent or sub-issue, the whole tree moves, whatever its
+   * size. The first repositories (governance) rank first, then
+   * admission.priority, then the oldest issue (lowest number on a tie). Only
+   * members in the backlog column, or open members outside the board, move;
+   * cards in any other column and closed issues stay where they are. Each
+   * moved card gets a comment with the date and time.
+   */
+  async promoteBacklog(): Promise<string[]> {
+    const rule = this.deps.config.backlogPromotion;
+    const project = this.deps.config.project;
+    if (!rule.enabled || !project || !outboundAllowed(this.deps.config)) return [];
+    const running = (await this.agentList()).filter((a) => a.status === "running");
+    if (running.length > 0) return [];
+    this.projectMetaCache ??= await this.deps.client.projectMeta(project);
+    const meta = this.projectMetaCache;
+    const option = (name: string) => meta.options.find((o) => normalizeName(o.name) === name) ?? null;
+    const from = option(rule.fromStatus);
+    const to = option(rule.toStatus);
+    const missing = [rule.fromStatus, rule.toStatus, ...rule.watchStatuses].filter((name) => !option(name));
+    if (!from || !to || missing.length > 0) {
+      this.health.warnings.push(`backlog promotion: status ${missing.map((m) => `"${m}"`).join(", ")} does not exist in project ${project.owner}#${project.number}`);
+      return [];
+    }
+    const watched = rule.watchStatuses.map((name) => option(name)!.name);
+    if ((await this.deps.client.projectItemCount(project, watched)) > 0) return [];
+
+    const candidates = (await this.deps.client.projectIssues(project, [from.name]))
+      .filter((item) => item.state === "open" && normalizeName(item.column ?? "") === rule.fromStatus && this.inScope(item.repository));
+    if (candidates.length === 0) return [];
+    const repoRank = (repository: string) => {
+      const index = rule.firstRepositories.findIndex((match) => repositoryMatches(match, repository));
+      return index === -1 ? rule.firstRepositories.length : index;
+    };
+    const priority = this.deps.config.admission.priority;
+    const priorityRank = (labels: string[], title: string, repository: string) => {
+      const names = labels.map(normalizeName);
+      const index = priority.findIndex((p) => names.includes(p) || normalizeName(title).includes(p) || normalizeName(repository) === p);
+      return index === -1 ? priority.length : index;
+    };
+    const ranked = candidates
+      .map((item) => ({ item, repo: repoRank(item.repository), rank: priorityRank(item.labels, item.title, item.repository) }))
+      .sort((a, b) => a.repo - b.repo || a.rank - b.rank || a.item.createdAt.localeCompare(b.item.createdAt) || a.item.number - b.item.number);
+    const chosen = ranked[0]!.item;
+
+    const tree = await this.deps.client.issueFamily(chosen.nodeId);
+    const root = tree[0] ?? { nodeId: chosen.nodeId, number: chosen.number, repository: chosen.repository, state: "open" };
+    const family = tree.filter((m) => m.state === "open" && this.inScope(m.repository));
+    if (!family.some((m) => m.nodeId === chosen.nodeId)) family.push({ nodeId: chosen.nodeId, number: chosen.number, repository: chosen.repository, state: "open" });
+    const states = await this.deps.client.projectStates(family.map((m) => m.nodeId), project);
+    const at = this.nowIso();
+    const moved: string[] = [];
+    for (const member of family) {
+      const key = `${member.repository}#${member.number}`;
+      const state = states.get(member.nodeId);
+      if (state && normalizeName(state.column ?? "") !== rule.fromStatus) continue;
+      try {
+        const itemId = state?.itemId ?? (await this.deps.client.addProjectItem(meta.projectId, member.nodeId));
+        await this.deps.client.setProjectColumn(meta, itemId, to.id);
+        this.projectCache.set(member.nodeId, { itemId, column: to.name });
+        moved.push(key);
+      } catch (error) {
+        this.health.warnings.push(`backlog promotion failed for ${key}: ${errorOf(error).message}`);
+        continue;
+      }
+      const size = tree.length <= 1 ? "pacote de 1 tarefa" : `pacote ${root.repository}#${root.number} com ${family.length} tarefas`;
+      await this.safeOutbound(() => this.deps.client.addComment(member.repository, member.number,
+        `Promovida de ${from.name} para ${to.name} em ${at} (UTC) pela regra automática do plugin: ${watched.join(", ")} vazias e nenhum agente executando (${size}).`));
+    }
+    if (moved.length > 0) {
+      this.deps.ctx.logger.info("backlog package promoted", { companyId: this.deps.companyId, chosen: `${chosen.repository}#${chosen.number}`, moved });
+    }
+    return moved;
   }
 
   async reconcile(skip: Set<string>): Promise<number> {

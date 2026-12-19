@@ -289,7 +289,14 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
         await withEngine(ctx, companyId, async (engine) => {
           engine.health.lastWebhookAt = now().toISOString();
           engine.health.webhookVerified = verified;
-          return engine.applyHint(hint);
+          const outcome = await engine.applyHint(hint);
+          // #262: a card leaving the last watched column can free the board.
+          try {
+            await engine.promoteBacklog();
+          } catch (error) {
+            engine.health.warnings.push(`backlog promotion failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+          return outcome;
         });
       }
     },
