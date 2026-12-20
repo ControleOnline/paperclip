@@ -717,11 +717,12 @@ export function Costs({
             {subscriptions?.canRefresh && <Button variant="outline" size="sm" disabled={discoverSubscriptions.isPending}
               onClick={() => discoverSubscriptions.mutate(companyId)}>Retry account check</Button>}
           </div>}
-          {mainTab === "overview" && spendData && (spendData.summary.unpricedEventCount > 0 || spendData.summary.pendingRunCount > 0 || (spendData.summary.unknownBillingEventCount ?? 0) > 0) && (
+          {mainTab === "overview" && spendData && (spendData.summary.unpricedEventCount > 0 || spendData.summary.pendingRunCount > 0 || (spendData.summary.unknownBillingEventCount ?? 0) > 0 || (spendData.summary.inferredBillingEventCount ?? 0) > 0) && (
             <CostDataQualityNotice key={`${companyId}:${reportQueryFrom}:${reportQueryTo}`} companyId={companyId}
               from={from || undefined} to={to || undefined} reportKey={queryKeys.costs(companyId, reportQueryFrom, reportQueryTo)}
               unpricedCount={spendData.summary.unpricedEventCount} pendingCount={spendData.summary.pendingRunCount}
-              unknownBillingCount={spendData.summary.unknownBillingEventCount ?? 0} />
+              unknownBillingCount={spendData.summary.unknownBillingEventCount ?? 0}
+              inferredBillingCount={spendData.summary.inferredBillingEventCount ?? 0} />
           )}
         </div>
       ) : null}
