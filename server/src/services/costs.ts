@@ -13,6 +13,7 @@ import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 
 import { resolveCostDateRange, type CostDateRange } from "./cost-date-range.js";
+import { inferableBillingSql } from "./billing-inference.js";
 export type { CostDateRange } from "./cost-date-range.js";
 
 const METERED_BILLING_TYPE = "metered_api";
@@ -204,16 +205,24 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
       if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
 
-      const [{ total, totalExact, eventCount, unpricedEventCount, estimatedEventCount, unknownBillingEventCount }] = await db
+      // Historical unknown-billing receipts of a local CLI agent without an AI
+      // connection read as inferred subscription usage; the ledger is not rewritten.
+      const inferable = inferableBillingSql({ billingType: costEvents.billingType, provider: costEvents.provider,
+        model: costEvents.model, adapterType: agents.adapterType });
+      const [{ total, totalExact, eventCount, unpricedEventCount, estimatedEventCount, unknownBillingEventCount, inferredBillingEventCount, partialEventCount }] = await db
         .select({
           eventCount: sql<number>`count(*)::int`,
           estimatedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'estimated')::int`,
-          unknownBillingEventCount: sql<number>`count(*) filter (where ${costEvents.billingType} = 'unknown')::int`,
-          unpricedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')::int`,
+          unknownBillingEventCount: sql<number>`count(*) filter (where ${costEvents.billingType} = 'unknown' and not ${inferable})::int`,
+          inferredBillingEventCount: sql<number>`count(*) filter (where ${inferable})::int`,
+          // Partial receipts settled from the last checkpoint; never counted as unpriced.
+          partialEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'partial')::int`,
+          unpricedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included' and not ${inferable})::int`,
           total: sumAsNumber(costEvents.costCents),
           totalExact: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
         })
         .from(costEvents)
+        .leftJoin(agents, and(eq(agents.id, costEvents.agentId), eq(agents.companyId, costEvents.companyId)))
         .where(and(...conditions));
 
       const pendingConditions = [eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.costAccountingPending, true),
@@ -233,6 +242,8 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         eventCount,
         unpricedEventCount,
         unknownBillingEventCount,
+        inferredBillingEventCount,
+        partialEventCount,
         estimatedEventCount,
         pendingRunCount,
         pricingComplete: unpricedEventCount === 0 && pendingRunCount === 0,

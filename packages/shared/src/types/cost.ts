@@ -37,6 +37,11 @@ export interface CostSummary {
   estimatedEventCount?: number;
   /** Receipts whose API/subscription billing identity was not established. */
   unknownBillingEventCount?: number;
+  /** Unknown-billing receipts whose provider and subscription billing were
+   * inferred from the agent's local adapter and model (no AI connection). */
+  inferredBillingEventCount?: number;
+  /** Receipts settled from the last usage checkpoint (final usage never arrived). */
+  partialEventCount?: number;
   pricingComplete: boolean;
   companyId: string;
   spendCents: number;
@@ -45,7 +50,7 @@ export interface CostSummary {
   utilizationPercent: number;
 }
 
-export type CostDataQualityReason = "unknown_billing" | "missing_model" | "missing_price"
+export type CostDataQualityReason = "unknown_billing" | "inferred_billing" | "missing_model" | "missing_price"
   | "waiting_for_receipt" | "receipt_unavailable" | "retryable";
 
 export interface CostDataQualityItem {
