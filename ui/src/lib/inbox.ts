@@ -44,6 +44,7 @@ export const inboxIssueColumns = [
   "workspace",
   "parent",
   "labels",
+  "cost",
   "updated",
 ] as const;
 export type InboxIssueColumn = (typeof inboxIssueColumns)[number];
@@ -365,9 +366,15 @@ export function normalizeInboxIssueColumns(columns: Iterable<string | InboxIssue
   return inboxIssueColumns.filter((column) => selected.has(column));
 }
 
-export function getAvailableInboxIssueColumns(enableWorkspaceColumn: boolean): InboxIssueColumn[] {
-  if (enableWorkspaceColumn) return [...inboxIssueColumns];
-  return inboxIssueColumns.filter((column) => column !== "workspace");
+/** The cost column needs a batch cost lookup, so only lists that load it
+ * (the task list) offer it; inbox views keep their existing columns. */
+export function getAvailableInboxIssueColumns(
+  enableWorkspaceColumn: boolean,
+  options: { enableCostColumn?: boolean } = {},
+): InboxIssueColumn[] {
+  return inboxIssueColumns.filter((column) =>
+    (enableWorkspaceColumn || column !== "workspace")
+    && (options.enableCostColumn === true || column !== "cost"));
 }
 
 export function loadInboxIssueColumns(): InboxIssueColumn[] {

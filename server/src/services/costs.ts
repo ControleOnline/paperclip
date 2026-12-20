@@ -1,6 +1,6 @@
 import { receiptFingerprint } from "./receipt-fingerprint.js";
 import { equivalentCostCents } from "./equivalent-pricing.js";
-import { agentAvatarUrl, resolveAgentAppearance, createCostEventSchema, createServiceCostEventSchema, normalizeCents, isUuidLike, type MoneyInput, type CostByUserReport, type CostByIssue } from "@paperclipai/shared";
+import { agentAvatarUrl, resolveAgentAppearance, createCostEventSchema, createServiceCostEventSchema, normalizeCents, isUuidLike, type MoneyInput, type CostByUserReport, type CostByIssue, type CostByIssueId, type IssueCostAgentBreakdown, type IssueCostRunBreakdown } from "@paperclipai/shared";
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
@@ -180,6 +180,101 @@ export function summarizeEquivalentCost(rows: RunUsageByModelRow[]) {
     equivalentUnpricedRunCount: unpricedRuns,
     equivalentUnpricedModels: [...unpricedModels].sort(),
     equivalentByModel: byModel.sort((a, b) => (b.equivalentCostCents ?? 0) - (a.equivalentCostCents ?? 0)),
+  };
+}
+
+/** Most recent runs returned in an issue tree's per-run breakdown. */
+export const ISSUE_COST_RUN_BREAKDOWN_LIMIT = 50;
+
+/** Most issues accepted by one batch cost lookup for the task list. */
+export const COST_BY_ISSUE_IDS_LIMIT = 200;
+
+/** Sum a non-negative integer counter stored as text in heartbeat_runs.usage_json. */
+function usageCounterSum(runAlias: "hr" | "tr", key: "inputTokens" | "cachedInputTokens" | "outputTokens") {
+  return sql.raw(`coalesce(sum(CASE WHEN ${runAlias}.usage_json ->> '${key}' ~ '^[0-9]+$' THEN (${runAlias}.usage_json ->> '${key}')::numeric END), 0)::text`);
+}
+
+function usageCounter(runAlias: "hr" | "tr", key: "inputTokens" | "cachedInputTokens" | "outputTokens") {
+  return sql.raw(`coalesce(CASE WHEN ${runAlias}.usage_json ->> '${key}' ~ '^[0-9]+$' THEN (${runAlias}.usage_json ->> '${key}')::numeric END, 0)::text`);
+}
+
+interface AgentModelUsageRow extends RunUsageByModelRow {
+  agentId: string;
+  agentName: string | null;
+  costCents: string | number | null;
+}
+
+interface RunBreakdownRow {
+  runId: string;
+  agentId: string;
+  agentName: string | null;
+  startedAt: Date | string | null;
+  status: string;
+  model: string | null;
+  inputTokens: string | number;
+  cachedInputTokens: string | number;
+  outputTokens: string | number;
+  costCents: string | number | null;
+}
+
+function roundCents(value: number) {
+  return Math.round(value * 100) / 100;
+}
+
+/** Fold per-(agent, model) usage rows into one row per agent. */
+export function summarizeAgentBreakdown(rows: AgentModelUsageRow[]): IssueCostAgentBreakdown[] {
+  const byAgent = new Map<string, { entry: IssueCostAgentBreakdown; usage: RunUsageByModelRow[] }>();
+  for (const row of rows) {
+    let item = byAgent.get(row.agentId);
+    if (!item) {
+      item = {
+        entry: {
+          agentId: row.agentId, agentName: row.agentName, runCount: 0,
+          inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, tokens: 0,
+          costCents: 0, equivalentCostCents: 0, equivalentUnpricedRunCount: 0,
+        },
+        usage: [],
+      };
+      byAgent.set(row.agentId, item);
+    }
+    const { entry } = item;
+    entry.runCount += Number(row.runs) || 0;
+    entry.inputTokens += Number(row.inputTokens) || 0;
+    entry.cachedInputTokens += Number(row.cachedInputTokens) || 0;
+    entry.outputTokens += Number(row.outputTokens) || 0;
+    entry.costCents += Number(row.costCents) || 0;
+    item.usage.push(row);
+  }
+  return [...byAgent.values()].map(({ entry, usage }) => {
+    const equivalent = summarizeEquivalentCost(usage);
+    return {
+      ...entry,
+      tokens: entry.inputTokens + entry.cachedInputTokens + entry.outputTokens,
+      costCents: roundCents(entry.costCents),
+      equivalentCostCents: equivalent.equivalentCostCents,
+      equivalentUnpricedRunCount: equivalent.equivalentUnpricedRunCount,
+    };
+  }).sort((a, b) => b.equivalentCostCents - a.equivalentCostCents || b.costCents - a.costCents || b.runCount - a.runCount);
+}
+
+export function toRunBreakdown(row: RunBreakdownRow): IssueCostRunBreakdown {
+  const inputTokens = Number(row.inputTokens) || 0;
+  const cachedInputTokens = Number(row.cachedInputTokens) || 0;
+  const outputTokens = Number(row.outputTokens) || 0;
+  const startedAt = row.startedAt == null ? null : new Date(row.startedAt);
+  return {
+    runId: row.runId,
+    agentId: row.agentId,
+    agentName: row.agentName,
+    startedAt: startedAt && !Number.isNaN(startedAt.getTime()) ? startedAt.toISOString() : null,
+    status: row.status,
+    model: row.model,
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    tokens: inputTokens + cachedInputTokens + outputTokens,
+    costCents: roundCents(Number(row.costCents) || 0),
+    equivalentCostCents: equivalentCostCents({ model: row.model, inputTokens, cachedInputTokens, outputTokens }).cents,
   };
 }
 
@@ -374,10 +469,74 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         GROUP BY 1
       `;
 
+      // Runs linked to the tree (same link as runUsageSql), with each run's
+      // real ledger cost summed in a separate CTE so cost events never fan
+      // out the run rows. Feeds the per-agent and per-run breakdowns.
+      const treeRunsCte = sql`
+        WITH RECURSIVE issue_tree(id) AS (
+          ${cteSeedText}
+          UNION ALL
+          SELECT (${childIssues.id})::text
+          FROM ${issues} ${childIssues}
+          JOIN issue_tree ON (${childIssues.parentId})::text = issue_tree.id
+          WHERE ${childIssues.companyId} = ${companyId}
+            AND ${childIssues.hiddenAt} IS NULL
+            AND ${childIssues.harnessKind} IS NULL
+        ),
+        tree_runs AS (
+          SELECT hr.id, hr.agent_id, hr.status, hr.started_at, hr.created_at, hr.usage_json
+          FROM heartbeat_runs hr
+          WHERE hr.company_id = ${companyId}
+            AND hr.context_snapshot ->> 'issueId' IN (SELECT id FROM issue_tree)
+        ),
+        run_cost AS (
+          SELECT ce.heartbeat_run_id AS run_id, sum(ce.cost_cents) AS cost_cents
+          FROM cost_events ce
+          WHERE ce.company_id = ${companyId}
+            AND ce.heartbeat_run_id IN (SELECT id FROM tree_runs)
+          GROUP BY 1
+        )
+      `;
+      const agentBreakdownSql = sql`
+        ${treeRunsCte}
+        SELECT
+          tr.agent_id::text AS "agentId",
+          a.name AS "agentName",
+          tr.usage_json ->> 'model' AS "model",
+          count(*)::int AS "runs",
+          ${usageCounterSum("tr", "inputTokens")} AS "inputTokens",
+          ${usageCounterSum("tr", "cachedInputTokens")} AS "cachedInputTokens",
+          ${usageCounterSum("tr", "outputTokens")} AS "outputTokens",
+          coalesce(sum(rc.cost_cents), 0)::text AS "costCents"
+        FROM tree_runs tr
+        LEFT JOIN agents a ON a.id = tr.agent_id AND a.company_id = ${companyId}
+        LEFT JOIN run_cost rc ON rc.run_id = tr.id
+        GROUP BY 1, 2, 3
+      `;
+      const runBreakdownSql = sql`
+        ${treeRunsCte}
+        SELECT
+          tr.id::text AS "runId",
+          tr.agent_id::text AS "agentId",
+          a.name AS "agentName",
+          coalesce(tr.started_at, tr.created_at) AS "startedAt",
+          tr.status AS "status",
+          tr.usage_json ->> 'model' AS "model",
+          ${usageCounter("tr", "inputTokens")} AS "inputTokens",
+          ${usageCounter("tr", "cachedInputTokens")} AS "cachedInputTokens",
+          ${usageCounter("tr", "outputTokens")} AS "outputTokens",
+          coalesce(rc.cost_cents, 0)::text AS "costCents"
+        FROM tree_runs tr
+        LEFT JOIN agents a ON a.id = tr.agent_id AND a.company_id = ${companyId}
+        LEFT JOIN run_cost rc ON rc.run_id = tr.id
+        ORDER BY coalesce(tr.started_at, tr.created_at) DESC, tr.id DESC
+        LIMIT ${ISSUE_COST_RUN_BREAKDOWN_LIMIT}
+      `;
+
       // Run cost-event aggregation and run-duration aggregation in parallel.
       // They're separate queries because cost_events fan out per-event and
       // joining heartbeat_runs through them would double-count run durations.
-      const [costRowResult, runRowResult, runUsageResult] = await Promise.all([
+      const [costRowResult, runRowResult, runUsageResult, agentBreakdownResult, runBreakdownResult] = await Promise.all([
         db
           .select({
             issueCount: sql<number>`count(distinct ${issues.id})::int`,
@@ -404,7 +563,14 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           ),
         db.execute(runSummarySql),
         db.execute(runUsageSql),
+        db.execute(agentBreakdownSql),
+        db.execute(runBreakdownSql),
       ]);
+
+      const byAgent = summarizeAgentBreakdown(
+        (Array.isArray(agentBreakdownResult) ? agentBreakdownResult : []) as AgentModelUsageRow[],
+      );
+      const byRun = ((Array.isArray(runBreakdownResult) ? runBreakdownResult : []) as RunBreakdownRow[]).map(toRunBreakdown);
 
       const equivalent = summarizeEquivalentCost(
         (Array.isArray(runUsageResult) ? runUsageResult : []) as RunUsageByModelRow[],
@@ -427,6 +593,9 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         runCount: Number(runRow?.runCount ?? 0),
         runtimeMs: Number(runRow?.runtimeMs ?? 0),
         ...equivalent,
+        byAgent,
+        byRun,
+        byRunTotalCount: byAgent.reduce((sum, agent) => sum + agent.runCount, 0),
       };
     },
 
@@ -775,6 +944,76 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           equivalentUnpricedRunCount: equivalent.equivalentUnpricedRunCount,
         };
       }).sort((a, b) => b.equivalentCostCents - a.equivalentCostCents || b.runCount - a.runCount);
+    },
+
+    /** All-time cost totals for a page of tasks, in one pass over their runs
+     * (plus one ledger query). Unknown, hidden or foreign issue ids are
+     * omitted; callers treat a missing id as zero. Each task counts its own
+     * runs only, not its sub-tasks. */
+    byIssueIds: async (companyId: string, issueIds: string[]): Promise<CostByIssueId[]> => {
+      const ids = [...new Set(issueIds.filter((id) => isUuidLike(id)))].slice(0, COST_BY_ISSUE_IDS_LIMIT);
+      if (ids.length === 0) return [];
+      const idList = sql.join(ids.map((id) => sql`${id}`), sql`, `);
+      const [usageResult, ledgerResult] = await Promise.all([
+        db.execute(sql`
+          SELECT
+            i.id::text AS "issueId",
+            hr.usage_json ->> 'model' AS "model",
+            count(*)::int AS "runs",
+            ${usageCounterSum("hr", "inputTokens")} AS "inputTokens",
+            ${usageCounterSum("hr", "cachedInputTokens")} AS "cachedInputTokens",
+            ${usageCounterSum("hr", "outputTokens")} AS "outputTokens"
+          FROM heartbeat_runs hr
+          JOIN issues i ON i.id::text = hr.context_snapshot ->> 'issueId' AND i.company_id = ${companyId}
+          WHERE hr.company_id = ${companyId}
+            AND hr.context_snapshot ->> 'issueId' IN (${idList})
+            AND i.hidden_at IS NULL
+          GROUP BY 1, 2
+        `),
+        db.execute(sql`
+          SELECT ce.issue_id::text AS "issueId", coalesce(sum(ce.cost_cents), 0)::text AS "costCents"
+          FROM cost_events ce
+          JOIN issues i ON i.id = ce.issue_id AND i.company_id = ${companyId}
+          WHERE ce.company_id = ${companyId}
+            AND ce.issue_id::text IN (${idList})
+            AND i.hidden_at IS NULL
+          GROUP BY 1
+        `),
+      ]);
+      const usageRows = (Array.isArray(usageResult) ? usageResult : []) as Array<RunUsageByModelRow & { issueId: string }>;
+      const ledgerRows = (Array.isArray(ledgerResult) ? ledgerResult : []) as Array<{ issueId: string; costCents: string | number }>;
+      const byIssue = new Map<string, { entry: CostByIssueId; usage: RunUsageByModelRow[] }>();
+      const entryFor = (issueId: string) => {
+        let item = byIssue.get(issueId);
+        if (!item) {
+          item = {
+            entry: {
+              issueId, runCount: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0,
+              costCents: 0, equivalentCostCents: 0, equivalentUnpricedRunCount: 0,
+            },
+            usage: [],
+          };
+          byIssue.set(issueId, item);
+        }
+        return item;
+      };
+      for (const row of usageRows) {
+        const item = entryFor(row.issueId);
+        item.entry.runCount += Number(row.runs) || 0;
+        item.entry.inputTokens += Number(row.inputTokens) || 0;
+        item.entry.cachedInputTokens += Number(row.cachedInputTokens) || 0;
+        item.entry.outputTokens += Number(row.outputTokens) || 0;
+        item.usage.push(row);
+      }
+      for (const row of ledgerRows) entryFor(row.issueId).entry.costCents = roundCents(Number(row.costCents) || 0);
+      return [...byIssue.values()].map(({ entry, usage }) => {
+        const equivalent = summarizeEquivalentCost(usage);
+        return {
+          ...entry,
+          equivalentCostCents: equivalent.equivalentCostCents,
+          equivalentUnpricedRunCount: equivalent.equivalentUnpricedRunCount,
+        };
+      });
     },
 
     byProject: async (companyId: string, range?: CostDateRange) => {

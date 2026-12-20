@@ -236,3 +236,38 @@ describe("InboxIssueTrailingColumns attribution", () => {
     expect(text).not.toContain("Unknown");
   });
 });
+
+describe("InboxIssueTrailingColumns cost column", () => {
+  const baseProps = {
+    issue: makeIssue({ updatedAt: new Date("2026-04-06T12:00:00.000Z") }),
+    projectName: null,
+    projectColor: null,
+    workspaceName: null,
+    assigneeName: null,
+    currentUserId: "user-1",
+    parentIdentifier: null,
+    parentTitle: null,
+  };
+
+  it("renders recorded and API-equivalent cost with compact tokens", () => {
+    const text = renderLeading(
+      <InboxIssueTrailingColumns
+        {...baseProps}
+        columns={["cost"]}
+        cost={{
+          issueId: "issue-id", runCount: 3, inputTokens: 150_000, cachedInputTokens: 1_000_000, outputTokens: 50_000,
+          costCents: 0, equivalentCostCents: 123, equivalentUnpricedRunCount: 0,
+        }}
+      />,
+    );
+    expect(text).toContain("$0.00 · ≈$1.23");
+    expect(text).toContain("1.2M tok");
+  });
+
+  it("renders zero for a task without usage and a placeholder when costs are unavailable", () => {
+    expect(renderLeading(<InboxIssueTrailingColumns {...baseProps} columns={["cost"]} />)).toContain("$0.00 · ≈$0.00");
+    if (root) act(() => root!.unmount());
+    container?.remove();
+    expect(renderLeading(<InboxIssueTrailingColumns {...baseProps} columns={["cost"]} costUnavailable />)).toBe("—");
+  });
+});
