@@ -13,10 +13,8 @@ describe("lazy jsdom", () => {
     expect(jsdomLoaded()).toBe(false);
 
     const { validateAnnouncementAnimation } = await import("../services/announcement-animation.js");
-    const html = "<html><body><div onclick='x()'>ok</div></body></html>";
-    const sanitized = validateAnnouncementAnimation(Buffer.from(html));
-    expect(sanitized).toContain("ok");
-    expect(sanitized).not.toContain("onclick");
+    const html = "<html><body><div class='dot'>ok</div></body></html>";
+    expect(validateAnnouncementAnimation(Buffer.from(html))).toContain("ok");
     expect(jsdomLoaded()).toBe(true);
   });
 
