@@ -101,19 +101,18 @@ describe("reopen lists", () => {
     expect((await env.comments(issue.id)).some((c) => c.body.includes('moved from "Ready" to "Backlog"'))).toBe(true);
   });
 
-  it("creates a follow-up and retargets the link under the follow_up policy", async () => {
+  it("reopens the same task under a legacy follow_up config, never a second one (#278)", async () => {
     const { env, issue } = await finished({ reopenPolicy: "follow_up" });
     env.fake.move("card-1", LISTS.deploy);
     await env.sync();
     await env.sync();
+    await env.sync();
     const all = await env.issues();
-    expect(all).toHaveLength(2);
-    const followUp = all.find((i) => i.id !== issue.id)!;
-    expect(followUp.title).toBe("[#1] Task (follow-up)");
-    expect(followUp.status).toBe("todo");
-    const link = await env.harness.getData<{ issueId: string; handoffHistory: Array<{ issueId: string }> }>("issue-link", { companyId: COMPANY, issueId: followUp.id });
-    expect(link.handoffHistory.map((h) => h.issueId)).toEqual([issue.id]);
-    expect(all.find((i) => i.id === issue.id)!.status).toBe("done");
+    expect(all).toHaveLength(1);
+    expect(all[0]!.id).toBe(issue.id);
+    expect(all[0]!.status).toBe("todo");
+    const link = await env.harness.getData<{ issueId: string }>("issue-link", { companyId: COMPANY, issueId: issue.id });
+    expect(link.issueId).toBe(issue.id);
   });
 
   it("skips paused links", async () => {

@@ -104,15 +104,20 @@ describe("pointer body (default, #55)", () => {
     expect(notes).toEqual([`A task ${REPO}#1 foi **rejeitada**. Leia os motivos em ${URL} e dê atenção a todos os comentários da task antes de executar conforme o seu escopo.`]);
   });
 
-  it("gives a follow-up the rejection and the pointer, not the body", async () => {
+  it("reopens the same task under a legacy follow_up config, rejection by pointer (#278)", async () => {
     const { env, issue } = await handedOff("done", { reopenPolicy: "follow_up" });
     env.fake.addComment(1, "requester", "wrong total");
     await env.sync();
-    const followUp = (await env.issues()).find((i) => i.id !== issue.id)!;
-    expect(followUp.description).toContain("foi **rejeitada**");
-    expect(followUp.description).toContain(POINTER);
-    expect(followUp.description).not.toContain("secret scope text");
-    expect(followUp.description).not.toContain("wrong total");
+    await env.sync();
+    const all = await env.issues();
+    expect(all).toHaveLength(1);
+    expect(all[0]!.id).toBe(issue.id);
+    expect(all[0]!.status).toBe("todo");
+    expect(all[0]!.description).toContain(POINTER);
+    expect(all[0]!.description).not.toContain("secret scope text");
+    const notes = (await env.comments(issue.id)).map((c) => c.body);
+    expect(notes.some((b) => b.includes("foi **rejeitada**"))).toBe(true);
+    expect(notes.join("\n")).not.toContain("wrong total");
   });
 
   it("swaps a legacy full body for the pointer, and keeps a Paperclip edit without a conflict", async () => {

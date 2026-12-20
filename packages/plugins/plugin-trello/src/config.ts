@@ -213,7 +213,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     deliveryAgent: deliveryAgent(routingRaw),
     reviewerAgent: optStr(routingRaw.reviewerAgent),
     syncMode: pick(input.syncMode, ["import_only", "bidirectional"] as const, "bidirectional"),
-    reopenPolicy: pick(input.reopenPolicy, ["reopen", "follow_up"] as const, "reopen"),
+    reopenPolicy: pick(input.reopenPolicy, ["reopen"] as const, "reopen"), // legacy follow_up coerces to reopen (#278)
     wakeOnExternalComment: bool(input.wakeOnExternalComment, true),
     reopenOnExternalComment: bool(input.reopenOnExternalComment, true),
     wakeDebounceSeconds: num(input.wakeDebounceSeconds, 60, 0, 3600),

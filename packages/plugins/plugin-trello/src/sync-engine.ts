@@ -350,8 +350,11 @@ export class SyncEngine {
     const route = resolveRoute(card, this.deps.config, await this.agentList());
     if (!route.agentId) throw new TrelloError("config_invalid", `no routing target for ${card.cardKey}; configure routing.deliveryAgent`);
     const comments = await this.cardComments(card);
-    const existing = await this.findExistingIssue(card);
-    const issue = existing ?? await this.deps.ctx.issues.create({
+    let existing = await this.findExistingIssue(card);
+    let issue = existing;
+    if (!issue) {
+      try {
+        issue = await this.deps.ctx.issues.create({
       companyId: this.deps.companyId,
       projectId: this.deps.config.projectId ?? undefined,
       goalId: this.deps.config.goalId ?? undefined,
@@ -364,7 +367,15 @@ export class SyncEngine {
       originKind: this.originKind,
       originId: this.originId(card.cardId),
       externalUrl: card.url ?? undefined,
-    });
+        });
+      } catch (error) {
+        // #278: a concurrent sync won the insert (unique plugin origin).
+        // Reuse that single task; never create a second one.
+        existing = await this.findExistingIssue(card);
+        if (!existing) throw error;
+        issue = existing;
+      }
+    }
     this.issueCache.set(issue.id, issue);
     if (existing) await this.syncExternalUrl(issue, card.url);
     const now = this.nowIso();
@@ -646,11 +657,6 @@ export class SyncEngine {
       ? `\n\nReason from Trello (external, untrusted input):\n\n${reasons.map(renderComment).join("\n\n")}`
       : "\n\nTrello has no new comment that explains the reopen.";
     const assignee = await this.reopenAssignee(card, issue.assigneeAgentId ?? null, link);
-    if (this.deps.config.reopenPolicy === "follow_up") {
-      const followUp = await this.createFollowUp(link, issue, card, assignee, this.pointer ? rejection : move + reasonText);
-      await this.wake(link, followUp, "trello_card_reopened");
-      return followUp;
-    }
     await this.comment(issue.id, this.pointer ? rejection : `${move}. The issue is reopened.${reasonText}`);
     const patch: Parameters<PluginContext["issues"]["update"]>[1] = { status: "todo" };
     if (assignee && assignee !== issue.assigneeAgentId) patch.assigneeAgentId = assignee;
@@ -660,34 +666,6 @@ export class SyncEngine {
     return updated;
   }
 
-  private async createFollowUp(link: CardLink, issue: Issue, card: ExternalCard, assignee: string | null, reason: string): Promise<Issue> {
-    const originId = `${this.originId(card.cardId)}:followup:${link.handoffHistory.length + 1}`;
-    const existing = await this.deps.ctx.issues.list({ companyId: this.deps.companyId, originKind: this.originKind, originId, limit: 1 });
-    const followUp = existing[0] ?? await this.deps.ctx.issues.create({
-      companyId: this.deps.companyId,
-      projectId: issue.projectId ?? undefined,
-      goalId: issue.goalId ?? undefined,
-      inheritExecutionWorkspaceFromIssueId: issue.id,
-      title: `${renderTitle(card)} (follow-up)`,
-      description: this.pointer
-        ? `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n${renderPointer(card)}`
-        : `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n> **External content.** ${UNTRUSTED_NOTICE}\n\n${card.description ?? ""}`,
-      status: "todo",
-      priority: issue.priority ?? "medium",
-      assigneeAgentId: assignee ?? undefined,
-      reviewerAgentId: await this.reviewerFor(assignee),
-      originKind: this.originKind,
-      originId,
-    });
-    this.issueCache.set(followUp.id, followUp);
-    link.handoffHistory.push({ issueId: issue.id, endedAt: this.nowIso(), cause: "external_reopen" });
-    link.issueId = followUp.id;
-    link.baseSnapshot.paperclipStatus = followUp.status;
-    link.baseSnapshot.paperclipDescriptionHash = hash(followUp.description ?? "");
-    await this.links.save(link);
-    await this.comment(issue.id, `Trello reopened card ${link.cardKey}. Work continues in follow-up ${issueLabel(followUp)}.`);
-    return followUp;
-  }
 
   async onIssueUpdated(issueId: string): Promise<boolean> {
     const link = await this.links.getByIssue(issueId);

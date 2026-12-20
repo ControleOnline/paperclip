@@ -13,7 +13,7 @@ export type RunMode = "paperclip_controlled" | "symphony_compatible" | "external
 
 export type LinkStatus = "pending" | "healthy" | "conflict" | "error" | "paused" | "unlinked";
 
-export type ReopenPolicy = "reopen" | "follow_up";
+export type ReopenPolicy = "reopen"; // #278: one task per external issue; reopening always reopens the same task
 /** pointer: the issue only points at the Jira task. full: it copies the description and comments. */
 export type ImportBody = "pointer" | "full";
 
