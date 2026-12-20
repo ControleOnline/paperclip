@@ -138,9 +138,16 @@ export class SyncEngine {
     return this.agents;
   }
 
-  private async issue(issueId: string): Promise<Issue | null> {
-    const cached = this.issueCache.get(issueId);
-    if (cached) return cached;
+  private async issue(issueId: string, fresh = false): Promise<Issue | null> {
+    // The cache is only valid for reads the sync itself drives. A status
+    // projection must bypass it: the harness can check a task out
+    // (todo -> in_progress) while the importing poll is still running, and
+    // the cached todo copy made catchUpStatus conclude nothing changed, so
+    // the hand-on to Working never fired (#280).
+    if (!fresh) {
+      const cached = this.issueCache.get(issueId);
+      if (cached) return cached;
+    }
     const issue = await this.deps.ctx.issues.get(issueId, this.deps.companyId);
     if (issue) this.issueCache.set(issueId, issue);
     return issue;
@@ -660,9 +667,13 @@ export class SyncEngine {
         if (!link) continue;
         if (["backlog", "blocked", "in review"].includes(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
         this.deps.ctx.logger.info("github dispatch wake", { companyId: this.deps.companyId, agent: agent.name, externalKey: link.externalKey, issue: next.identifier ?? next.id });
-        await this.wake(link, next, `github_dispatch_poll:${new Date(next.updatedAt).toISOString()}`);
+        const queued = await this.wake(link, next, `github_dispatch_poll:${new Date(next.updatedAt).toISOString()}`);
         await this.links.save(link);
-        break;
+        // The host can refuse to queue a wake without an error (runId null:
+        // e.g. a task held by execution reconciliation). That task must not
+        // poison the agent queue forever: try the next todo task (#280).
+        if (queued) break;
+        this.deps.ctx.logger.info("github dispatch wake not queued; trying next task", { companyId: this.deps.companyId, agent: agent.name, externalKey: link.externalKey, issue: next.identifier ?? next.id });
       }
     }
   }
@@ -918,22 +929,29 @@ export class SyncEngine {
     }
   }
 
-  private async wake(link: TaskLink, issue: Issue, reason: string): Promise<void> {
-    if (this.deps.config.runMode !== "symphony_compatible" || !issue.assigneeAgentId || !WAKEABLE.has(issue.status)) return;
+  /** True when the host actually queued a run for the wake. */
+  private async wake(link: TaskLink, issue: Issue, reason: string): Promise<boolean> {
+    if (this.deps.config.runMode !== "symphony_compatible" || !issue.assigneeAgentId || !WAKEABLE.has(issue.status)) return false;
     // One wake per sync pass of a link, whatever moved (label, column, comment).
-    if (this.wokenInPass.has(link.id)) return;
+    if (this.wokenInPass.has(link.id)) return false;
     const now = this.deps.now().getTime();
-    if (link.lastWakeAt && now - new Date(link.lastWakeAt).getTime() < this.deps.config.wakeDebounceSeconds * 1000) return;
+    if (link.lastWakeAt && now - new Date(link.lastWakeAt).getTime() < this.deps.config.wakeDebounceSeconds * 1000) return false;
     try {
-      await this.deps.ctx.issues.requestWakeup(issue.id, this.deps.companyId, {
+      const result = await this.deps.ctx.issues.requestWakeup(issue.id, this.deps.companyId, {
         reason,
         contextSource: "github_issues.sync",
         idempotencyKey: `github:${link.id}:${reason}:${link.lastExternalRevision ?? ""}`,
       });
       link.lastWakeAt = new Date(now).toISOString();
       if (this.passLinks.has(link.id)) this.wokenInPass.add(link.id);
+      if (!result.queued) {
+        this.health.warnings.push(`wake ${link.externalKey} not queued by host (runId null)`);
+        return false;
+      }
+      return true;
     } catch (error) {
       this.health.warnings.push(`wake ${link.externalKey} failed: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
     }
   }
 
@@ -1321,7 +1339,7 @@ export class SyncEngine {
   async onIssueUpdated(issueId: string): Promise<boolean> {
     const link = await this.links.getByIssue(issueId);
     if (!link || link.status === "paused" || link.status === "unlinked") return false;
-    const issue = await this.issue(issueId);
+    const issue = await this.issue(issueId, true);
     if (!issue || issue.status === link.baseSnapshot.paperclipStatus) return false;
     link.baseSnapshot.paperclipStatus = issue.status;
     try {
