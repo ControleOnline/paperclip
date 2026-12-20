@@ -30,7 +30,6 @@ export function useIssueListCosts(
       queryKey: ["costs", companyId, "by-issue-ids", ids.join(",")] as const,
       queryFn: () => costsApi.byIssueIds(companyId!, ids),
       staleTime: 30_000,
-      retry: false,
     })),
   });
   const costs = new Map<string, CostByIssueId>();
