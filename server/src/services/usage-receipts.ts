@@ -360,7 +360,10 @@ export async function reconcileLateRunUsageReceiptInTransaction(tx: Db, run: typ
       reconciled ? envelopeSchema.parse(reconciled.receiptJson).receipt : undefined) : null;
   if (growth && late) {
     const { event } = events[0];
-    const costStatus = growth.units === null && event.billingType !== "subscription_included" ? "unpriced" : growth.costStatus ?? event.costStatus;
+    // Late growth is real receipt evidence: it never inherits "partial" from a
+    // charge settled from the last checkpoint (see run-cost-accounting).
+    const costStatus = growth.units === null && event.billingType !== "subscription_included" ? "unpriced"
+      : growth.costStatus ?? (event.costStatus === "partial" ? "reported" : event.costStatus);
     await createCostEventInTransaction(tx, run.companyId, {
       idempotencyKey: `${automaticCorrectionPrefix}${late.id}`, agentId: run.agentId, heartbeatRunId: run.id,
       issueId: event.issueId, projectId: event.projectId, goalId: event.goalId, billingCode: event.billingCode,
