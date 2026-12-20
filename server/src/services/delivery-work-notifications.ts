@@ -163,6 +163,10 @@ export const DELIVERY_QUEUES = {
   caseHandoffs: "case-handoffs",
   nativeHarnessBackupExpiration: "native-harness-backup-expiration",
   nativeCheckpointExpiration: "native-checkpoint-expiration",
+  // ControleOnline fork: periodic fork work runs through the scheduler too.
+  providerLimitRecovery: "provider-limit-recovery",
+  teamPassVersionCheck: "teampass-version-check",
+  autoUpdate: "auto-update",
 } as const;
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 
