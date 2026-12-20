@@ -257,6 +257,19 @@ const manifest: PaperclipPluginManifestV1 = {
           uiTitleWords: { type: "array", items: { type: "string" }, title: "Title words with UI", description: "e.g. tela, layout, dashboard." },
         },
       },
+      watchdog: {
+        type: "object",
+        title: "Queue watchdog",
+        description: "After each sync, alerts the board when the queue stalls or a task's status differs between the orchestrator and GitHub. Each alert is one task in the board user's inbox; it reopens while the problem lasts and closes by itself when it clears.",
+        "x-paperclip-section": "writeback",
+        properties: {
+          enabled: { type: "boolean", default: true, title: "Watch the queue" },
+          alertUserId: { type: "string", title: "Board user who receives the alerts", description: "User ID of the board member whose inbox gets the alert tasks. Empty = alerts stay in the connector health only." },
+          staleTodoHours: { type: "number", default: 4, minimum: 0, title: "Todo without assignee (hours)", description: "Alert when a todo task has no assignee for longer than this. 0 = off." },
+          idleQueueHours: { type: "number", default: 2, minimum: 0, title: "No agent run with a waiting queue (hours)", description: "Alert when no agent ran for longer than this while tasks wait in todo, in progress, blocked or in review. 0 = off." },
+          statusDrift: { type: "string", enum: ["fix", "alert", "off"], default: "fix", title: "Status drift with GitHub", description: "fix: write the missed status to GitHub (or read GitHub back) and alert only what is left. alert: only alert. off: do not check." },
+        },
+      },
       agentLogins: {
         type: "array",
         items: { type: "string" },

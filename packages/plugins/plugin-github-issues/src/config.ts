@@ -1,6 +1,7 @@
 import type { ImportBody, ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } from "./types.js";
 import { parseGovernanceSource, type GovernanceSource } from "./governance.js";
 import { parseDesignPolicy, type DesignPolicy } from "./design.js";
+import { parseWatchdog, type WatchdogConfig } from "./watchdog.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -176,6 +177,11 @@ export interface GitHubConnectorConfig {
    * agent:design-ux:design-nao-aplicavel on admission. Optional: absent = defaults.
    */
   design?: DesignPolicy;
+  /**
+   * ControleOnline fork (#198): stalled-queue and status-drift alerts, with
+   * the hours (N) set per instance. Optional: absent = defaults.
+   */
+  watchdog?: WatchdogConfig;
 }
 
 export interface ParsedConfig {
@@ -427,6 +433,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     },
     governance: parseGovernanceSource(input.governance, owner, warnings),
     design: parseDesignPolicy(input.design),
+    watchdog: parseWatchdog(input.watchdog),
   };
 
   if (config.enabled) {
