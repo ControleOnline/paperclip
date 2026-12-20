@@ -5,5 +5,23 @@
       "description": "Začněte vytvořením společnosti.",
       "newCompany": "Nová společnost"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Uvolnit opakování nyní ({{count}})",
+      "inactiveHint": "Agent je pozastaven nebo neaktivní: uvolnění agenta neobnoví",
+      "dialogTitle": "Uvolnit opakování nyní?",
+      "dialogDescription": "Běhy agenta {{agent}} čekající na kvótu nebo opakování: {{count}}. Vrátí se nyní do fronty bez čekání na reset. Limit jednoho běhu na agenta stále platí.",
+      "cancel": "Zrušit",
+      "confirm": "Uvolnit",
+      "successTitle": "Opakování uvolněno",
+      "errorTitle": "Opakování se nepodařilo uvolnit",
+      "result": {
+        "promoted": "Zpět ve frontě: {{count}}",
+        "waiting": "Čeká na vyčištění: {{count}}",
+        "gateSuppressed": "Blokováno pravidlem: {{count}}",
+        "alreadyPromoted": "Již uvolněno: {{count}}"
+      }
+    }
   }
 }

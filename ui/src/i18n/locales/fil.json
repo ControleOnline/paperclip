@@ -5,5 +5,23 @@
       "description": "Magsimula sa paggawa ng kumpanya.",
       "newCompany": "Bagong Kumpanya"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "I-release ang retry ngayon ({{count}})",
+      "inactiveHint": "Naka-pause o hindi aktibo ang agent: hindi ito ipagpapatuloy ng pag-release ng retry",
+      "dialogTitle": "I-release ang retry ngayon?",
+      "dialogDescription": "Mga run ng {{agent}} na naghihintay ng quota o retry: {{count}}. Babalik sila sa pila ngayon, nang hindi hinihintay ang reset. Nananatili ang limitasyong isang run bawat agent.",
+      "cancel": "Kanselahin",
+      "confirm": "I-release",
+      "successTitle": "Na-release ang retry",
+      "errorTitle": "Hindi ma-release ang retry",
+      "result": {
+        "promoted": "Bumalik sa pila: {{count}}",
+        "waiting": "Naghihintay ng paglilinis: {{count}}",
+        "gateSuppressed": "Naharang ng panuntunan: {{count}}",
+        "alreadyPromoted": "Na-release na: {{count}}"
+      }
+    }
   }
 }

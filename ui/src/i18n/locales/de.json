@@ -5,5 +5,23 @@
       "description": "Beginnen Sie, indem Sie ein Unternehmen erstellen.",
       "newCompany": "Neues Unternehmen"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Wiederholung jetzt freigeben ({{count}})",
+      "inactiveHint": "Agent pausiert oder inaktiv: Die Freigabe setzt den Agenten nicht fort",
+      "dialogTitle": "Wiederholung jetzt freigeben?",
+      "dialogDescription": "Läufe von {{agent}}, die auf Kontingent oder Wiederholung warten: {{count}}. Sie kehren jetzt in die Warteschlange zurück, ohne auf das Zurücksetzen zu warten. Das Limit von einem Lauf pro Agent gilt weiterhin.",
+      "cancel": "Abbrechen",
+      "confirm": "Freigeben",
+      "successTitle": "Wiederholung freigegeben",
+      "errorTitle": "Wiederholung konnte nicht freigegeben werden",
+      "result": {
+        "promoted": "Wieder in der Warteschlange: {{count}}",
+        "waiting": "Warten auf Bereinigung: {{count}}",
+        "gateSuppressed": "Durch Regel blockiert: {{count}}",
+        "alreadyPromoted": "Bereits freigegeben: {{count}}"
+      }
+    }
   }
 }
