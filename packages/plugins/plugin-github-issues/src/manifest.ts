@@ -77,9 +77,9 @@ const manifest: PaperclipPluginManifestV1 = {
       authMode: {
         type: "string",
         title: "Authentication",
-        enum: ["token", "connection"],
+        enum: ["token", "connection", "app"],
         default: "token",
-        description: "token uses a GitHub token stored as a company secret. connection uses the company's GitHub app connection; Paperclip refreshes its token.",
+        description: "token uses a GitHub token stored as a company secret. connection uses the company's GitHub OAuth connection; Paperclip refreshes its token. app signs in as a GitHub App installed on the organization: the plugin creates and renews the installation token itself, with the App's own rate limit.",
         "x-paperclip-section": "connection",
       },
       token: {
@@ -107,6 +107,29 @@ const manifest: PaperclipPluginManifestV1 = {
         "x-paperclip-section": "connection",
         "x-paperclip-show-when": { field: "authMode", equals: "connection" },
         "x-paperclip-secret-match": "github",
+      },
+      appId: {
+        type: "string",
+        title: "GitHub App ID",
+        description: "Numeric App ID shown on the App's settings page (About > App ID).",
+        "x-paperclip-section": "connection",
+        "x-paperclip-show-when": { field: "authMode", equals: "app" },
+      },
+      appPrivateKey: {
+        type: "string",
+        format: "secret-ref",
+        title: "GitHub App private key",
+        description: "Company secret holding the App's private key (.pem). Used only to sign short-lived App tokens.",
+        "x-paperclip-section": "connection",
+        "x-paperclip-show-when": { field: "authMode", equals: "app" },
+        "x-paperclip-secret-match": "github",
+      },
+      appInstallationId: {
+        type: "string",
+        title: "Installation ID (optional)",
+        description: "Leave empty to find the App's installation on the organization automatically.",
+        "x-paperclip-section": "connection",
+        "x-paperclip-show-when": { field: "authMode", equals: "app" },
       },
       owner: { type: "string", title: "Organization or user", description: "Example: ControleOnline", "x-paperclip-section": "connection" },
       webhookSecret: {
