@@ -645,24 +645,25 @@ export class SyncEngine {
     const gate = exclusiveAgent ? findAgentByName(agents, exclusiveAgent) : null;
     const exclusiveBusy = gate && !this.agentDown(gate) && (await this.liveOpen(gate.id, 1)).length > 0;
     const ordered = [...agents].sort((a, b) => this.stageRank(a.id, agents) - this.stageRank(b.id, agents) || a.name.localeCompare(b.name));
-    const linksByIssue = new Map<string, TaskLink>();
-    for (const link of await this.links.list()) {
-      if (link.status !== "unlinked" && link.status !== "paused") linksByIssue.set(link.issueId, link);
-    }
     for (const agent of ordered) {
       if (this.agentDown(agent) || agent.status === "running") continue;
       if (exclusiveBusy && gate && agent.id !== gate.id) continue;
       const open = await this.liveOpen(agent.id, 10);
       if (open.some((i) => i.status === "in_progress")) continue;
       const todo = open
-        .filter((i) => i.status === "todo" && linksByIssue.has(i.id))
-        .filter((i) => !["backlog", "blocked", "in review"].includes(normalizeName(linksByIssue.get(i.id)!.baseSnapshot.stateName ?? "")))
+        .filter((i) => i.status === "todo")
         .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
-      const next = todo[0];
-      if (!next) continue;
-      const link = linksByIssue.get(next.id)!;
-      await this.wake(link, next, `github_dispatch_poll:${new Date(next.updatedAt).toISOString()}`);
-      await this.links.save(link);
+      for (const next of todo) {
+        // Direct lookup per task: listing every link is paginated by the host
+        // and silently dropped older queues from dispatch (#280).
+        const link = await this.links.getByIssue(next.id);
+        if (!link) continue;
+        if (["backlog", "blocked", "in review"].includes(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
+        this.deps.ctx.logger.info("github dispatch wake", { companyId: this.deps.companyId, agent: agent.name, externalKey: link.externalKey, issue: next.identifier ?? next.id });
+        await this.wake(link, next, `github_dispatch_poll:${new Date(next.updatedAt).toISOString()}`);
+        await this.links.save(link);
+        break;
+      }
     }
   }
 

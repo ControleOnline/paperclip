@@ -181,6 +181,9 @@ export class OutboundEngine {
       for (const label of mapping.removeLabels) await this.deps.client.removeLabel(link.repository, link.number, label);
       if (mapping.column) {
         const moved = await this.moveColumn(link, mapping);
+        this.deps.ctx.logger.info("github hand-on/hand-off", {
+          externalKey: link.externalKey, status, column: mapping.column, from: link.baseSnapshot.stateName, moved,
+        });
         if (moved) {
           link.expectedExternalState = moved;
           stampHandOn(link, moved);
