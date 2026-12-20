@@ -242,6 +242,14 @@ export class FakeGitHub {
       const issue = [...this.issues.values()].find((i) => i.node_id === body.variables.id);
       return json({ data: { node: issue ? { number: issue.number, repository: { nameWithOwner: issue.repo } } : null } });
     }
+    if (q.includes("items(first: 100")) {
+      const nodes = [...this.columns.entries()].map(([id, column]) => ({
+        id: `item-${id}`,
+        fieldValueByName: { name: column },
+        content: { id },
+      }));
+      return json({ data: { organization: { projectV2: { items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } } });
+    }
     if (q.includes("projectV2(number:")) {
       return json({ data: { organization: { projectV2: { id: "proj-node", field: { id: "field-status", options: this.projectOptions } } } } });
     }

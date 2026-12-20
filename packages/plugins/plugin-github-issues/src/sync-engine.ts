@@ -207,7 +207,12 @@ export class SyncEngine {
     if (!project) return;
     const ids = entries.map((e) => e.raw.node_id).filter((id): id is string => typeof id === "string" && !this.projectCache.has(id));
     if (ids.length === 0) return;
-    const states = await this.deps.client.projectStates(ids, project);
+    // #280: a poll reads the whole board in a few paginated queries instead
+    // of one nodes() batch per 50 open issues, which exhausted the GraphQL
+    // budget and stopped every sync. Small lookups keep the node query.
+    const states = ids.length > 20
+      ? await this.deps.client.projectBoardStates(project)
+      : await this.deps.client.projectStates(ids, project);
     for (const id of ids) {
       const state = states.get(id);
       if (state) this.projectCache.set(id, state);
@@ -450,6 +455,7 @@ export class SyncEngine {
       this.deps.ctx.logger.info("admission deferred", { companyId: this.deps.companyId, deferred: Object.fromEntries([...this.deferred].map(([r, k]) => [r, k])) });
     }
     await this.catchUpStatus(seen);
+    await this.dispatchQueued();
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
     stats.reconciled = await this.reconcile(seen);
@@ -557,30 +563,50 @@ export class SyncEngine {
   }
 
   /**
-   * Why a new task is not admitted now, or null. While the exclusive agent has a
-   * task in progress no other agent receives a new one; an agent with
-   * maxOpenPerAgent open tasks receives no more. A deferred task stays in GitHub
-   * and is tried again on the next poll; running work is never cancelled.
+   * Open work that is actually alive (#280): a todo task, or an in_progress
+   * task with a live execution/checkout. An in_progress task nobody is
+   * running (agent in error, run lost) used to count as a busy stage and
+   * froze admission for every later agent.
+   */
+  private async liveOpen(agentId: string, limit: number): Promise<Issue[]> {
+    const companyId = this.deps.companyId;
+    const todo = await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "todo", limit });
+    if (todo.length >= limit) return todo;
+    const running = (await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "in_progress", limit }))
+      .filter((i) => i.executionRunId || i.checkoutRunId);
+    return [...todo, ...running].slice(0, limit);
+  }
+
+  private agentDown(agent: RoutableAgent | null | undefined): boolean {
+    return !agent || agent.status === "error" || agent.status === "paused" || agent.status === "terminated";
+  }
+
+  /**
+   * Why a new task is not admitted now, or null. While the exclusive agent has
+   * live work no other agent receives a new task; an agent with
+   * maxOpenPerAgent live open tasks receives no more. With stageGate
+   * "pipeline" an earlier stage with live work also holds later stages; with
+   * "priority" stages only order admission and dispatch, so each agent holds
+   * its own task in parallel (#280). A deferred task stays in GitHub and is
+   * tried again on the next poll; running work is never cancelled.
    */
   private async admissionDeferral(task: ExternalTask): Promise<"exclusive_agent_busy" | "agent_queue_full" | "earlier_stage_busy" | null> {
-    const { maxOpenPerAgent, exclusiveAgent, stages } = this.deps.config.admission;
+    const { maxOpenPerAgent, exclusiveAgent, stages, stageGate } = this.deps.config.admission;
     if (!maxOpenPerAgent && !exclusiveAgent && stages.length === 0) return null;
     const agents = await this.agentList();
     const route = resolveRoute(task, this.deps.config, agents);
     if (!route.agentId) return null;
     const companyId = this.deps.companyId;
     const stage = stages.length > 0 ? this.stageRank(route.agentId, agents) : Number.POSITIVE_INFINITY;
-    if (Number.isFinite(stage)) {
+    if (stageGate === "pipeline" && Number.isFinite(stage)) {
       // A candidate of an earlier stage is waiting this poll: it goes first.
       if (this.stageWaiting < stage) return "earlier_stage_busy";
       for (const name of stages.slice(0, stage)) {
         const earlier = findAgentByName(agents, name);
-        if (!earlier || earlier.id === route.agentId) continue;
-        for (const status of ["in_progress", "todo"] as const) {
-          if ((await this.deps.ctx.issues.list({ companyId, assigneeAgentId: earlier.id, status, limit: 1 })).length > 0) {
-            this.stageWaiting = Math.min(this.stageWaiting, stage);
-            return "earlier_stage_busy";
-          }
+        if (!earlier || earlier.id === route.agentId || this.agentDown(earlier)) continue;
+        if ((await this.liveOpen(earlier.id, 1)).length > 0) {
+          this.stageWaiting = Math.min(this.stageWaiting, stage);
+          return "earlier_stage_busy";
         }
       }
     }
@@ -590,22 +616,54 @@ export class SyncEngine {
   }
 
   private async agentDeferral(agentId: string, agents: RoutableAgent[], companyId: string, maxOpenPerAgent: number | null, exclusiveAgent: string | null): Promise<"exclusive_agent_busy" | "agent_queue_full" | null> {
-    const route = { agentId };
+    void companyId;
     if (exclusiveAgent) {
       const gate = findAgentByName(agents, exclusiveAgent);
-      if (gate && gate.id !== route.agentId) {
-        const busy = await this.deps.ctx.issues.list({ companyId, assigneeAgentId: gate.id, status: "in_progress", limit: 1 });
-        if (busy.length > 0) return "exclusive_agent_busy";
+      if (gate && gate.id !== agentId && !this.agentDown(gate)) {
+        const running = (await this.deps.ctx.issues.list({ companyId: this.deps.companyId, assigneeAgentId: gate.id, status: "in_progress", limit: 5 }))
+          .some((i) => i.executionRunId || i.checkoutRunId);
+        if (running) return "exclusive_agent_busy";
       }
     }
-    if (maxOpenPerAgent) {
-      let open = 0;
-      for (const status of ["in_progress", "todo"] as const) {
-        open += (await this.deps.ctx.issues.list({ companyId, assigneeAgentId: route.agentId, status, limit: maxOpenPerAgent })).length;
-        if (open >= maxOpenPerAgent) return "agent_queue_full";
-      }
+    if (maxOpenPerAgent && (await this.liveOpen(agentId, maxOpenPerAgent)).length >= maxOpenPerAgent) {
+      return "agent_queue_full";
     }
     return null;
+  }
+
+  /**
+   * Dispatch (#280): wake idle agents that already hold a todo task, in stage
+   * order, so an admitted queue moves without waiting for a GitHub change or
+   * a manual wake. One task per agent; while the exclusive agent has live
+   * work only it is woken. Human columns (Backlog/Blocked/In Review) are
+   * never dispatched.
+   */
+  private async dispatchQueued(): Promise<void> {
+    if (!this.deps.config.admission.dispatchOnPoll || this.deps.config.runMode !== "symphony_compatible") return;
+    const agents = await this.agentList();
+    const { exclusiveAgent } = this.deps.config.admission;
+    const gate = exclusiveAgent ? findAgentByName(agents, exclusiveAgent) : null;
+    const exclusiveBusy = gate && !this.agentDown(gate) && (await this.liveOpen(gate.id, 1)).length > 0;
+    const ordered = [...agents].sort((a, b) => this.stageRank(a.id, agents) - this.stageRank(b.id, agents) || a.name.localeCompare(b.name));
+    const linksByIssue = new Map<string, TaskLink>();
+    for (const link of await this.links.list()) {
+      if (link.status !== "unlinked" && link.status !== "paused") linksByIssue.set(link.issueId, link);
+    }
+    for (const agent of ordered) {
+      if (this.agentDown(agent) || agent.status === "running") continue;
+      if (exclusiveBusy && gate && agent.id !== gate.id) continue;
+      const open = await this.liveOpen(agent.id, 10);
+      if (open.some((i) => i.status === "in_progress")) continue;
+      const todo = open
+        .filter((i) => i.status === "todo" && linksByIssue.has(i.id))
+        .filter((i) => !["backlog", "blocked", "in review"].includes(normalizeName(linksByIssue.get(i.id)!.baseSnapshot.stateName ?? "")))
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+      const next = todo[0];
+      if (!next) continue;
+      const link = linksByIssue.get(next.id)!;
+      await this.wake(link, next, `github_dispatch_poll:${new Date(next.updatedAt).toISOString()}`);
+      await this.links.save(link);
+    }
   }
 
   async applyHint(hint: WebhookHint): Promise<ApplyOutcome> {
