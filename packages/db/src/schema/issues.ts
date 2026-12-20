@@ -221,6 +221,17 @@ export const issues = pgTable(
     // greeting, description suppression), so at most one issue per company may ever
     // carry it — concurrent creates race on the pre-insert count check and this
     // index is what atomically rejects the loser.
+    // #278: one task per external issue. Plugin imports carry a deterministic
+    // origin (plugin:<provider>:<kind> + external id); this index makes the
+    // check-then-create import atomic, so concurrent syncs/reopens can never
+    // create a second task for the same external issue. Reopening reuses it.
+    pluginOriginIdx: uniqueIndex("issues_plugin_origin_uq")
+      .on(table.companyId, table.originKind, table.originId)
+      .where(
+        sql`${table.originKind} like plugin:%
+          and ${table.originId} is not null
+          and ${table.hiddenAt} is null`,
+      ),
     onboardingFirstTaskIdx: uniqueIndex("issues_onboarding_first_task_uq")
       .on(table.companyId)
       .where(sql`${table.originKind} = 'onboarding_first_task'`),

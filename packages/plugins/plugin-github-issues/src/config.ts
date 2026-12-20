@@ -371,7 +371,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     reviewerAgent: optStr(routingRaw.reviewerAgent),
     syncMode: pick(input.syncMode, SYNC_MODES, "import_only"),
     runMode: pick(input.runMode, RUN_MODES, "symphony_compatible"),
-    reopenPolicy: pick(input.reopenPolicy, ["reopen", "follow_up"] as const, "reopen"),
+    reopenPolicy: pick(input.reopenPolicy, ["reopen"] as const, "reopen"), // legacy follow_up coerces to reopen (#278)
     wakeOnExternalComment: bool(input.wakeOnExternalComment, true),
     reopenOnExternalComment: bool(input.reopenOnExternalComment, true),
     humanWorkStatuses: input.humanWorkStatuses === undefined ? ["working"] : strings(input.humanWorkStatuses).map(normalizeName),

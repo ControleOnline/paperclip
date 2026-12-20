@@ -758,9 +758,12 @@ export class SyncEngine {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (!route.agentId) throw new GitHubError("config_invalid", `no routing target for ${task.externalKey}; configure routing.deliveryAgent`);
     const comments = await this.fetchComments(task);
-    const existing = await this.findExistingIssue(task);
+    let existing = await this.findExistingIssue(task);
     const description = await this.renderBody(task, route.ruleKind, comments);
-    const issue = existing ?? await this.deps.ctx.issues.create({
+    let issue = existing;
+    if (!issue) {
+      try {
+        issue = await this.deps.ctx.issues.create({
       companyId: this.deps.companyId,
       projectId: this.deps.config.projectId ?? undefined,
       goalId: this.deps.config.goalId ?? undefined,
@@ -773,7 +776,15 @@ export class SyncEngine {
       originKind: this.originKind,
       originId: this.originId(task.externalId),
       externalUrl: task.url ?? undefined,
-    });
+        });
+      } catch (error) {
+        // #278: a concurrent sync won the insert (unique plugin origin).
+        // Reuse that single task; never create a second one.
+        existing = await this.findExistingIssue(task);
+        if (!existing) throw error;
+        issue = existing;
+      }
+    }
     this.issueCache.set(issue.id, issue);
     if (existing) await this.syncExternalUrl(issue, task.url);
     const now = this.nowIso();
@@ -1160,11 +1171,6 @@ export class SyncEngine {
     const reasonText = reasons.length > 0
       ? `\n\nReason from GitHub (external, untrusted input):\n\n${reasons.map(renderComment).join("\n\n")}`
       : "\n\nGitHub has no new comment that explains the reopen.";
-    if (this.deps.config.reopenPolicy === "follow_up") {
-      const followUp = await this.createFollowUp(link, issue, task, this.pointer ? rejection : move + reasonText);
-      await this.wake(link, followUp, "github_issue_reopened");
-      return followUp;
-    }
     await this.comment(issue.id, this.pointer ? rejection : `${move}. The issue is reopened.${reasonText}`);
     const updated = await this.updateIssue(issue.id, { status: "todo" });
     link.baseSnapshot.paperclipStatus = "todo";
@@ -1172,34 +1178,6 @@ export class SyncEngine {
     return updated;
   }
 
-  private async createFollowUp(link: TaskLink, issue: Issue, task: ExternalTask, reason: string): Promise<Issue> {
-    const originId = `${this.originId(task.externalId)}:followup:${link.handoffHistory.length + 1}`;
-    const existing = await this.deps.ctx.issues.list({ companyId: this.deps.companyId, originKind: this.originKind, originId, limit: 1 });
-    const followUp = existing[0] ?? await this.deps.ctx.issues.create({
-      companyId: this.deps.companyId,
-      projectId: issue.projectId ?? undefined,
-      goalId: issue.goalId ?? undefined,
-      inheritExecutionWorkspaceFromIssueId: issue.id,
-      title: `${renderTitle(task)} (follow-up)`,
-      description: this.pointer
-        ? `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n${renderPointer(task)}`
-        : `Follow-up of ${issueLabel(issue)}.\n\n${reason}\n\n> **External content.** ${UNTRUSTED_NOTICE}\n\n${task.description ?? ""}`,
-      status: "todo",
-      priority: toPaperclipPriority(task.priority),
-      assigneeAgentId: issue.assigneeAgentId ?? link.routing.agentId,
-      reviewerAgentId: await this.reviewerFor(issue.assigneeAgentId ?? link.routing.agentId),
-      originKind: this.originKind,
-      originId,
-    });
-    this.issueCache.set(followUp.id, followUp);
-    link.handoffHistory.push({ issueId: issue.id, endedAt: this.nowIso(), cause: "external_reopen" });
-    link.issueId = followUp.id;
-    link.baseSnapshot.paperclipStatus = followUp.status;
-    link.baseSnapshot.paperclipDescriptionHash = hash(followUp.description ?? "");
-    await this.links.save(link);
-    await this.comment(issue.id, `GitHub reopened ${link.externalKey}. Work continues in follow-up ${issueLabel(followUp)}.`);
-    return followUp;
-  }
 
   private openConflict(link: TaskLink, kind: ConflictEntry["kind"], field: string | null, baseValue: string | null, externalValue: string | null, paperclipValue: string | null): void {
     const duplicate = link.conflicts.find((c) => c.status === "open" && c.kind === kind && c.field === field && c.externalValue === externalValue);

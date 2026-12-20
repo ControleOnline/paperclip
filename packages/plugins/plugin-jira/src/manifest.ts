@@ -133,9 +133,9 @@ const manifest: PaperclipPluginManifestV1 = {
       reopenPolicy: {
         type: "string",
         title: "Reopen policy",
-        enum: ["reopen", "follow_up"],
+        enum: ["reopen"],
         default: "reopen",
-        description: "reopen moves the same task back to work. follow_up opens a new task linked to it.",
+        description: "Reopening always moves the same task back to work. A new task is never created for an issue that already has one.",
         "x-paperclip-section": "import",
       },
       reopenOnExternalComment: {

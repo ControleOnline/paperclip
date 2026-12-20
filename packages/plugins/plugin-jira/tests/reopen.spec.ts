@@ -62,23 +62,23 @@ describe("external state transitions (full body)", () => {
     expect((await env.issues())[0]!.status).toBe("todo");
   });
 
-  it("creates a follow-up and retargets the link under the follow_up policy", async () => {
+  it("reopens the same task under a legacy follow_up config, never a second one (#278)", async () => {
     const { env, issue } = await handedOff({ reopenPolicy: "follow_up" });
     await env.updateIssue(issue.id, { status: "done" });
     env.fake.addComment("10001", tester, doc(para("Voltou: erro no cálculo do ICMS.")));
     env.fake.setStatus("10001", STATUSES.review);
     await env.sync();
     await env.sync();
+    await env.sync();
     const all = await env.issues();
-    expect(all).toHaveLength(2);
-    const followUp = all.find((i) => i.id !== issue.id)!;
-    expect(followUp.title).toContain("(follow-up)");
-    expect(followUp.description).toContain("Voltou: erro no cálculo do ICMS.");
-    expect(followUp.assigneeAgentId).toBe("agent-dev");
-    const link = await env.harness.getData<{ issueId: string; handoffHistory: Array<{ issueId: string }> }>("issue-link", { companyId: COMPANY, issueId: followUp.id });
-    expect(link.issueId).toBe(followUp.id);
-    expect(link.handoffHistory.map((h) => h.issueId)).toEqual([issue.id]);
-    expect((await env.issues()).find((i) => i.id === issue.id)!.status).toBe("done");
+    expect(all).toHaveLength(1);
+    expect(all[0]!.id).toBe(issue.id);
+    expect(all[0]!.status).toBe("todo");
+    expect(all[0]!.assigneeAgentId).toBe("agent-dev");
+    const notes = (await env.comments(issue.id)).map((c) => c.body);
+    expect(notes.some((b) => b.includes("Voltou: erro no cálculo do ICMS."))).toBe(true);
+    const link = await env.harness.getData<{ issueId: string }>("issue-link", { companyId: COMPANY, issueId: issue.id });
+    expect(link.issueId).toBe(issue.id);
   });
 
   it("does not reopen outside symphony_compatible run mode", async () => {

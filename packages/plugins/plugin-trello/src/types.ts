@@ -2,7 +2,7 @@ export const PROVIDER_KEY = "trello";
 
 export type SyncMode = "import_only" | "bidirectional";
 
-export type ReopenPolicy = "reopen" | "follow_up";
+export type ReopenPolicy = "reopen"; // #278: one task per external issue; reopening always reopens the same task
 /** pointer: the issue only points at the Trello card. full: it copies the description and comments. */
 export type ImportBody = "pointer" | "full";
 
