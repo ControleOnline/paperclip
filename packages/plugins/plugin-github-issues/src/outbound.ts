@@ -1,5 +1,5 @@
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
-import { normalizeName, outboundAllowed, type GitHubConnectorConfig } from "./config.js";
+import { normalizeName, outboundAllowed, type GitHubConnectorConfig, type TransitionMappingEntry } from "./config.js";
 import type { GitHubClient, ProjectMeta } from "./github-client.js";
 import { stampHandOn } from "./human-ownership.js";
 import { syncMarker } from "./task-packet.js";
@@ -81,24 +81,34 @@ export class OutboundEngine {
     await this.postComment(link, `backlink:${issue.id}`, `Tracked in Paperclip as [${issueLabel(issue)}](${url}).`, issue);
   }
 
+  /** Human columns: no transition ever moves an issue out of them (#280). */
+  private static readonly HUMAN_COLUMNS = new Set(["backlog", "blocked"]);
+
   /** True when moveColumn left the issue alone on purpose (not a failure). */
-  private forwardOnlySkip(link: TaskLink, column: string): boolean {
+  private moveSkip(link: TaskLink, mapping: TransitionMappingEntry): boolean {
+    if (!mapping.column) return true;
+    const current = normalizeName(link.baseSnapshot.stateName ?? "");
+    if (OutboundEngine.HUMAN_COLUMNS.has(current)) return true;
+    // #280: a hand-on/hand-off names the columns it may start from, so a
+    // worker picking the task up again moves it back to Working from Deploy
+    // HLG/Deploy, while In Review (human approval) stays untouched.
+    if (mapping.fromColumns) return !mapping.fromColumns.some((c) => normalizeName(c) === current);
+    // #171: without fromColumns a transition only moves forward along the
+    // configured columns; a later or unnamed column stays where it is.
     const order = (this.deps.config.project?.columns ?? []).map((c) => normalizeName(c));
-    const target = order.indexOf(normalizeName(column));
-    const current = order.indexOf(normalizeName(link.baseSnapshot.stateName ?? ""));
-    return order.length > 0 && target >= 0 && (current < 0 || current >= target);
+    const target = order.indexOf(normalizeName(mapping.column));
+    const at = order.indexOf(current);
+    return order.length > 0 && target >= 0 && (at < 0 || at >= target);
   }
 
-  private async moveColumn(link: TaskLink, column: string): Promise<string | null> {
+  private async moveColumn(link: TaskLink, mapping: TransitionMappingEntry): Promise<string | null> {
+    const column = mapping.column!;
     const project = this.deps.config.project;
     if (!project) {
       this.deps.health.warnings.push(`transition column "${column}" needs project config`);
       return null;
     }
-    // #171: a status transition only moves the issue forward along the
-    // configured columns. An issue in a later column (Deploy), or in one the
-    // list does not name (Backlog, Blocked, In Review), stays where it is.
-    if (this.forwardOnlySkip(link, column)) return null;
+    if (this.moveSkip(link, mapping)) return null;
     this.projectMeta ??= await this.deps.client.projectMeta(project);
     const option = this.projectMeta.options.find((o) => normalizeName(o.name) === normalizeName(column));
     if (!option) {
@@ -145,18 +155,37 @@ export class OutboundEngine {
     const effect = `status:${status}:${new Date(issue.updatedAt).toISOString()}`;
     if (link.outboundKeys.includes(`${link.id}:${effect}`)) return result;
     const mapping = wb.transitions.find((t) => t.paperclipStatus === status);
+    if (mapping && (mapping.onlyAgents.length > 0 || mapping.excludeAgents.length > 0)) {
+      // #280: hand-on is for workers, hand-off to In Review/Done is DevOps.
+      const agent = issue.assigneeAgentId
+        ? await this.deps.ctx.agents.get(issue.assigneeAgentId, this.deps.companyId).catch(() => null)
+        : null;
+      const names = [issue.assigneeAgentId ?? "", agent?.name ?? "", agent?.urlKey ?? ""].map(normalizeName);
+      const matches = (list: string[]) => list.some((n) => names.includes(normalizeName(n)));
+      if ((mapping.onlyAgents.length > 0 && !matches(mapping.onlyAgents)) || matches(mapping.excludeAgents)) {
+        link.outboundKeys.push(`${link.id}:${effect}`);
+        return result;
+      }
+    }
+    if (mapping && mapping.requireLabels.length > 0) {
+      // Hand-off only with the delivery gates on the issue (#280): labels and
+      // column move together, or neither does.
+      const raw = await this.deps.client.getIssue(link.repository, link.number).catch(() => null);
+      const labels = new Set((raw?.labels ?? []).map((l) => normalizeName(typeof l === "string" ? l : l.name ?? "")));
+      if (!mapping.requireLabels.every((l) => labels.has(l))) return result;
+    }
     const closureBlocked = status === "done" && !wb.allowPaperclipClosure;
     let note: string | null = null;
     if (wb.projectStatus && mapping) {
       if (mapping.addLabels.length > 0) await this.deps.client.addLabels(link.repository, link.number, mapping.addLabels);
       for (const label of mapping.removeLabels) await this.deps.client.removeLabel(link.repository, link.number, label);
       if (mapping.column) {
-        const moved = await this.moveColumn(link, mapping.column);
+        const moved = await this.moveColumn(link, mapping);
         if (moved) {
           link.expectedExternalState = moved;
           stampHandOn(link, moved);
           result.transitioned = moved;
-        } else if (!this.forwardOnlySkip(link, mapping.column)) {
+        } else if (!this.moveSkip(link, mapping)) {
           note = `The configured project column "${mapping.column}" could not be set.`;
         }
       }
