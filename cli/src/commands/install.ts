@@ -246,6 +246,7 @@ export async function installNpmPayload(
   fs.chmodSync(paths.cliRoot, 0o700);
   fs.chmodSync(paths.installsRoot, 0o700);
   fs.chmodSync(sourceRoot, 0o700);
+  assertFreeDiskSpace(sourceRoot);
   const stagingPath = path.join(sourceRoot, `.${version}.tmp-${process.pid}-${Date.now()}`);
   const npmUserConfigPath = path.join(sourceRoot, `.npmrc-${process.pid}-${Date.now()}`);
   fs.rmSync(stagingPath, { recursive: true, force: true });
@@ -282,6 +283,80 @@ export async function installNpmPayload(
   }
 }
 
+/** A payload takes ~3.5 GB on disk; the download/extract or source build needs headroom on top. */
+const DEFAULT_UPDATE_MIN_FREE_GB = 6;
+const RETAINED_BUILD_LOGS = 5;
+
+/**
+ * Refuse to start downloading or building a payload when the payload root does
+ * not have enough free space: a half-written payload on a full disk takes the
+ * whole host down. PAPERCLIP_UPDATE_MIN_FREE_GB overrides the threshold (0 disables it).
+ */
+export function assertFreeDiskSpace(
+  directory: string,
+  env: NodeJS.ProcessEnv = process.env,
+  statfs: (target: string) => { bavail: number | bigint; bsize: number | bigint } = fs.statfsSync,
+): void {
+  const configured = Number.parseFloat(env.PAPERCLIP_UPDATE_MIN_FREE_GB ?? "");
+  const minGb = Number.isFinite(configured) && configured >= 0 ? configured : DEFAULT_UPDATE_MIN_FREE_GB;
+  if (minGb === 0) return;
+  const stats = statfs(directory);
+  const freeBytes = Number(stats.bavail) * Number(stats.bsize);
+  const requiredBytes = minGb * 1024 ** 3;
+  if (freeBytes < requiredBytes) {
+    throw new Error(`Not enough free disk space for the update: ${(freeBytes / 1024 ** 3).toFixed(1)} GB free at ${directory}, at least ${minGb} GB required (a payload takes several GB). Free disk space or set PAPERCLIP_UPDATE_MIN_FREE_GB.`);
+  }
+}
+
+function hasExecutableOnPath(name: string, env: NodeJS.ProcessEnv): boolean {
+  return (env.PATH ?? "").split(path.delimiter).filter(Boolean).some((entry) => {
+    try {
+      fs.accessSync(path.join(entry, name), fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * The runner package compiles its Rust daemon with cargo unless release
+ * artifacts are staged. A production host normally has no Rust toolchain, so
+ * fail up front with an actionable message instead of after a long pnpm install.
+ */
+export function assertSourceBuildToolchain(checkoutPath: string, env: NodeJS.ProcessEnv, identifier: string): void {
+  const needsCargo = fs.existsSync(path.join(checkoutPath, "packages", "paperclip-runner", "runner", "Cargo.toml"));
+  if (!needsCargo || env.PAPERCLIP_RELEASE_RUNNER_ARTIFACTS_DIR?.trim() || hasExecutableOnPath("cargo", env)) return;
+  throw new Error(`No prebuilt payload is published for ${identifier} yet, and building it from source needs the Rust toolchain (cargo), which this host does not have. Wait for the fork's payload workflow to publish payload-${identifier} and retry, or install cargo.`);
+}
+
+/** Keeps every command and its full output of a source build, so a failed update can be diagnosed. */
+function createBuildLog(paths: ReturnType<typeof resolveInstallStorePaths>, identifier: string) {
+  const logsDir = path.join(paths.cliRoot, "logs");
+  fs.mkdirSync(logsDir, { recursive: true, mode: 0o700 });
+  const logPath = path.join(logsDir, `git-build-${identifier}-${Date.now()}.log`);
+  fs.writeFileSync(logPath, "", { mode: 0o600 });
+  const builds = fs.readdirSync(logsDir).filter((entry) => entry.startsWith("git-build-") && entry.endsWith(".log")).sort((a, b) => fs.statSync(path.join(logsDir, b)).mtimeMs - fs.statSync(path.join(logsDir, a)).mtimeMs);
+  for (const stale of builds.slice(RETAINED_BUILD_LOGS)) fs.rmSync(path.join(logsDir, stale), { force: true });
+  const append = (text: string) => fs.appendFileSync(logPath, text.endsWith("\n") ? text : `${text}\n`);
+  const wrap = (runCommand: CommandRunner): CommandRunner => async (file, args, options) => {
+    append(`$ ${file} ${args.join(" ")}`);
+    try {
+      const result = await runCommand(file, args, options);
+      if (result.stdout) append(result.stdout);
+      if (result.stderr) append(result.stderr);
+      return result;
+    } catch (error) {
+      const failure = error as Error & { stdout?: string; stderr?: string };
+      if (failure.stdout) append(failure.stdout);
+      if (failure.stderr) append(failure.stderr);
+      append(`! ${failure.message ?? String(error)}`);
+      throw error;
+    }
+  };
+  return { logPath, wrap };
+}
+
 function gitBuildEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const env = { ...process.env, ...extra };
   // Source builds need devDependencies (esbuild, typescript); ambient NODE_ENV=production
@@ -307,6 +382,7 @@ export async function installGitPayload(repo: string, sha: string, runCommand: C
   fs.chmodSync(paths.cliRoot, 0o700);
   fs.chmodSync(paths.installsRoot, 0o700);
   fs.chmodSync(sourceRoot, 0o700);
+  assertFreeDiskSpace(sourceRoot);
   const stagingRoot = path.join(sourceRoot, `.${identifier}.tmp-${process.pid}-${Date.now()}`);
   const checkoutPath = path.join(stagingRoot, "source");
   const archivePath = path.join(stagingRoot, "source.tar.gz");
@@ -322,14 +398,17 @@ export async function installGitPayload(repo: string, sha: string, runCommand: C
   fs.mkdirSync(pnpmShimDir, { recursive: true, mode: 0o700 });
   const buildEnv = (extra: NodeJS.ProcessEnv = {}) =>
     gitBuildEnv({ PATH: [pnpmShimDir, process.env.PATH].filter(Boolean).join(path.delimiter), ...extra });
+  const buildLog = createBuildLog(paths, identifier);
+  const run = buildLog.wrap(runCommand);
   try {
-    await runGitHubCurl(["--fail", "--silent", "--show-error", "--location", "--output", archivePath, `https://codeload.github.com/${repo}/tar.gz/${sha}`], runCommand, { maxBuffer: 4 * 1024 * 1024 });
-    await runCommand("tar", ["-xzf", archivePath, "--strip-components=1", "-C", checkoutPath], { maxBuffer: 4 * 1024 * 1024 });
-    await runCommand("corepack", ["enable", "pnpm", "--install-directory", pnpmShimDir], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 4 * 1024 * 1024 });
-    await runCommand("corepack", ["pnpm", "install", "--frozen-lockfile"], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 32 * 1024 * 1024 });
-    await runCommand("bash", ["scripts/build-npm.sh", "--skip-checks", "--skip-typecheck"], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 32 * 1024 * 1024 });
+    await runGitHubCurl(["--fail", "--silent", "--show-error", "--location", "--output", archivePath, `https://codeload.github.com/${repo}/tar.gz/${sha}`], run, { maxBuffer: 4 * 1024 * 1024 });
+    await run("tar", ["-xzf", archivePath, "--strip-components=1", "-C", checkoutPath], { maxBuffer: 4 * 1024 * 1024 });
+    assertSourceBuildToolchain(checkoutPath, buildEnv(), identifier);
+    await run("corepack", ["enable", "pnpm", "--install-directory", pnpmShimDir], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 4 * 1024 * 1024 });
+    await run("corepack", ["pnpm", "install", "--frozen-lockfile"], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 32 * 1024 * 1024 });
+    await run("bash", ["scripts/build-npm.sh", "--skip-checks", "--skip-typecheck"], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 32 * 1024 * 1024 });
     // One package at a time: parallel tsc builds exhaust memory on small (2 GB) hosts and the build dies silently.
-    await runCommand("corepack", ["pnpm", "-r", "--workspace-concurrency=1", "--filter", "@paperclipai/server...", "--if-present", "run", "build"], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 32 * 1024 * 1024 });
+    await run("corepack", ["pnpm", "-r", "--workspace-concurrency=1", "--filter", "@paperclipai/server...", "--if-present", "run", "build"], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 32 * 1024 * 1024 });
     const metadata = JSON.parse(fs.readFileSync(path.join(checkoutPath, "cli", "package.json"), "utf8")) as { version: string };
     const workspacePackages = resolveGitInstallWorkspacePackages(checkoutPath);
     for (const [index, workspacePackage] of workspacePackages.entries()) {
@@ -338,23 +417,27 @@ export async function installGitPayload(repo: string, sha: string, runCommand: C
       const bundledDependencies = packageJson.bundleDependencies ?? packageJson.bundledDependencies ?? [];
       if (bundledDependencies.length > 0) {
         const stagedPackage = path.join(stagingRoot, `workspace-package-${index}`);
-        await runCommand(process.execPath, [path.join(checkoutPath, "scripts", "prepare-bundled-package.mjs"), packageDir, stagedPackage], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 32 * 1024 * 1024 });
-        await runCommand("npm", ["pack", stagedPackage, "--pack-destination", stagingRoot], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 16 * 1024 * 1024 });
+        await run(process.execPath, [path.join(checkoutPath, "scripts", "prepare-bundled-package.mjs"), packageDir, stagedPackage], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 32 * 1024 * 1024 });
+        await run("npm", ["pack", stagedPackage, "--pack-destination", stagingRoot], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 16 * 1024 * 1024 });
       } else {
-        await runCommand("corepack", ["pnpm", "--dir", workspacePackage.dir, "pack", "--pack-destination", stagingRoot], { cwd: checkoutPath, env: buildEnv({ PAPERCLIP_RELEASE_REUSE_UI_DIST: "1" }), maxBuffer: 32 * 1024 * 1024 });
+        await run("corepack", ["pnpm", "--dir", workspacePackage.dir, "pack", "--pack-destination", stagingRoot], { cwd: checkoutPath, env: buildEnv({ PAPERCLIP_RELEASE_REUSE_UI_DIST: "1" }), maxBuffer: 32 * 1024 * 1024 });
       }
     }
-    await runCommand("npm", ["pack", "--pack-destination", stagingRoot], { cwd: path.join(checkoutPath, "cli"), env: buildEnv(), maxBuffer: 16 * 1024 * 1024 });
+    await run("npm", ["pack", "--pack-destination", stagingRoot], { cwd: path.join(checkoutPath, "cli"), env: buildEnv(), maxBuffer: 16 * 1024 * 1024 });
     const tarballs = fs.readdirSync(stagingRoot).filter((entry) => entry.endsWith(".tgz"));
     const cliTarball = tarballs.find((entry) => entry === `paperclipai-${metadata.version}.tgz`);
     const workspaceTarballs = tarballs.filter((entry) => entry !== cliTarball);
     if (!cliTarball || workspaceTarballs.length !== workspacePackages.length) {
       throw new Error(`Git install packaging produced ${workspaceTarballs.length} workspace tarballs; expected ${workspacePackages.length}.`);
     }
-    await runCommand("npm", ["install", "--prefix", stagedPayload, path.join(stagingRoot, cliTarball), ...workspaceTarballs.map((entry) => path.join(stagingRoot, entry)), "--no-audit", "--no-fund"], { cwd: stagingRoot, maxBuffer: 32 * 1024 * 1024 });
+    await run("npm", ["install", "--prefix", stagedPayload, path.join(stagingRoot, cliTarball), ...workspaceTarballs.map((entry) => path.join(stagingRoot, entry)), "--no-audit", "--no-fund"], { cwd: stagingRoot, maxBuffer: 32 * 1024 * 1024 });
     await smokePayload(stagedPayload, metadata.version, runCommand);
     fs.renameSync(stagedPayload, payloadPath);
     return { payloadPath, reused: false, version: metadata.version };
+  } catch (error) {
+    // Point the failed update record at the full build output, not just the stderr tail.
+    if (error instanceof Error) error.message = `${error.message}\nBuild log: ${buildLog.logPath}`;
+    throw error;
   } finally { fs.rmSync(stagingRoot, { recursive: true, force: true }); }
 }
 
