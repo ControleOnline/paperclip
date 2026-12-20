@@ -98,6 +98,39 @@ Saving the settings applies `routing.deliveryAgent` and `routing.reviewerAgent` 
 An issue moves to the delivery agent only while it still has the agent that the default route or the triage fallback gave it. Rule-routed and hand-assigned issues keep their assignee.
 To respect one active issue per agent, the connector wakes at most one moved issue per agent, and only when that agent has no issue in progress.
 
+### Deploy jobs (no agent, no AI)
+
+Two scheduled jobs run recurring deploys mechanically, so no agent routine is needed. Each company turns them on in
+the **Deploy HLG job** and **Deploy PROD job** sections. The host ticks both jobs every 5 minutes (UTC); each company
+runs its own cron `schedule` in its own `timezone`, once per slot (a slot is recorded before it runs, so a failed run
+is not retried by the next tick; it shows as failed in the job history). **Run now** on a job runs it at once.
+
+The Git clone in `repoPath` lives on the Paperclip host and must fetch and push without a prompt.
+
+**`jira-deploy-hlg`** (default `0 12 * * *`, `Aprovado Dev` → `Em Staging`, branch `staging`):
+
+1. Lists the Jira tasks in `sourceStatus` (plus `scopeJql`); a task Jira cannot move to `targetStatus` is skipped.
+2. `git fetch --prune`, then works in a throwaway worktree on `<remote>/<targetBranch>`.
+3. For each task branch (`branchPattern`; `{key}` = `TMS-12`, `{number}` = `12`):
+   - skipped when missing, already merged, or carrying history of `forbiddenBaseBranches` (`dev`, `master`,
+     `release/*`) that is not yet in the target;
+   - `git merge --no-ff` with `Merge branch '<branch>' into <target>`;
+   - a conflict only in `composer.lock` (policy `prefer-target-and-update`) keeps the target's lock and runs
+     `composer update <packages the task changed> --no-install`; any other conflict skips the task.
+4. One `git push <remote> HEAD:<target>` (never forced). Then each merged task gets the comment and the transition.
+
+**`jira-deploy-prod`** (default `0 19 * * *`, `Aprovado Staging` → `Concluído`, branch `master`):
+
+1. Picks the highest branch matching `releasePattern` that is not yet an ancestor of the production branch.
+   None: nothing to do. The job never creates a release.
+2. Refuses a release that does not fast-forward production; otherwise `git push <remote> <release>:<target>`.
+3. Runs `sshCommands` on `sshTarget` in order (`BatchMode`, known host key required), then checks `validateUrl`
+   against `validateStatuses` (default 200/302).
+4. Each task in `sourceStatus` whose branch, or canonical merge, is in the release gets the comment and the transition.
+
+Any git, SSH, or HTTP error aborts the round before Jira is touched; comments and transitions only follow a confirmed
+success.
+
 ## Known limits
 
 - OAuth token freshness: the host refreshes the Jira connection token only when that connection is
