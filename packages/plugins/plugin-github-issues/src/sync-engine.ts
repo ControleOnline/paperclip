@@ -22,7 +22,8 @@ export interface EngineDeps {
   now: () => Date;
 }
 
-export type ApplyOutcome = "created" | "updated" | "linked_existing" | "skipped";
+// "unchanged": a linked issue whose GitHub revision was already synced.
+export type ApplyOutcome = "created" | "updated" | "linked_existing" | "skipped" | "unchanged";
 
 interface RawEntry {
   raw: GitHubRawIssue;
@@ -445,10 +446,17 @@ export class SyncEngine {
     this.deferred.clear();
     this.stageWaiting = Number.POSITIVE_INFINITY;
     const seen = new Set<string>();
+    const passed = new Set<string>();
     for (const entry of entries) {
       seen.add(String(entry.raw.id));
       try {
-        const outcome = await this.applyEntry(entry, true);
+        // A manual (full) sync revisits every linked issue; a scheduled one
+        // only those GitHub changed since the last pass.
+        const outcome = await this.applyEntry(entry, true, full);
+        // An unchanged issue stays eligible for the reconcile window, which
+        // repairs drift on the Paperclip side. It still goes through
+        // catchUpStatus: a checkout changes nothing on GitHub (#280).
+        if (outcome !== "unchanged") passed.add(String(entry.raw.id));
         if (outcome === "created" || outcome === "linked_existing") stats.created += 1;
         if (outcome === "updated") stats.updated += 1;
       } catch (error) {
@@ -465,7 +473,7 @@ export class SyncEngine {
     await this.dispatchQueued();
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
-    stats.reconciled = await this.reconcile(seen);
+    stats.reconciled = await this.reconcile(passed);
     if (stats.errors === 0) {
       // A clean sync clears the error the last failure left behind, as the Jira connector does.
       this.health.lastError = null;
@@ -513,7 +521,9 @@ export class SyncEngine {
           // carries it so the link, external key and URL move to it.
           const entry = { raw, repository: repositoryOf(raw, link.repository) };
           await this.loadProjectStates([entry]);
-          await this.applyEntry(entry, false);
+          // Reconcile always runs the full pass: it repairs drift on the
+          // Paperclip side, which never changes the GitHub revision.
+          await this.applyEntry(entry, false, true);
           const fresh = await this.links.get(link.externalTaskId);
           if (fresh) {
             fresh.lastReconcileAt = this.nowIso();
@@ -529,10 +539,10 @@ export class SyncEngine {
     return count;
   }
 
-  async applyEntry(entry: RawEntry, fromCandidates: boolean): Promise<ApplyOutcome> {
+  async applyEntry(entry: RawEntry, fromCandidates: boolean, force = false): Promise<ApplyOutcome> {
     let task = this.normalize(entry);
     const link = await this.links.get(task.externalId);
-    if (link) return this.updateLinked(link, task);
+    if (link) return this.updateLinked(link, task, force);
     // Only a status that opens a task creates one, or a label rule (#131).
     if (!fromCandidates || !this.isCandidate(task)) return "skipped";
     if (task.state.category !== "active" && !(await this.labelOpens(task))) return "skipped";
@@ -688,7 +698,7 @@ export class SyncEngine {
     if (raw.node_id) this.projectCache.delete(raw.node_id);
     await this.loadProjectStates([entry]);
     this.stageWaiting = Number.POSITIVE_INFINITY;
-    return this.applyEntry(entry, true);
+    return this.applyEntry(entry, true, true);
   }
 
   private async findExistingIssue(task: ExternalTask): Promise<Issue | null> {
@@ -955,7 +965,13 @@ export class SyncEngine {
     }
   }
 
-  async updateLinked(link: TaskLink, task: ExternalTask): Promise<ApplyOutcome> {
+  async updateLinked(link: TaskLink, task: ExternalTask, force = false): Promise<ApplyOutcome> {
+    // With a project configured every poll lists all open issues (a column
+    // move does not change updated_at). The revision covers both updated_at
+    // and the column, so an issue whose revision is the one last synced has
+    // nothing new: skip it instead of refetching comments and rewriting the
+    // link on every poll (#225).
+    if (!force && link.status === "healthy" && task.revision !== null && link.lastExternalRevision === task.revision) return "unchanged";
     this.passLinks.add(link.id);
     try {
       return await this.updateLinkedPass(link, task);
