@@ -4,6 +4,7 @@ import { ISSUE_SORT_FIELDS, sortIssues, type IssueSort, type IssueSortField } fr
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
 import { topRenderedNavEntryRefs, usePreloadTaskChats } from "../hooks/usePreloadTaskChats";
+import { useIssueListCosts } from "../hooks/useIssueListCosts";
 import { IssueRowDetailsNotice } from "./IssueRowDetailsNotice";
 import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { useIssueHierarchyContext } from "../hooks/useIssueHierarchyContext";
@@ -1144,7 +1145,7 @@ function StreamlinedIssuesList({
 
   const visibleIssueColumnSet = useMemo(() => new Set(visibleIssueColumns), [visibleIssueColumns]);
   const availableIssueColumns = useMemo(
-    () => getAvailableInboxIssueColumns(isolatedWorkspacesEnabled),
+    () => getAvailableInboxIssueColumns(isolatedWorkspacesEnabled, { enableCostColumn: true }),
     [isolatedWorkspacesEnabled],
   );
   const availableIssueColumnSet = useMemo(() => new Set(availableIssueColumns), [availableIssueColumns]);
@@ -1497,6 +1498,21 @@ function StreamlinedIssuesList({
     [flatNavEntries, preloadTaskChats, renderedIssueRowLimit],
   );
   usePreloadTaskChats(selectedCompanyId, preloadTaskRefs, !collectionLoading && !error && preloadTaskRefs.length > 0);
+
+  // Cost column: batch-load totals for the rows the list renders, only while
+  // the column is shown (one request per page of rows, never one per row).
+  const costColumnVisible = visibleTrailingIssueColumns.includes("cost");
+  const renderedIssueIdsKey = useMemo(() => {
+    if (!costColumnVisible || viewState.viewMode !== "list") return "";
+    const ids: string[] = [];
+    for (const entry of flatNavEntries) {
+      if (entry.type !== "issue" || entry.budgetOrdinal > renderedIssueRowLimit) continue;
+      ids.push(entry.issue.id);
+    }
+    return ids.join(",");
+  }, [costColumnVisible, flatNavEntries, renderedIssueRowLimit, viewState.viewMode]);
+  const renderedIssueIds = useMemo(() => (renderedIssueIdsKey ? renderedIssueIdsKey.split(",") : []), [renderedIssueIdsKey]);
+  const issueListCosts = useIssueListCosts(selectedCompanyId, renderedIssueIds, costColumnVisible && !collectionLoading);
 
   const { enrichIssueRow, error: rowDetailsError, retry: retryRowDetails } = useIssueRowDetails(
     selectedCompanyId, rootRef,
@@ -2468,6 +2484,8 @@ function StreamlinedIssuesList({
                               currentUserId={currentUserId}
                               parentIdentifier={parentIssue?.identifier ?? null}
                               parentTitle={parentIssue?.title ?? null}
+                              cost={issueListCosts.costs.get(issue.id)}
+                              costUnavailable={issueListCosts.unavailable}
                               assigneeContent={(
                                 <Popover
                                   open={assigneePickerIssueId === issue.id}
