@@ -91,6 +91,22 @@ Saving the settings applies `routing.deliveryAgent` and `routing.reviewerAgent` 
 An issue moves to the delivery agent only while it still has the agent that the default route or the triage fallback gave it. Rule-routed and hand-assigned issues keep their assignee.
 To respect one active issue per agent, the connector wakes at most one moved issue per agent, and only when that agent has no issue in progress.
 
+## Queue watchdog
+
+After each scheduled sync the connector checks, by rule, whether the queue stalled
+or a task's status differs between Paperclip and GitHub (`watchdog`, section
+"What goes back to GitHub"). The hours are set per instance:
+
+| Field | Default | Alert |
+| --- | --- | --- |
+| `staleTodoHours` | 4 | a `todo` task without assignee for longer than N hours (0 = off) |
+| `idleQueueHours` | 2 | no agent ran for N hours while tasks wait in `todo`, `in_progress`, `blocked` or `in_review` (0 = off) |
+| `statusDrift` | `fix` | a linked task whose status never reached GitHub, whose write-back failed, or whose GitHub issue is closed while the task is open. `fix` writes the missed status (or reads GitHub back) and alerts only what is left; `alert` only alerts; `off` skips the check |
+
+Each kind keeps one alert task assigned to `alertUserId`, so it shows in that board
+member's inbox. It is reopened while the condition lasts and marked done when it
+clears. Without `alertUserId` the alerts stay in the connector health warnings.
+
 ## Known limits
 
 - GitHub has no remote-link API: the backlink is a comment.

@@ -103,6 +103,11 @@ export class SyncEngine {
     return engine;
   }
 
+  /** The effective config (panel plus governance board) this engine runs with. */
+  get config(): GitHubConnectorConfig {
+    return this.deps.config;
+  }
+
   private nowIso(): string {
     return this.deps.now().toISOString();
   }
@@ -513,23 +518,7 @@ export class SyncEngine {
     let count = 0;
     for (const link of window) {
       try {
-        const raw = await this.deps.client.getIssue(link.repository, link.number);
-        if (!raw || String(raw.id) !== link.externalTaskId) {
-          await this.markDeleted(link);
-        } else {
-          // #266: a renamed repository answers under its new name; the entry
-          // carries it so the link, external key and URL move to it.
-          const entry = { raw, repository: repositoryOf(raw, link.repository) };
-          await this.loadProjectStates([entry]);
-          // Reconcile always runs the full pass: it repairs drift on the
-          // Paperclip side, which never changes the GitHub revision.
-          await this.applyEntry(entry, false, true);
-          const fresh = await this.links.get(link.externalTaskId);
-          if (fresh) {
-            fresh.lastReconcileAt = this.nowIso();
-            await this.links.save(fresh);
-          }
-        }
+        await this.refreshLink(link);
         count += 1;
       } catch (error) {
         recordError(this.health, { ...errorOf(error), message: `${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
@@ -537,6 +526,27 @@ export class SyncEngine {
     }
     this.health.lastReconcileAt = this.nowIso();
     return count;
+  }
+
+  /** Reads one linked GitHub issue back and applies it, as a reconcile pass does. */
+  async refreshLink(link: TaskLink): Promise<void> {
+    const raw = await this.deps.client.getIssue(link.repository, link.number);
+    if (!raw || String(raw.id) !== link.externalTaskId) {
+      await this.markDeleted(link);
+      return;
+    }
+    // #266: a renamed repository answers under its new name; the entry
+    // carries it so the link, external key and URL move to it.
+    const entry = { raw, repository: repositoryOf(raw, link.repository) };
+    await this.loadProjectStates([entry]);
+    // Reconcile always runs the full pass: it repairs drift on the
+    // Paperclip side, which never changes the GitHub revision.
+    await this.applyEntry(entry, false, true);
+    const fresh = await this.links.get(link.externalTaskId);
+    if (fresh) {
+      fresh.lastReconcileAt = this.nowIso();
+      await this.links.save(fresh);
+    }
   }
 
   async applyEntry(entry: RawEntry, fromCandidates: boolean, force = false): Promise<ApplyOutcome> {

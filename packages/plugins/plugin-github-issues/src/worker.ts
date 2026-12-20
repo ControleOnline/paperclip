@@ -8,6 +8,7 @@ import { HealthStore, LinkStore, emptyHealth, recordError } from "./link-store.j
 import { PLUGIN_ID, SYNC_JOB_KEY } from "./manifest.js";
 import { SyncEngine, linkScope } from "./sync-engine.js";
 import { parseWebhook, verifySignature } from "./webhook.js";
+import { Watchdog } from "./watchdog.js";
 
 export interface GitHubIssuesPluginOptions {
   fetch?: FetchLike;
@@ -168,6 +169,31 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
     return result;
   }
 
+  // ControleOnline fork (#198): after each scheduled poll, alert the board
+  // when the queue stalls or a task's status diverges from GitHub. A failed
+  // check never fails the poll; it becomes a health warning.
+  async function runWatchdog(ctx: PluginContext, companyId: string, engine: SyncEngine): Promise<void> {
+    try {
+      const result = await new Watchdog({
+        ctx,
+        pluginId: ctx.manifest.id ?? PLUGIN_ID,
+        companyId,
+        config: engine.config,
+        now,
+        links: () => engine.links.list(),
+        link: (externalTaskId) => engine.links.get(externalTaskId),
+        projectStatus: (issueId) => engine.onIssueUpdated(issueId),
+        refreshLink: (link) => engine.refreshLink(link),
+        warn: (message) => engine.health.warnings.push(message),
+      }).run();
+      if (Object.values(result.alerts).some((a) => a !== "unchanged") || result.drift.length > 0) {
+        ctx.logger.info("github issues watchdog", { companyId, alerts: result.alerts, staleTodo: result.staleTodo.length, idleQueue: result.idleQueue, drift: result.drift.length });
+      }
+    } catch (error) {
+      engine.health.warnings.push(`watchdog failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   return definePlugin({
     // Every handler reads the config of the company it acts on, so one worker
     // serves every configured company.
@@ -183,7 +209,11 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
         const failures: string[] = [];
         for (const { companyId } of companies) {
           try {
-            const stats = await withEngine(ctx, companyId, async (engine) => ({ ...(await engine.poll(full)), lastError: engine.health.lastError?.message ?? null }));
+            const stats = await withEngine(ctx, companyId, async (engine) => {
+              const polled = await engine.poll(full);
+              await runWatchdog(ctx, companyId, engine);
+              return { ...polled, lastError: engine.health.lastError?.message ?? null };
+            });
             if (stats) ctx.logger.info("github issues sync finished", { companyId, ...stats });
             if (stats && stats.errors > 0) failures.push(`${companyId}: ${stats.errors} error(s)${stats.lastError ? `, last: ${stats.lastError}` : ""}`);
           } catch (error) {
