@@ -67,6 +67,32 @@ describe("dispatch on poll (#280)", () => {
     const reasons = env.wake.mock.calls.map((c) => (c[2] as { reason: string }).reason);
     expect(reasons.some((r) => r.startsWith("github_dispatch_poll:"))).toBe(true);
   });
+
+  it("dispatch tries the next todo task when the host does not queue the oldest", async () => {
+    const env = await createEnv({
+      runMode: "symphony_compatible", project: { number: 7, columns: COLUMNS }, openStatuses: ["Ready"], routing,
+      wakeDebounceSeconds: 0,
+      admission: { stages: ["QA", "Developer"], stageGate: "priority", maxOpenPerAgent: 5, dispatchOnPoll: true },
+    });
+    env.fake.projectOptions = OPTIONS;
+    await ready(env, 1, "Held by reconciliation");
+    await env.sync();
+    await ready(env, 2, "Next in queue");
+    await env.sync();
+    const issues = await env.issues();
+    const first = issues.find((i) => i.title.includes("Held by reconciliation"))!;
+    const second = issues.find((i) => i.title.includes("Next in queue"))!;
+    env.wake.mockClear();
+    // The host answers runId null for a task held by execution
+    // reconciliation; that must not poison the whole agent queue.
+    env.wake.mockImplementation((async (issueId: string) =>
+      issueId === first.id ? { queued: false, runId: null } : { queued: true, runId: "run-2" }) as never);
+    await env.sync();
+    const dispatched = env.wake.mock.calls
+      .filter((c) => (c[2] as { reason: string }).reason.startsWith("github_dispatch_poll:"))
+      .map((c) => c[0]);
+    expect(dispatched).toEqual([first.id, second.id]);
+  });
 });
 
 const WRITEBACK = {
@@ -93,6 +119,27 @@ async function board(labels: string[], column: string) {
 }
 
 describe("hand-on / hand-off guards (#280)", () => {
+  it("hand-on sees a checkout that happens during the importing poll", async () => {
+    const env = await createEnv({
+      syncMode: "bidirectional", labels: [], runMode: "symphony_compatible",
+      openStatuses: [...COLUMNS, "Backlog"], project: { number: 7, columns: COLUMNS }, routing,
+      writeBack: WRITEBACK,
+    });
+    env.fake.projectOptions = OPTIONS;
+    env.fake.addIssue({ number: 1, title: "Task", labels: [] });
+    env.fake.setColumn(1, "Ready");
+    // The harness checks the task out as soon as the import wakes the
+    // agent, while the poll still holds its cached todo copy. The poll's
+    // catch-up projection must read the fresh status and move Working.
+    env.wake.mockImplementation((async (issueId: string) => {
+      await env.harness.ctx.issues.update(issueId, { status: "in_progress" } as never, "co-1");
+      return { queued: true, runId: "run-1" };
+    }) as never);
+    await env.sync();
+    const item = `item-${env.fake.byNumber(REPO, 1).node_id}`;
+    expect(env.fake.columnMoves).toEqual([{ itemId: item, optionId: "opt-Working" }]);
+  });
+
   it("worker hand-on moves Deploy HLG back to Working", async () => {
     const { env, issue, item } = await board([], "Deploy HLG");
     await env.updateIssue(issue.id, { status: "in_progress" });

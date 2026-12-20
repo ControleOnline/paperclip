@@ -19,7 +19,7 @@ export interface OwnershipPort {
   keyOf(link: TaskLink, task: ExternalTask): string;
   updateIssue(issueId: string, patch: { status: "backlog" | "todo" }): Promise<Issue>;
   comment(issueId: string, body: string): Promise<void>;
-  wake(link: TaskLink, issue: Issue, reason: string): Promise<void>;
+  wake(link: TaskLink, issue: Issue, reason: string): Promise<boolean>;
   saveLink(link: TaskLink): Promise<unknown>;
 }
 
