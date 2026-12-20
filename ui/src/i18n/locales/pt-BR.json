@@ -5,5 +5,23 @@
       "description": "Comece criando uma empresa.",
       "newCompany": "Nova empresa"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Liberar retry agora ({{count}})",
+      "inactiveHint": "Agente pausado ou inativo: liberar o retry não despausa o agente",
+      "dialogTitle": "Liberar retry agora?",
+      "dialogDescription": "Execuções de {{agent}} aguardando cota ou retry: {{count}}. Elas voltam para a fila agora, sem esperar o reset. O limite de uma execução por agente continua valendo.",
+      "cancel": "Cancelar",
+      "confirm": "Liberar",
+      "successTitle": "Retry liberado",
+      "errorTitle": "Não foi possível liberar o retry",
+      "result": {
+        "promoted": "De volta à fila: {{count}}",
+        "waiting": "Aguardando limpeza: {{count}}",
+        "gateSuppressed": "Bloqueadas por regra: {{count}}",
+        "alreadyPromoted": "Já liberadas: {{count}}"
+      }
+    }
   }
 }

@@ -5,5 +5,23 @@
       "description": "Zacznij od utworzenia firmy.",
       "newCompany": "Nowa firma"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Zwolnij ponowienie teraz ({{count}})",
+      "inactiveHint": "Agent wstrzymany lub nieaktywny: zwolnienie nie wznawia agenta",
+      "dialogTitle": "Zwolnić ponowienie teraz?",
+      "dialogDescription": "Uruchomienia {{agent}} oczekujące na limit lub ponowienie: {{count}}. Wracają teraz do kolejki bez czekania na reset. Limit jednego uruchomienia na agenta nadal obowiązuje.",
+      "cancel": "Anuluj",
+      "confirm": "Zwolnij",
+      "successTitle": "Ponowienie zwolnione",
+      "errorTitle": "Nie udało się zwolnić ponowienia",
+      "result": {
+        "promoted": "Z powrotem w kolejce: {{count}}",
+        "waiting": "Oczekujące na czyszczenie: {{count}}",
+        "gateSuppressed": "Zablokowane przez regułę: {{count}}",
+        "alreadyPromoted": "Już zwolnione: {{count}}"
+      }
+    }
   }
 }

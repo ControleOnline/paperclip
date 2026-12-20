@@ -16,6 +16,9 @@ import {
 import { agentsApi, type AgentScheduledRetriesReleaseResult } from "../../api/agents";
 import { queryKeys } from "../../lib/queryKeys";
 import { useToastActions } from "../../context/ToastContext";
+import { t, useTranslation } from "@/i18n";
+
+const I18N = "agents.scheduledRetryRelease";
 
 const INACTIVE_STATES = ["paused", "terminated", "pending_approval"];
 
@@ -24,11 +27,13 @@ export function isAgentInactiveForRetryRelease(agent: Pick<Agent, "status"> & { 
 }
 
 export function describeRetryReleaseResult(result: AgentScheduledRetriesReleaseResult) {
-  const parts = [`${result.promoted} liberado(s) para a fila`];
-  if (result.waiting > 0) parts.push(`${result.waiting} aguardando limpeza`);
-  if (result.gateSuppressed > 0) parts.push(`${result.gateSuppressed} bloqueado(s) por regra`);
-  if (result.alreadyPromoted > 0) parts.push(`${result.alreadyPromoted} já liberado(s)`);
-  return parts.join(", ");
+  // Counts are rendered as "label: N" instead of plural forms: the locale validator requires every
+  // locale to share English's key set, so per-language plural categories (_few/_many) can't be declared.
+  const parts = [t(`${I18N}.result.promoted`, { count: result.promoted })];
+  if (result.waiting > 0) parts.push(t(`${I18N}.result.waiting`, { count: result.waiting }));
+  if (result.gateSuppressed > 0) parts.push(t(`${I18N}.result.gateSuppressed`, { count: result.gateSuppressed }));
+  if (result.alreadyPromoted > 0) parts.push(t(`${I18N}.result.alreadyPromoted`, { count: result.alreadyPromoted }));
+  return parts.join(" · ");
 }
 
 /**
@@ -42,6 +47,7 @@ export function AgentScheduledRetryRelease({
   agent: Agent;
   companyId?: string | null;
 }) {
+  const { t: tr } = useTranslation();
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -53,13 +59,13 @@ export function AgentScheduledRetryRelease({
   const release = useMutation({
     mutationFn: () => agentsApi.releaseScheduledRetries(agent.id, companyId ?? undefined),
     onSuccess: (result) => {
-      pushToast({ title: "Retry liberado", body: describeRetryReleaseResult(result), tone: "success" });
+      pushToast({ title: tr(`${I18N}.successTitle`), body: describeRetryReleaseResult(result), tone: "success" });
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents.scheduledRetries(agent.id) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
     },
     onError: (error) => {
       pushToast({
-        title: "Não foi possível liberar o retry",
+        title: tr(`${I18N}.errorTitle`),
         body: error instanceof Error ? error.message : String(error),
         tone: "error",
       });
@@ -77,24 +83,23 @@ export function AgentScheduledRetryRelease({
         size="sm"
         onClick={() => setConfirmOpen(true)}
         disabled={inactive || release.isPending}
-        title={inactive ? "Agente pausado ou inativo: liberar o retry não despausa o agente" : undefined}
+        title={inactive ? tr(`${I18N}.inactiveHint`) : undefined}
         data-testid="agent-release-scheduled-retry"
       >
         {release.isPending ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5 mr-1" />}
-        Liberar retry agora ({total})
+        {tr(`${I18N}.button`, { count: total })}
       </Button>
       <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Liberar retry agora?</AlertDialogTitle>
+            <AlertDialogTitle>{tr(`${I18N}.dialogTitle`)}</AlertDialogTitle>
             <AlertDialogDescription>
-              {total} execução(ões) de {agent.name} aguardando cota ou retry voltam para a fila agora,
-              sem esperar o reset. O limite de uma execução por agente continua valendo.
+              {tr(`${I18N}.dialogDescription`, { count: total, agent: agent.name })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancelar</AlertDialogCancel>
-            <AlertDialogAction onClick={() => release.mutate()}>Liberar</AlertDialogAction>
+            <AlertDialogCancel>{tr(`${I18N}.cancel`)}</AlertDialogCancel>
+            <AlertDialogAction onClick={() => release.mutate()}>{tr(`${I18N}.confirm`)}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
