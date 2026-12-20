@@ -5,5 +5,23 @@
       "description": "Commencez par créer une entreprise.",
       "newCompany": "Nouvelle entreprise"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Libérer la nouvelle tentative ({{count}})",
+      "inactiveHint": "Agent en pause ou inactif : libérer la nouvelle tentative ne le réactive pas",
+      "dialogTitle": "Libérer la nouvelle tentative maintenant ?",
+      "dialogDescription": "Exécutions de {{agent}} en attente de quota ou de nouvelle tentative : {{count}}. Elles retournent dans la file maintenant, sans attendre la réinitialisation. La limite d'une exécution par agent reste appliquée.",
+      "cancel": "Annuler",
+      "confirm": "Libérer",
+      "successTitle": "Nouvelle tentative libérée",
+      "errorTitle": "Impossible de libérer la nouvelle tentative",
+      "result": {
+        "promoted": "De retour dans la file : {{count}}",
+        "waiting": "En attente de nettoyage : {{count}}",
+        "gateSuppressed": "Bloquées par une règle : {{count}}",
+        "alreadyPromoted": "Déjà libérées : {{count}}"
+      }
+    }
   }
 }

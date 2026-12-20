@@ -5,5 +5,23 @@
       "description": "從建立公司開始。",
       "newCompany": "新公司"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "立即釋放重試 ({{count}})",
+      "inactiveHint": "代理已暫停或處於非使用中狀態：釋放重試不會恢復代理",
+      "dialogTitle": "立即釋放重試？",
+      "dialogDescription": "{{agent}} 等待配額或重試的執行：{{count}}。它們會立即回到佇列，無需等待重設。每個代理一次執行的限制仍然有效。",
+      "cancel": "取消",
+      "confirm": "釋放",
+      "successTitle": "重試已釋放",
+      "errorTitle": "無法釋放重試",
+      "result": {
+        "promoted": "已回到佇列：{{count}}",
+        "waiting": "等待清理：{{count}}",
+        "gateSuppressed": "被規則封鎖：{{count}}",
+        "alreadyPromoted": "已釋放：{{count}}"
+      }
+    }
   }
 }

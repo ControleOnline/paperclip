@@ -5,5 +5,23 @@
       "description": "Aloita luomalla yritys.",
       "newCompany": "Uusi yritys"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Vapauta uusintayritys nyt ({{count}})",
+      "inactiveHint": "Agentti on keskeytetty tai passiivinen: vapautus ei jatka agenttia",
+      "dialogTitle": "Vapautetaanko uusintayritys nyt?",
+      "dialogDescription": "Agentin {{agent}} kiintiötä tai uusintaa odottavat ajot: {{count}}. Ne palaavat jonoon nyt odottamatta nollausta. Yhden ajon raja agenttia kohden on edelleen voimassa.",
+      "cancel": "Peruuta",
+      "confirm": "Vapauta",
+      "successTitle": "Uusintayritys vapautettu",
+      "errorTitle": "Uusintayritystä ei voitu vapauttaa",
+      "result": {
+        "promoted": "Takaisin jonossa: {{count}}",
+        "waiting": "Odottaa siivousta: {{count}}",
+        "gateSuppressed": "Säännön estämät: {{count}}",
+        "alreadyPromoted": "Jo vapautetut: {{count}}"
+      }
+    }
   }
 }

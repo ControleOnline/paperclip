@@ -4255,6 +4255,24 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/scheduled-retries",
+  tags: ["agents"],
+  summary: "List an agent's pending scheduled retries (quota or pool wait)",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/agents/{id}/scheduled-retries/release",
+  tags: ["agents"],
+  summary: "Release an agent's pending scheduled retries now",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
   method: "post",
   path: "/api/agents/{id}/resume",
   tags: ["agents"],
