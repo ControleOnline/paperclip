@@ -3,13 +3,60 @@ import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
 export const PLUGIN_ID = "paperclip.jira";
 export const SYNC_JOB_KEY = "jira-sync";
 export const WEBHOOK_KEY = "jira";
+export const DEPLOY_HLG_JOB_KEY = "jira-deploy-hlg";
+export const DEPLOY_PROD_JOB_KEY = "jira-deploy-prod";
+
+// Shared fields of the two deploy jobs (#233).
+function deployCommonProperties(defaults: { schedule: string; sourceStatus: string; targetStatus: string; comment: string }) {
+  return {
+    enabled: { type: "boolean", title: "Enabled", default: false },
+    schedule: {
+      type: "string",
+      title: "Schedule (cron)",
+      default: defaults.schedule,
+      description: "Five-field cron in the time zone below. Example: 0 12 * * 1-5 runs at 12:00 on weekdays.",
+    },
+    timezone: { type: "string", title: "Time zone", default: "America/Sao_Paulo", description: "IANA time zone of the schedule." },
+    scopeJql: {
+      type: "string",
+      title: "Jira scope (JQL)",
+      description: "Optional filter added to the status search. Example: project = TMS",
+    },
+    sourceStatus: { type: "string", title: "Pick tasks in status", default: defaults.sourceStatus, description: "Jira status name or ID." },
+    targetStatus: { type: "string", title: "Move tasks to status", default: defaults.targetStatus, description: "Jira status name or ID; set only after success." },
+    repoPath: {
+      type: "string",
+      title: "Git clone on the Paperclip host",
+      description: "Absolute path of a clone whose remote can be fetched and pushed without a prompt.",
+    },
+    remote: { type: "string", title: "Git remote", default: "origin" },
+    branchPattern: {
+      type: "string",
+      title: "Task branch name",
+      default: "task-{key}",
+      description: "{key} is the Jira key (TMS-12), {number} its number (12). Example: task-TMS-{number}",
+    },
+    commentTemplate: {
+      type: "string",
+      title: "Jira comment",
+      default: defaults.comment,
+      description: "Placeholders: {date} {key} {branch} {target} {hash} {release}.",
+    },
+    catchUpMinutes: {
+      type: "number",
+      title: "Late start allowed (minutes)",
+      default: 30,
+      description: "A slot missed by a restart still runs if the job ticks within this window.",
+    },
+  };
+}
 
 const PAPERCLIP_STATUS_ENUM = ["todo", "in_progress", "in_review", "done", "blocked", "cancelled"];
 
 const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
   apiVersion: 1,
-  version: "0.3.0",
+  version: "0.4.0",
   displayName: "Jira",
   description: "Imports Jira Cloud tasks as Paperclip issues, routes them to agents, and writes results back under a policy.",
   author: "Paperclip contributors",
@@ -42,6 +89,18 @@ const manifest: PaperclipPluginManifestV1 = {
       description: "Polls the configured JQL, imports new tasks, applies changes, and reconciles linked tasks.",
       schedule: "*/5 * * * *",
     },
+    {
+      jobKey: DEPLOY_HLG_JOB_KEY,
+      displayName: "Jira deploy HLG",
+      description: "Merges the task branches approved in Jira into the homologation branch, pushes once, and moves the merged tasks. Runs on each company's own schedule; no agent.",
+      schedule: "*/5 * * * *",
+    },
+    {
+      jobKey: DEPLOY_PROD_JOB_KEY,
+      displayName: "Jira deploy PROD",
+      description: "Publishes the frozen release to production by fast-forward, runs the post-deploy commands, validates, and closes the released tasks. Runs on each company's own schedule; no agent.",
+      schedule: "*/5 * * * *",
+    },
   ],
   webhooks: [
     {
@@ -57,6 +116,8 @@ const manifest: PaperclipPluginManifestV1 = {
       { id: "import", title: "What to import", description: "Which Jira tasks become Paperclip tasks, and where they land." },
       { id: "routing", title: "Who gets it", description: "The agent that delivers each task, its reviewer, and the routing rules." },
       { id: "writeback", title: "What goes back to Jira", description: "Comments and transitions the connector writes." },
+      { id: "deployHlg", title: "Deploy HLG job", description: "Scheduled merge of approved task branches into homologation. Deterministic, no agent.", collapsed: true },
+      { id: "deployProd", title: "Deploy PROD job", description: "Scheduled publication of the frozen release to production. Deterministic, no agent.", collapsed: true },
       { id: "advanced", title: "Advanced", description: "Cloud ID, base URLs, sync mode, and polling tuning.", collapsed: true },
     ],
     "x-paperclip-summary": [
@@ -279,6 +340,71 @@ const manifest: PaperclipPluginManifestV1 = {
               },
               required: ["paperclipStatus", "transition"],
             },
+          },
+        },
+      },
+      deployHlg: {
+        type: "object",
+        title: "Deploy HLG",
+        "x-paperclip-section": "deployHlg",
+        "x-paperclip-flat": true,
+        properties: {
+          ...deployCommonProperties({
+            schedule: "0 12 * * *",
+            sourceStatus: "Aprovado Dev",
+            targetStatus: "Em Staging",
+            comment: "Deploy HLG {date} — mesclada em {target} (merge {hash})",
+          }),
+          targetBranch: { type: "string", title: "Homologation branch", default: "staging" },
+          forbiddenBaseBranches: {
+            type: "array",
+            title: "Branches a task must not carry",
+            items: { type: "string" },
+            default: ["dev", "master", "release/*"],
+            description: "A task branch that merged one of these (history not yet in the homologation branch) is skipped. * matches anything.",
+          },
+          composerLockPolicy: {
+            type: "string",
+            title: "composer.lock conflict",
+            enum: ["prefer-target-and-update", "skip"],
+            default: "prefer-target-and-update",
+            description: "prefer-target-and-update keeps the homologation lock and re-locks the packages the task changed (composer update --no-install). skip treats it like any conflict.",
+          },
+          composerCommand: { type: "string", title: "Composer command", default: "composer" },
+        },
+      },
+      deployProd: {
+        type: "object",
+        title: "Deploy PROD",
+        "x-paperclip-section": "deployProd",
+        "x-paperclip-flat": true,
+        properties: {
+          ...deployCommonProperties({
+            schedule: "0 19 * * *",
+            sourceStatus: "Aprovado Staging",
+            targetStatus: "Concluído",
+            comment: "Deploy PROD {date} — publicada {release} ({target} {hash})",
+          }),
+          releasePattern: {
+            type: "string",
+            title: "Frozen release branches",
+            default: "release/*",
+            description: "The highest one not yet in production is published. Example: release/1.0.*",
+          },
+          targetBranch: { type: "string", title: "Production branch", default: "master" },
+          sshTarget: { type: "string", title: "SSH destination", description: "user@host for the post-deploy commands. The host key must already be known." },
+          sshCommands: {
+            type: "array",
+            title: "Post-deploy commands",
+            items: { type: "string" },
+            description: "Run over SSH in order; the first failure aborts the round before any Jira change.",
+          },
+          validateUrl: { type: "string", title: "Validation URL", description: "Checked after the deploy. Example: https://example.com/login" },
+          validateStatuses: {
+            type: "array",
+            title: "Accepted HTTP statuses",
+            items: { type: "number" },
+            default: [200, 302],
           },
         },
       },
