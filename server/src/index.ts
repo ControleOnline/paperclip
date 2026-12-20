@@ -80,6 +80,7 @@ import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/
 import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
 import { createAutoUpdateService } from "./services/auto-update.js";
+import { registerOrphanedTempDirSweepWork } from "./services/orphaned-temp-dir-sweep-work.js";
 import { resolvePaperclipHomeDir } from "./home-paths.js";
 import { resolveMaintenancePaths, upsertHistoryRecord } from "@paperclipai/shared/auto-update-files";
 import { cloudWarmStandbyServerOptions } from "./middleware/cloud-warm-standby.js";
@@ -1515,6 +1516,12 @@ async function startServerWithDatabaseTeardown(
     () => !heartbeatSchedulerStopped && !isWarmStandby());
   trackHeartbeatSchedulerWork(teamPassVersionCheckWork.ready);
   server.on("close", teamPassVersionCheckWork.stop);
+  // ControleOnline fork (#209): temp dirs left by interrupted runs are swept on
+  // startup and every 6 hours; dirs of live processes are kept.
+  const orphanedTempDirSweepWork = registerOrphanedTempDirSweepWork(deliveryWork,
+    () => !heartbeatSchedulerStopped);
+  trackHeartbeatSchedulerWork(orphanedTempDirSweepWork.ready);
+  server.on("close", orphanedTempDirSweepWork.stop);
   const runEvidenceMigrationWork = registerRunEvidenceMigrationWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(), { storageProvider: config.storageProvider });
   if (runEvidenceMigrationWork) trackHeartbeatSchedulerWork(runEvidenceMigrationWork.ready);
