@@ -832,8 +832,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await db.select().from(costEvents)).toHaveLength(1);
   });
   describe("legacy partial receipt", () => {
+    // Priced checkpoint: only known money settles as "partial".
     const legacyUsage = { accountingReceiptReady: false, provider: "openai", biller: "openai", model: "test",
-      billingType: "metered_api", inputTokens: 0, outputTokens: 0 };
+      billingType: "metered_api", inputTokens: 0, outputTokens: 0, costUsd: 0.02 };
     const pastBound = () => new Date(Date.now() - LEGACY_PARTIAL_RECEIPT_WAIT_MS - 60_000);
     const charges = (runId: string) => db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, runId));
     const readRun = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0];
@@ -860,7 +861,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect(settled.usageJson?.accountingClosureTimedOut).toBeUndefined();
       const [charge, ...rest] = await charges(owner.runId);
       expect(rest).toHaveLength(0);
-      expect(charge).toMatchObject({ costStatus: "partial", provider: "openai", billingType: "metered_api", costCents: 0 });
+      expect(charge).toMatchObject({ costStatus: "partial", provider: "openai", billingType: "metered_api", costCents: 2 });
       expect(charge.pricingProvenance?.evidence).toContain("partial receipt");
       expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, owner.companyId),
         eq(activityLog.action, "cost.accounting_partial_receipt"), eq(activityLog.entityId, owner.runId)))).toHaveLength(1);
@@ -884,6 +885,19 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         usageJson: { ...legacyUsage, inputTokens: 10, outputTokens: 2, costUsd: 0.05 } });
       expect(await accountRunCost(db, owner.runId)).toBe(true);
       expect((await charges(owner.runId)).map(row => [row.costStatus, row.costCents])).toEqual([["partial", 5]]);
+    });
+
+    it("keeps billable metered usage without a price unpriced instead of a US$ 0 partial receipt", async () => {
+      const usageJson = { accountingReceiptReady: false, provider: "openai", biller: "openai", model: "unpriced-model",
+        billingType: "metered_api", inputTokens: 120, outputTokens: 40 };
+      const owner = await seed({ runtimeMode: "legacy", status: "failed", finishedAt: pastBound(), usageJson });
+      expect(await accountRunCost(db, owner.runId)).toBe(true);
+      const [charge, ...rest] = await charges(owner.runId);
+      expect(rest).toHaveLength(0);
+      expect(charge).toMatchObject({ costStatus: "unpriced", billingType: "metered_api", costCents: 0, inputTokens: 120, outputTokens: 40 });
+      expect(charge.pricingProvenance?.evidence).toContain("partial receipt");
+      expect((await readRun(owner.runId)).usageJson).toMatchObject({ accountingReceiptUnavailable: true,
+        accountingPartialReceipt: true, costStatus: "unpriced" });
     });
 
     it("infers subscription billing for a claude_local agent without an AI connection", async () => {

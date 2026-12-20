@@ -2486,6 +2486,7 @@ function StreamlinedIssuesList({
                               parentTitle={parentIssue?.title ?? null}
                               cost={issueListCosts.costs.get(issue.id)}
                               costUnavailable={issueListCosts.unavailable}
+                              costLoading={!issueListCosts.loadedIds.has(issue.id)}
                               assigneeContent={(
                                 <Popover
                                   open={assigneePickerIssueId === issue.id}

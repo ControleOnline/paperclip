@@ -4,6 +4,9 @@ import type { IssueWaiting } from "../lib/liveIssueIds";
 import type { AvatarAgent } from "./AgentAvatar";
 import type { ReactNode } from "react";
 import { deriveOriginatingActor, type CostByIssueId, type Issue } from "@paperclipai/shared";
+import { issueColumnLabels, issueTrailingGridTemplate } from "./IssueColumnMeta";
+import { IssueCostCell } from "./IssueCostCell";
+export { issueColumnDescription } from "./IssueColumnMeta";
 import { Columns3 } from "lucide-react";
 import { pickTextColorForPillBg } from "@/lib/color-contrast";
 import { Button } from "@/components/ui/button";
@@ -19,7 +22,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatAssigneeUserLabel } from "../lib/assignees";
 import type { InboxIssueColumn } from "../lib/inbox";
-import { cn, formatCents, formatTokens } from "../lib/utils";
+import { cn } from "../lib/utils";
 import { timeAgo } from "../lib/timeAgo";
 import { Identity } from "./Identity";
 import { StatusIcon } from "./StatusIcon";
@@ -28,103 +31,12 @@ import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 export const issueTrailingColumns: InboxIssueColumn[] = ["assignee", "kickedOffBy", "project", "workspace", "parent", "labels", "cost", "updated"];
 
-const issueColumnLabels: Record<InboxIssueColumn, string> = {
-  status: "Status",
-  id: "ID",
-  assignee: "Responsible",
-  kickedOffBy: "Kicked off by",
-  project: "Project",
-  workspace: "Workspace",
-  parent: "Parent task",
-  labels: "Tags",
-  cost: "Cost",
-  updated: "Last updated",
-};
-
-const issueColumnDescriptions: Record<InboxIssueColumn, string> = {
-  status: "Task state chip on the left edge.",
-  id: "Ticket identifier like PAP-1009.",
-  assignee: "Responsible agent or board user.",
-  kickedOffBy: "Board user or agent who created the task.",
-  project: "Linked project pill with its color.",
-  workspace: "Execution or project workspace used for the task.",
-  parent: "Parent task identifier and title.",
-  labels: "Task labels and tags.",
-  cost: "Recorded cost · API-equivalent estimate, and tokens used by the task's runs.",
-  updated: "Latest visible activity time.",
-};
-
-export function issueColumnDescription(
-  column: InboxIssueColumn,
-  presentation: "legacy" | "task" = "legacy",
-): string {
-  if (column === "id" && presentation === "task") {
-    return "Task identifier like PAP-1009 on the trailing edge.";
-  }
-  if (column === "status" && presentation === "task") {
-    return "Task state icon on the leading edge.";
-  }
-  return issueColumnDescriptions[column];
-}
-
 export function issueActivityTimestamp(issue: Issue): string {
   return timeAgo(issue.lastActivityAt ?? issue.lastExternalCommentAt ?? issue.updatedAt);
 }
 
 export function issueActivityText(issue: Issue): string {
   return `Updated ${issueActivityTimestamp(issue)}`;
-}
-
-function issueTrailingGridTemplate(columns: InboxIssueColumn[]): string {
-  return columns
-    .map((column) => {
-      if (column === "assignee") return "minmax(6rem, 8rem)";
-      if (column === "kickedOffBy") return "minmax(6rem, 8rem)";
-      if (column === "project") return "minmax(4.5rem, 7rem)";
-      if (column === "workspace") return "minmax(6rem, 9rem)";
-      if (column === "parent") return "minmax(3.5rem, 5.5rem)";
-      if (column === "labels") return "minmax(3rem, 6rem)";
-      if (column === "cost") return "minmax(6.5rem, 9rem)";
-      return "minmax(3.5rem, 4.5rem)";
-    })
-    .join(" ");
-}
-
-/** Compact "recorded · ≈API-equivalent" label for the task list. */
-export function formatIssueListCost(cost: Pick<CostByIssueId, "costCents" | "equivalentCostCents">): string {
-  return `${formatCents(cost.costCents)} · ≈${formatCents(cost.equivalentCostCents)}`;
-}
-
-export function formatIssueListTokens(cost: Pick<CostByIssueId, "inputTokens" | "cachedInputTokens" | "outputTokens">): string {
-  return `${formatTokens(cost.inputTokens + cost.cachedInputTokens + cost.outputTokens)} tok`;
-}
-
-const ISSUE_LIST_COST_HINT =
-  "Recorded cost · API-equivalent (≈). Recorded is the real ledger cost ($0 for subscription runs); API-equivalent prices the runs' usage at standard API rates and is not a charge. All time, this task's own runs.";
-
-export function IssueCostCell({
-  cost,
-  unavailable = false,
-}: {
-  /** undefined while loading or when the task has no usage */
-  cost: CostByIssueId | null | undefined;
-  unavailable?: boolean;
-}) {
-  if (unavailable) {
-    return <span className="min-w-0 truncate text-right text-xs text-muted-foreground" title="Cost unavailable">—</span>;
-  }
-  const value = cost ?? { costCents: 0, equivalentCostCents: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, runCount: 0 };
-  const unpriced = cost?.equivalentUnpricedRunCount ?? 0;
-  return (
-    <span
-      className="flex min-w-0 flex-col items-end text-right leading-tight"
-      title={unpriced > 0 ? `${ISSUE_LIST_COST_HINT} ${unpriced} run${unpriced === 1 ? "" : "s"} unpriced.` : ISSUE_LIST_COST_HINT}
-      data-testid="issue-cost-cell"
-    >
-      <span className="max-w-full truncate font-mono text-(length:--text-micro) text-foreground">{formatIssueListCost(value)}</span>
-      <span className="max-w-full truncate font-mono text-(length:--text-nano) text-muted-foreground">{formatIssueListTokens(value)}</span>
-    </span>
-  );
 }
 
 export function IssueColumnPicker({
@@ -336,6 +248,7 @@ export function InboxIssueTrailingColumns({
   onFilterWorkspace,
   cost,
   costUnavailable = false,
+  costLoading = false,
 }: {
   issue: Issue;
   columns: InboxIssueColumn[];
@@ -360,6 +273,7 @@ export function InboxIssueTrailingColumns({
   /** Batch-loaded totals for the cost column; undefined renders as zero. */
   cost?: CostByIssueId | null;
   costUnavailable?: boolean;
+  costLoading?: boolean;
 }) {
   const activityText = issueActivityTimestamp(issue);
   const userLabel = assigneeUserName ?? formatAssigneeUserLabel(issue.assigneeUserId, currentUserId) ?? "User";
@@ -560,7 +474,7 @@ export function InboxIssueTrailingColumns({
         }
 
         if (column === "cost") {
-          return <IssueCostCell key={column} cost={cost} unavailable={costUnavailable} />;
+          return <IssueCostCell key={column} cost={cost} unavailable={costUnavailable} loading={costLoading} />;
         }
 
         if (column === "updated") {

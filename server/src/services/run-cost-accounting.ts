@@ -16,12 +16,11 @@ import { ensureRuntimeAccountingBaseline } from "./runtime-accounting-totals.js"
 import { OWN_PROCESS_START_EVENT_TYPES } from "./native-process-start-events.js";
 import { logger } from "../middleware/logger.js";
 import { promises as fs } from "node:fs";
-import { priceAnthropicReceipt } from "./anthropic-pricing.js";
-import { priceCodexReceipt } from "./codex-pricing.js";
-import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
+import { estimateLostReceipt, withClosureTimeoutEvidence } from "./lost-receipt-evidence.js";
 import { replayUsageReceipts, indexPendingUsageReceipts, readPendingRunUsageReceipts, persistUsageReceiptInTransaction, reconcileLateRunUsageReceiptInTransaction, type UsageReceiptIndex } from "./usage-receipts.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
-import { billingInferenceEvidence, inferBilling } from "./billing-inference.js";
+import { legacyReceiptWaitPassed, partialReceiptActivity, partialReceiptCostStatus, PARTIAL_RECEIPT_EVIDENCE, readLegacyPartialReceiptWakeAt, resolveReceiptBilling, withEvidence } from "./legacy-partial-receipt.js";
+export { LEGACY_PARTIAL_RECEIPT_WAIT_MS } from "./legacy-partial-receipt.js";
 
 const terminalStatuses = ["succeeded", "failed", "timed_out", "cancelled", "interrupted"];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -198,25 +197,6 @@ function captureFailureBoundPassed(at: Date = new Date()) {
     <= ${at.toISOString()}::timestamptz - make_interval(secs => ${ACCOUNTING_CLOSURE_TIMEOUT_MS / 1000})`;
 }
 
-/** A legacy run's receipt can stay not-ready forever: its process died before
- * the final usage and no legacy process settlement was recorded, so neither
- * closedLegacyReceiptSource nor the native timeout ever applies. Waiting is
- * bounded: past this wait, with no retry still scheduled, its last usage
- * checkpoint settles as a partial receipt (cost_status 'partial'). A late
- * receipt still reconciles it (accountingReceiptUnavailable). */
-export const LEGACY_PARTIAL_RECEIPT_WAIT_MS = 60 * 60_000;
-const legacyReceiptNeverReady = sql`${heartbeatRuns.runtimeMode} = 'legacy'
-  and ${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
-  and ${heartbeatRuns.usageJson}->>'accountingReceiptReady' = 'false'
-  and ${heartbeatRuns.usageJson}->>'accountingCaptureFailed' is distinct from 'true'`;
-// The later of the wait bound and a scheduled retry; the wake query uses it too.
-const legacyPartialReceiptDueAt = sql`greatest(coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})
-    + make_interval(secs => ${LEGACY_PARTIAL_RECEIPT_WAIT_MS / 1000}),
-  coalesce(${heartbeatRuns.scheduledRetryAt}, '-infinity'::timestamptz))`;
-function legacyReceiptWaitPassed(at: Date = new Date()) {
-  return sql`${legacyReceiptNeverReady} and ${legacyPartialReceiptDueAt} <= ${at.toISOString()}::timestamptz`;
-}
-
 async function captureFailureSettles(db: Db, runId: string): Promise<boolean> {
   const [row] = await db.select({ due: sql<boolean>`(${captureFailureBoundPassed()}) is true` }).from(heartbeatRuns)
     .where(eq(heartbeatRuns.id, runId));
@@ -230,54 +210,7 @@ async function readProviderReceiptClosure(db: Db, runId: string) {
     .where(eq(heartbeatRuns.id, runId));
   if (row?.neverStarted === true) return "no_provider_work" as const;
   if (row?.closed === true) return "closed" as const;
-  if (row?.timedOut === true) return "timed_out" as const;
-  return row?.partial === true ? "partial" as const : null;
-}
-
-/** Appends one bounded evidence note; provenance evidence is capped at 1000. */
-function withEvidence(provenance: Record<string, unknown>, note: string) {
-  const evidence = [text(provenance.evidence), note].filter(Boolean).join("; ");
-  return { source: "unknown", version: "accounting-receipt/v1", ...provenance,
-    evidence: evidence.length > 1000 ? `${evidence.slice(0, 997)}...` : evidence };
-}
-
-function withClosureTimeoutEvidence(provenance: Record<string, unknown>, timedOut: boolean, captureFailed = false) {
-  if (!timedOut) return provenance;
-  const evidence = text(provenance.evidence);
-  const reason = captureFailed
-    ? "usage capture failed; the usage observed before the failure settled after the accounting closure timeout, and the run may have spent more"
-    : "closure evidence never arrived; settled after the accounting closure timeout, and the run may have spent more";
-  return { source: "unknown", version: "accounting-receipt/v1", ...provenance,
-    evidence: [evidence, reason].filter(Boolean).join("; ") };
-}
-
-/** A receipt lost with its stopped provider still carries the usage observed
- * before the loss. When the model and token counts are known, price them from
- * the rate card as an estimate marked as a lower bound, instead of leaving
- * known numbers unpriced. Zero observed tokens stay unpriced: unknown is never
- * presented as zero cost. */
-function estimateLostReceipt(usage: Record<string, unknown>) {
-  const count = (key: string) => amount(usage[key]);
-  const inputTokens = count("inputTokens") ?? 0, outputTokens = count("outputTokens") ?? 0;
-  const cachedInputTokens = count("cachedInputTokens"), cacheWriteTokens = count("cacheWriteTokens");
-  if (inputTokens + outputTokens + (cachedInputTokens ?? 0) <= 0) return null;
-  if ((usage.usageSource ?? "per_run") !== "per_run") return null;
-  // Aggregate totals across several models cannot take one model's rate.
-  if (Array.isArray(usage.usageByModel) && usage.usageByModel.length > 0) return null;
-  const billingType = text(usage.billingType);
-  const priced = priceAnthropicReceipt(priceCodexReceipt({
-    complete: true, usageBasis: "per_run", provider: text(usage.provider) ?? undefined,
-    biller: text(usage.biller) ?? undefined, model: text(usage.model) ?? undefined,
-    billingType: billingType === "metered_api" ? "api" : billingType ?? undefined,
-    usage: { inputTokens, outputTokens,
-      ...(cachedInputTokens !== null ? { cachedInputTokens } : {}),
-      ...(cacheWriteTokens !== null ? { cacheWriteTokens } : {}) },
-  } as AdapterUsageCheckpoint));
-  const exact = text(priced.costUsdExact);
-  if (exact === null || !priced.pricingProvenance) return null;
-  const evidence = text(priced.pricingProvenance.evidence);
-  return { costUsdExact: exact, pricingProvenance: { ...priced.pricingProvenance,
-    evidence: [evidence, "final receipt lost; observed usage is a lower bound"].filter(Boolean).join("; ") } };
+  return row?.timedOut === true ? "timed_out" as const : row?.partial === true ? "partial" as const : null;
 }
 
 /** The run's persisted usage is a durable receipt. Ledger, reservation handoff
@@ -359,8 +292,7 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
       : receiptUnavailable ? await readProviderReceiptClosure(tx, run.id) : null;
     if (receiptUnavailable && !receiptClosure) return false;
     const closureTimedOut = receiptClosure === "timed_out";
-    // A legacy receipt that never became ready settles from its last checkpoint.
-    const partialReceipt = receiptClosure === "partial";
+    const partialReceipt = receiptClosure === "partial"; // settles from its last checkpoint
     if (!preProviderFailure) await ensureRuntimeAccountingBaseline(tx, run.companyId, run.agentId);
     // Acknowledgement is part of the same transaction. Budget checks inside
     // this transaction must not mistake this receipt for missing accounting.
@@ -402,19 +334,9 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
     }
     const knownCostUsd = observedCostUsd ?? reportedCostUsd;
     const [agent] = await tx.select({ adapterType: agents.adapterType }).from(agents).where(eq(agents.id, run.agentId));
-    // Without an AI connection a local CLI agent reports no billing (or the
-    // acpx runtime as provider); infer vendor and subscription from its
-    // adapter and model, and keep the inference auditable.
-    const billingInput = { adapterType: agent?.adapterType ?? null, provider: text(usage.provider), biller: text(usage.biller),
-      model: text(usage.model), billingType: text(usage.billingType) };
-    const billing = inferBilling(billingInput);
-    const lostReceiptEstimate = receiptUnavailable && knownCostUsd === null
-      ? estimateLostReceipt(billing.inferred ? { ...usage, provider: billing.provider, biller: billing.biller, billingType: billing.billingType } : usage) : null;
+    const { billing, billingType, provider, biller, estimationUsage, evidence: billingEvidence, usagePatch: billingPatch } = resolveReceiptBilling(usage, agent?.adapterType ?? null);
+    const lostReceiptEstimate = receiptUnavailable && knownCostUsd === null ? estimateLostReceipt(estimationUsage) : null;
     const costUsd = knownCostUsd ?? lostReceiptEstimate?.costUsdExact ?? null;
-    // Uninferred receipts keep their recorded identity exactly as before.
-    const billingType = billing.inferred ? billing.billingType : text(usage.billingType) ?? "unknown";
-    const provider = billing.inferred ? billing.provider : text(usage.provider) ?? "unknown";
-    const biller = billing.inferred ? billing.biller : text(usage.biller) ?? text(usage.provider) ?? "unknown";
     // A lost receipt that already carries a provider-reported cost settles at
     // that cost, as an estimate marked as a lower bound, not as unpriced.
     const reportedLowerBound = receiptUnavailable && knownCostUsd !== null && billingType !== "subscription_included"
@@ -429,9 +351,10 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
       || ["inputTokens", "cachedInputTokens", "outputTokens"].some(key => (amount(usage[key]) ?? 0) > 0)
       || (text(usage.provider) !== null && usage.provider !== "unknown");
     let pricingProvenance = withClosureTimeoutEvidence(lostReceiptEstimate?.pricingProvenance ?? lowerBoundProvenance ?? object(usage.pricingProvenance), closureTimedOut, captureFailed);
-    if (partialReceipt) pricingProvenance = withEvidence(pricingProvenance,
-      `final usage never became ready; settled from the last usage checkpoint as a partial receipt after ${LEGACY_PARTIAL_RECEIPT_WAIT_MS / 60_000} minutes`);
-    if (billing.inferred) pricingProvenance = withEvidence(pricingProvenance, billingInferenceEvidence(billingInput, billing));
+    if (partialReceipt) pricingProvenance = withEvidence(pricingProvenance, PARTIAL_RECEIPT_EVIDENCE);
+    if (billingEvidence) pricingProvenance = withEvidence(pricingProvenance, billingEvidence);
+    // Billable usage without a price stays unpriced even from a checkpoint.
+    const partialStatus = partialReceipt ? partialReceiptCostStatus({ costUsd, billingType, hasBillableEvidence }) : null;
     const receipt = {
       idempotencyKey: `heartbeat:${run.id}:final`,
       agentId: run.agentId, heartbeatRunId: run.id,
@@ -440,8 +363,7 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
       providerRequestId: text(usage.providerRequestId),
       pricingProvenance,
       model: text(usage.model) ?? "unknown", billingType,
-      // A partial receipt is settled spend (priced when it can be), not a gap.
-      costStatus: partialReceipt ? "partial" : lostReceiptEstimate || reportedLowerBound ? "estimated" : (costUsd === null || usage.costStatus === "unpriced" || receiptUnavailable) && billingType !== "subscription_included" && hasBillableEvidence ? "unpriced" : usage.costStatus === "estimated" ? "estimated" : "reported",
+      costStatus: partialStatus ?? (lostReceiptEstimate || reportedLowerBound ? "estimated" : (costUsd === null || usage.costStatus === "unpriced" || receiptUnavailable) && billingType !== "subscription_included" && hasBillableEvidence ? "unpriced" : usage.costStatus === "estimated" ? "estimated" : "reported"),
       inputTokens: amount(usage.inputTokens) ?? 0, cachedInputTokens: amount(usage.cachedInputTokens) ?? 0, outputTokens: amount(usage.outputTokens) ?? 0,
       costCents, occurredAt: run.finishedAt ?? run.createdAt,
     };
@@ -478,27 +400,24 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
       accountingLastError: lateDebt ? "late_usage_requires_reconciliation" : null, accountingLastAttemptAt: new Date(),
       // A complete receipt arriving later may price this charge (see usage-receipts).
       ...(receiptUnavailable || billing.inferred ? { usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({
-        // Auditable: the run's reported provider/billing stay as recorded.
-        ...(billing.inferred ? { billingInferred: true, billingInference: { provider: billing.provider, biller: billing.biller,
-          billingType: billing.billingType, adapterType: billingInput.adapterType, family: billing.family } } : {}),
-        ...(receiptUnavailable ? {
-          accountingReceiptUnavailable: true,
-          // Unlike a verified stop, the run may still have spent. The flag names
-          // the run in Costs; like any charge accounting settled without its
-          // receipt, it is exempt from the blocking unpriced-usage policy
-          // (budget-exposure.ts), because accounting is never a company gate.
-          ...(closureTimedOut ? { accountingClosureTimedOut: true } : {}),
-          // Late reconciliation measures a later receipt from the accepted money.
-          ...(lostReceiptEstimate ? { costUsdExact: lostReceiptEstimate.costUsdExact, costStatus: "estimated",
-            pricingProvenance: lostReceiptEstimate.pricingProvenance } : {}),
-          ...(lowerBoundProvenance ? { costStatus: "estimated", pricingProvenance: lowerBoundProvenance } : {}),
-          // The observed price became the accepted money; late reconciliation
-          // measures growth from it rather than posting the full total again.
-          // cacheAdjustedCostUsd outranks costUsdExact in every reader, so a
-          // lower one would otherwise survive and win.
-          ...(observedCostUsd ? { costUsdExact: observedCostUsd, cacheAdjustedCostUsd: null } : {}),
-          ...(partialReceipt ? { accountingPartialReceipt: true, costStatus: "partial" } : {}),
-        } : {}),
+        ...billingPatch,
+        // Every field below is only set for a receipt that will never complete.
+        ...(receiptUnavailable ? { accountingReceiptUnavailable: true } : {}),
+        // Unlike a verified stop, the run may still have spent. The flag names
+        // the run in Costs; like any charge accounting settled without its
+        // receipt, it is exempt from the blocking unpriced-usage policy
+        // (budget-exposure.ts), because accounting is never a company gate.
+        ...(closureTimedOut ? { accountingClosureTimedOut: true } : {}),
+        // Late reconciliation measures a later receipt from the accepted money.
+        ...(lostReceiptEstimate ? { costUsdExact: lostReceiptEstimate.costUsdExact, costStatus: "estimated",
+          pricingProvenance: lostReceiptEstimate.pricingProvenance } : {}),
+        ...(lowerBoundProvenance ? { costStatus: "estimated", pricingProvenance: lowerBoundProvenance } : {}),
+        // The observed price became the accepted money; late reconciliation
+        // measures growth from it rather than posting the full total again.
+        // cacheAdjustedCostUsd outranks costUsdExact in every reader, so a
+        // lower one would otherwise survive and win.
+        ...(observedCostUsd ? { costUsdExact: observedCostUsd, cacheAdjustedCostUsd: null } : {}),
+        ...(partialStatus ? { accountingPartialReceipt: true, costStatus: partialStatus } : {}),
       })}::jsonb` } : {}),
     }).where(eq(heartbeatRuns.id, run.id));
     if (closureTimedOut) await logActivity(tx, { companyId: run.companyId, actorType: "system", actorId: "cost_accounting",
@@ -508,10 +427,7 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
         : "Final usage never arrived and no stop of its provider was verified; the run's known usage was recorded as a lower bound, or as unpriced when it had no price.",
         ...(captureFailed ? { captureFailed: true } : {}),
         timeoutMinutes: ACCOUNTING_CLOSURE_TIMEOUT_MS / 60_000 } }, publications);
-    if (partialReceipt) await logActivity(tx, { companyId: run.companyId, actorType: "system", actorId: "cost_accounting",
-      action: "cost.accounting_partial_receipt", entityType: "heartbeat_run", entityId: run.id, runId: run.id, agentId: run.agentId,
-      details: { reason: "Final usage never became ready for this legacy run; its last usage checkpoint was recorded as a partial receipt. A late receipt will still reconcile it.",
-        waitMinutes: LEGACY_PARTIAL_RECEIPT_WAIT_MS / 60_000 } }, publications);
+    if (partialReceipt) await logActivity(tx, partialReceiptActivity(run), publications);
     return true;
   }), { "budget.accounting.owner": "run" });
   // Only a closed account reaches this gap; an open one returned false above.
@@ -581,13 +497,8 @@ export async function readCostAccountingWork(db: Db, now = Date.now(), receiptDi
         > ${cutoff.toISOString()}::timestamptz - make_interval(secs => ${ACCOUNTING_CLOSURE_TIMEOUT_MS / 1000})`));
   // Wake when a legacy run waiting for its never-ready receipt reaches the
   // partial-receipt bound (or its scheduled retry time, if later).
-  const [legacy] = await db.select({ at: sql<Date | string | null>`min(${legacyPartialReceiptDueAt})` })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.costAccountingPending, true), isNull(heartbeatRuns.costAccountedAt),
-      legacyReceiptNeverReady,
-      // Only future bounds, like the closure wake above.
-      sql`${legacyPartialReceiptDueAt} > ${cutoff.toISOString()}::timestamptz`));
+  const legacyAt = await readLegacyPartialReceiptWakeAt(db, cutoff);
   const closureAt = closure?.at == null ? null : new Date(closure.at).getTime() + ACCOUNTING_CLOSURE_TIMEOUT_MS + 1;
-  const legacyAt = legacy?.at == null ? null : new Date(legacy.at).getTime() + 1;
   const serviceAt = deadline?.at == null ? null : new Date(deadline.at).getTime();
   const nextRunAt = [serviceAt, closureAt, legacyAt].reduce<number | null>((min, at) => at === null ? min : min === null ? at : Math.min(min, at), null);
   const receipts = await indexPendingUsageReceipts(receiptDirectory);

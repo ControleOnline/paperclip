@@ -270,4 +270,10 @@ describe("InboxIssueTrailingColumns cost column", () => {
     container?.remove();
     expect(renderLeading(<InboxIssueTrailingColumns {...baseProps} columns={["cost"]} costUnavailable />)).toBe("—");
   });
+
+  it("renders a placeholder instead of $0 while the cost is loading", () => {
+    const text = renderLeading(<InboxIssueTrailingColumns {...baseProps} columns={["cost"]} costLoading />);
+    expect(text).toBe("…");
+    expect(text).not.toContain("$0.00");
+  });
 });

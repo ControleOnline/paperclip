@@ -11,12 +11,14 @@ export const ISSUE_LIST_COST_CHUNK = 100;
  * All-time cost totals for the rendered rows of a task list, fetched in
  * batches (one request per chunk of ids, never one per row). Returns a map by
  * issue id; rows without usage are absent from the map and render as zero.
+ * `loadedIds` holds the ids whose chunk has loaded, so other rows show a
+ * placeholder instead of a misleading $0.
  */
 export function useIssueListCosts(
   companyId: string | null | undefined,
   issueIds: string[],
   enabled: boolean,
-): { costs: Map<string, CostByIssueId>; loaded: boolean; unavailable: boolean } {
+): { costs: Map<string, CostByIssueId>; loadedIds: Set<string>; loaded: boolean; unavailable: boolean } {
   const chunks = useMemo(() => {
     // Keep display order so loading more rows only adds chunks.
     const unique = [...new Set(issueIds)];
@@ -33,9 +35,15 @@ export function useIssueListCosts(
     })),
   });
   const costs = new Map<string, CostByIssueId>();
-  for (const result of results) for (const row of result.data ?? []) costs.set(row.issueId, row);
+  const loadedIds = new Set<string>();
+  results.forEach((result, index) => {
+    if (!result.isSuccess) return;
+    for (const id of chunks[index] ?? []) loadedIds.add(id);
+    for (const row of result.data ?? []) costs.set(row.issueId, row);
+  });
   return {
     costs,
+    loadedIds,
     loaded: active && results.length > 0 && results.every((result) => result.isSuccess),
     // Readers without company cost access get 403; rows show a placeholder.
     unavailable: results.some((result) => result.isError),
