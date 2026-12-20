@@ -5,5 +5,23 @@
       "description": "Anza kwa kuunda kampuni.",
       "newCompany": "Kampuni Mpya"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Achilia jaribio jipya sasa ({{count}})",
+      "inactiveHint": "Wakala amesitishwa au hafanyi kazi: kuachilia jaribio hakumwendelezi wakala",
+      "dialogTitle": "Achilia jaribio jipya sasa?",
+      "dialogDescription": "Utekelezaji wa {{agent}} unaosubiri kiwango au jaribio jipya: {{count}}. Unarudi kwenye foleni sasa bila kusubiri kuwekwa upya. Kikomo cha utekelezaji mmoja kwa kila wakala bado kinatumika.",
+      "cancel": "Ghairi",
+      "confirm": "Achilia",
+      "successTitle": "Jaribio jipya limeachiliwa",
+      "errorTitle": "Imeshindwa kuachilia jaribio jipya",
+      "result": {
+        "promoted": "Umerudi kwenye foleni: {{count}}",
+        "waiting": "Unasubiri usafishaji: {{count}}",
+        "gateSuppressed": "Umezuiwa na sheria: {{count}}",
+        "alreadyPromoted": "Tayari umeachiliwa: {{count}}"
+      }
+    }
   }
 }
