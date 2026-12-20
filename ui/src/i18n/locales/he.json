@@ -5,5 +5,23 @@
       "description": "התחילו ביצירת חברה.",
       "newCompany": "חברה חדשה"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "שחרר ניסיון חוזר עכשיו ({{count}})",
+      "inactiveHint": "הסוכן מושהה או לא פעיל: שחרור הניסיון החוזר אינו מחדש את הסוכן",
+      "dialogTitle": "לשחרר ניסיון חוזר עכשיו?",
+      "dialogDescription": "הרצות של {{agent}} הממתינות למכסה או לניסיון חוזר: {{count}}. הן חוזרות לתור עכשיו, בלי לחכות לאיפוס. המגבלה של הרצה אחת לכל סוכן עדיין חלה.",
+      "cancel": "ביטול",
+      "confirm": "שחרר",
+      "successTitle": "הניסיון החוזר שוחרר",
+      "errorTitle": "לא ניתן היה לשחרר את הניסיון החוזר",
+      "result": {
+        "promoted": "חזרו לתור: {{count}}",
+        "waiting": "ממתינות לניקוי: {{count}}",
+        "gateSuppressed": "נחסמו על ידי כלל: {{count}}",
+        "alreadyPromoted": "כבר שוחררו: {{count}}"
+      }
+    }
   }
 }

@@ -5,5 +5,23 @@
       "description": "Comienza creando una empresa.",
       "newCompany": "Nueva empresa"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Liberar reintento ahora ({{count}})",
+      "inactiveHint": "Agente en pausa o inactivo: liberar el reintento no lo reanuda",
+      "dialogTitle": "¿Liberar reintento ahora?",
+      "dialogDescription": "Ejecuciones de {{agent}} en espera de cuota o reintento: {{count}}. Vuelven a la cola ahora, sin esperar el reinicio. El límite de una ejecución por agente sigue vigente.",
+      "cancel": "Cancelar",
+      "confirm": "Liberar",
+      "successTitle": "Reintento liberado",
+      "errorTitle": "No se pudo liberar el reintento",
+      "result": {
+        "promoted": "De vuelta en la cola: {{count}}",
+        "waiting": "En espera de limpieza: {{count}}",
+        "gateSuppressed": "Bloqueadas por una regla: {{count}}",
+        "alreadyPromoted": "Ya liberadas: {{count}}"
+      }
+    }
   }
 }

@@ -5,5 +5,23 @@
       "description": "회사를 만들어 시작하세요.",
       "newCompany": "새 회사"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "지금 재시도 해제 ({{count}})",
+      "inactiveHint": "에이전트가 일시 중지되었거나 비활성 상태입니다. 재시도를 해제해도 에이전트는 재개되지 않습니다",
+      "dialogTitle": "지금 재시도를 해제할까요?",
+      "dialogDescription": "할당량 또는 재시도를 기다리는 {{agent}}의 실행: {{count}}. 재설정을 기다리지 않고 지금 대기열로 돌아갑니다. 에이전트당 실행 1개 제한은 계속 적용됩니다.",
+      "cancel": "취소",
+      "confirm": "해제",
+      "successTitle": "재시도가 해제되었습니다",
+      "errorTitle": "재시도를 해제할 수 없습니다",
+      "result": {
+        "promoted": "대기열로 복귀: {{count}}",
+        "waiting": "정리 대기 중: {{count}}",
+        "gateSuppressed": "규칙에 의해 차단됨: {{count}}",
+        "alreadyPromoted": "이미 해제됨: {{count}}"
+      }
+    }
   }
 }

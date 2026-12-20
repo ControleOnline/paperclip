@@ -5,5 +5,23 @@
       "description": "Kom i gang ved at oprette en virksomhed.",
       "newCompany": "Ny virksomhed"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Frigiv genforsøg nu ({{count}})",
+      "inactiveHint": "Agenten er sat på pause eller inaktiv: frigivelse genoptager ikke agenten",
+      "dialogTitle": "Frigiv genforsøg nu?",
+      "dialogDescription": "Kørsler for {{agent}}, der venter på kvote eller genforsøg: {{count}}. De vender tilbage til køen nu uden at vente på nulstillingen. Grænsen på én kørsel pr. agent gælder stadig.",
+      "cancel": "Annuller",
+      "confirm": "Frigiv",
+      "successTitle": "Genforsøg frigivet",
+      "errorTitle": "Kunne ikke frigive genforsøget",
+      "result": {
+        "promoted": "Tilbage i køen: {{count}}",
+        "waiting": "Venter på oprydning: {{count}}",
+        "gateSuppressed": "Blokeret af en regel: {{count}}",
+        "alreadyPromoted": "Allerede frigivet: {{count}}"
+      }
+    }
   }
 }

@@ -5,5 +5,23 @@
       "description": "Get started by creating an organization.",
       "newCompany": "New Organization"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Release retry now ({{count}})",
+      "inactiveHint": "Agent is paused or inactive: releasing the retry does not resume it",
+      "dialogTitle": "Release retry now?",
+      "dialogDescription": "Runs of {{agent}} waiting for quota or retry: {{count}}. They go back to the queue now, without waiting for the reset. The one-run-per-agent limit still applies.",
+      "cancel": "Cancel",
+      "confirm": "Release",
+      "successTitle": "Retry released",
+      "errorTitle": "Could not release the retry",
+      "result": {
+        "promoted": "Back in queue: {{count}}",
+        "waiting": "Waiting for cleanup: {{count}}",
+        "gateSuppressed": "Blocked by a rule: {{count}}",
+        "alreadyPromoted": "Already released: {{count}}"
+      }
+    }
   }
 }

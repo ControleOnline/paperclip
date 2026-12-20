@@ -5,5 +5,23 @@
       "description": "Mulakan dengan mencipta syarikat.",
       "newCompany": "Syarikat Baharu"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Lepaskan cubaan semula sekarang ({{count}})",
+      "inactiveHint": "Ejen dijeda atau tidak aktif: melepaskan cubaan semula tidak menyambung semula ejen",
+      "dialogTitle": "Lepaskan cubaan semula sekarang?",
+      "dialogDescription": "Larian {{agent}} yang menunggu kuota atau cubaan semula: {{count}}. Larian kembali ke baris gilir sekarang tanpa menunggu tetapan semula. Had satu larian bagi setiap ejen masih terpakai.",
+      "cancel": "Batal",
+      "confirm": "Lepaskan",
+      "successTitle": "Cubaan semula dilepaskan",
+      "errorTitle": "Tidak dapat melepaskan cubaan semula",
+      "result": {
+        "promoted": "Kembali dalam baris gilir: {{count}}",
+        "waiting": "Menunggu pembersihan: {{count}}",
+        "gateSuppressed": "Disekat oleh peraturan: {{count}}",
+        "alreadyPromoted": "Sudah dilepaskan: {{count}}"
+      }
+    }
   }
 }
