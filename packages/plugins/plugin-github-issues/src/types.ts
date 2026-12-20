@@ -21,6 +21,7 @@ export type RoutingRuleKind =
   | "comment_command"
   | "label"
   | "agent_label"
+  | "delivery_gates"
   | "project_column"
   | "state"
   | "user_mapping"
@@ -161,6 +162,8 @@ export interface TaskLink {
   humanRelease?: { login: string; at: string; column: string | null; previousStatus: string } | null;
   /** The column the orchestrator itself moved the issue to, and the humans assigned at that move (#190). */
   agentHandOn?: { column: string; humans: string[] } | null;
+  /** Human assignees seen at the last inbound pass, normalized; the hand-on snapshots them (#190). */
+  seenHumans?: string[] | null;
   statusDetail: string | null;
   routing: { ruleKind: RoutingRuleKind; agentId: string; fingerprint: string };
   importedCommentIds: string[];

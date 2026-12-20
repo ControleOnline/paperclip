@@ -1,5 +1,6 @@
 import type { ImportBody, ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } from "./types.js";
 import { parseGovernanceSource, type GovernanceSource } from "./governance.js";
+import { parseDesignPolicy, type DesignPolicy } from "./design.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -25,12 +26,23 @@ export interface AdmissionConfig {
   /** Agent (name or ID) whose active task stops every new admission to other agents. */
   exclusiveAgent: string | null;
   /**
-   * Agents (names or IDs) in priority order, highest first. An agent in the list
-   * receives a new task only while no agent before it has an open task or a
-   * candidate waiting this poll, so one task runs to the end of the pipeline
-   * before the next one starts. Agents outside the list are not gated.
+   * Agents (names or IDs) in priority order, highest first. With
+   * stageGate "pipeline" an agent in the list receives a new task only while
+   * no agent before it has a live open task or a candidate waiting this poll,
+   * so one task runs to the end of the pipeline before the next one starts.
+   * With stageGate "priority" the list only orders admission and dispatch:
+   * every agent may hold its own task in parallel (#280). Agents outside
+   * the list are not gated either way.
    */
   stages: string[];
+  /** How admission.stages gates new tasks. Default "pipeline". */
+  stageGate: "pipeline" | "priority";
+  /**
+   * Each poll also wakes idle agents that already hold a todo task, in stage
+   * order, so a queue admitted earlier never waits for a GitHub change to
+   * move (#280). Default false.
+   */
+  dispatchOnPoll: boolean;
 }
 
 export interface RoutingRuleConfig {
@@ -45,6 +57,18 @@ export interface TransitionMappingEntry {
   addLabels: string[];
   removeLabels: string[];
   column: string | null;
+  /**
+   * Hand-on/hand-off guards (#280): onlyAgents/excludeAgents match the
+   * assignee by name, URL key or ID; requireLabels must all be on the GitHub
+   * issue; fromColumns lists the project columns the move may start from
+   * (null = forward-only along project.columns). Labels and column apply
+   * together or not at all. Backlog/Blocked are human columns and are never
+   * moved out of, whatever fromColumns says.
+   */
+  onlyAgents: string[];
+  excludeAgents: string[];
+  requireLabels: string[];
+  fromColumns: string[] | null;
 }
 
 export interface WriteBackPolicy {
@@ -149,6 +173,11 @@ export interface GitHubConnectorConfig {
    * status lists, repositories and admission. null = the panel alone.
    */
   governance: GovernanceSource | null;
+  /**
+   * Design/UX gate for tasks without UI (#268): the classifier that adds
+   * agent:design-ux:design-nao-aplicavel on admission. Optional: absent = defaults.
+   */
+  design?: DesignPolicy;
 }
 
 export interface ParsedConfig {
@@ -185,6 +214,8 @@ function parseAdmission(value: unknown): AdmissionConfig {
     priority: strings(raw.priority).map(normalizeName),
     exclusiveAgent: optStr(raw.exclusiveAgent),
     stages: strings(raw.stages),
+    stageGate: raw.stageGate === "priority" ? "priority" : "pipeline",
+    dispatchOnPoll: raw.dispatchOnPoll === true,
   };
 }
 
@@ -324,7 +355,17 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
   for (const entry of records(writeBackRaw.transitions)) {
     const paperclipStatus = str(entry.paperclipStatus);
     if (!paperclipStatus) continue;
-    const t = { paperclipStatus, addLabels: strings(entry.addLabels), removeLabels: strings(entry.removeLabels), column: optStr(entry.column) };
+    const fromColumns = strings(entry.fromColumns);
+    const t = {
+      paperclipStatus,
+      addLabels: strings(entry.addLabels),
+      removeLabels: strings(entry.removeLabels),
+      column: optStr(entry.column),
+      onlyAgents: strings(entry.onlyAgents),
+      excludeAgents: strings(entry.excludeAgents),
+      requireLabels: strings(entry.requireLabels).map(normalizeName),
+      fromColumns: fromColumns.length > 0 ? fromColumns : null,
+    };
     if (t.addLabels.length === 0 && t.removeLabels.length === 0 && !t.column) continue;
     transitions.push(t);
   }
@@ -398,6 +439,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
       transitions,
     },
     governance: parseGovernanceSource(input.governance, owner, warnings),
+    design: parseDesignPolicy(input.design),
   };
 
   if (config.enabled) {

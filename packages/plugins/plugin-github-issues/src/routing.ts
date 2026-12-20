@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { normalizeName, type GitHubConnectorConfig } from "./config.js";
 import type { ExternalTask, RoutingRuleKind } from "./types.js";
+import { designPolicyOf } from "./design.js";
 
 export interface RoutableAgent {
   id: string;
@@ -120,9 +121,10 @@ function routeNamed(
   name: string,
   usable: (agentId: string, source: string) => boolean,
   decide: (agentId: string, ruleKind: RoutingRuleKind) => RoutingDecision,
+  ruleKind: RoutingRuleKind = "agent_label",
 ): RoutingDecision | null {
   const agent = findAgentByName(agents, name);
-  return agent && usable(agent.id, `design-first ${name}`) ? decide(agent.id, "agent_label") : null;
+  return agent && usable(agent.id, `design-first ${name}`) ? decide(agent.id, ruleKind) : null;
 }
 
 export function parseCommand(body: string): CommentCommand | null {
@@ -167,6 +169,35 @@ export function resolveRoute(
     const agent = findAgentForLabelName(agents, commandAgentName);
     if (agent && usable(agent.id, "comment_command")) return decide(agent.id, "comment_command");
     if (!agent) warnings.push(`comment_command names unknown agent "${commandAgentName}"`);
+  }
+
+  // Delivery gates (#272): when every applicable gate is accepted
+  // (design prototype-accepted or design-nao-aplicavel, developer:done,
+  // qa:accepted, security:accepted) the next owner is DevOps, who builds
+  // the frozen RC, promotes staging and only then moves the task to the
+  // human In Review column. The plugin synthesises this hand-off from the
+  // decision labels themselves: it must not depend on Security remembering
+  // to add agent:devops, nor fall back to the repository/default agent
+  // (api-* -> Developer) when DevOps removed its stage label before moving
+  // the column. It never skips DevOps straight to In Review, never touches
+  // human columns (Backlog/Blocked/In Review/Deploy/Done), never re-calls
+  // DevOps after agent:devops:done, and a SysAdmin/CTO stage still wins
+  // (worker priority SysAdmin > CTO > DevOps).
+  {
+    const labels = task.labels.map((l) => normalizeName(l));
+    const has = (l: string) => labels.includes(l);
+    const column = normalizeName(task.envelope.projectColumn ?? "");
+    const humanColumn = ["backlog", "blocked", "in review", "deploy", "deploy hlg", "done"].includes(column);
+    const designOk = !has("agent:design-ux:prototype-rejected")
+      && (has(designPolicyOf(config).label) || has("agent:design-ux:not-applicable")
+        || has("agent:design-ux:prototype-accepted")
+        || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
+    const gatesReady = designOk && has("agent:developer:done") && has("agent:qa:accepted") && has("agent:security:accepted");
+    const higherStage = has("agent:sysadmin") || has("agent:cto");
+    if (gatesReady && !humanColumn && !higherStage && !has("agent:devops:done") && issueStateKey(task) !== "closed") {
+      const r = routeNamed(agents, "devops", usable, decide, "delivery_gates");
+      if (r) return r;
+    }
   }
 
   // Repository rules (#168): an issue of a repository owned by one agent (for
@@ -219,7 +250,10 @@ export function resolveRoute(
     const routeDesignUx = () => designUx && usable(designUx.id, "design-first design-ux") ? decide(designUx.id, "agent_label") : null;
     const prototypeRejected = has("agent:design-ux:prototype-rejected")
       || has("agent:design:prototype-rejected") || has("agent:ux:prototype-rejected");
-    const prototypeOk = !prototypeRejected && (has("agent:design-ux:prototype-accepted")
+    // #268: agent:design-ux:design-nao-aplicavel (a task without UI, labelled by
+    // the plugin on admission) satisfies the gate like an accepted prototype.
+    const notApplicable = has(designPolicyOf(config).label);
+    const prototypeOk = !prototypeRejected && (notApplicable || has("agent:design-ux:prototype-accepted")
       || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
     if (prototypeRejected) { const r = routeDesignUx(); if (r) return r; }
     const explicitOther = labels.some((l) => /^agent:(qa|security|sysadmin|devops|marketing|marketing-manager|marketing-analyst|cmo|design-ux|design|ux)(:|$)/.test(l) && !l.includes("prototype"));
@@ -240,6 +274,8 @@ export function resolveRoute(
     for (const label of task.labels) {
       if (!label.startsWith(config.agentLabelPrefix)) continue;
       const name = label.slice(config.agentLabelPrefix.length);
+      // A decision label (agent:<role>:<state>) never routes (#268: not-applicable).
+      if (label === designPolicyOf(config).label) continue;
       const agent = name ? findAgentForLabelName(agents, name) : null;
       if (agent && usable(agent.id, `label ${label}`)) return decide(agent.id, "agent_label");
       if (!agent) warnings.push(`label ${label} names unknown agent`);

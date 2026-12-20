@@ -1571,6 +1571,51 @@ export interface PluginIssueAttachmentContent {
 }
 
 /**
+ * A pending tool-action review card (`request_confirmation` whose payload
+ * carries server-owned `toolAction` metadata), as listed by
+ * `ctx.issues.listPendingToolActions`. ControleOnline fork (#127).
+ */
+export interface PluginPendingToolAction {
+  issueId: string;
+  issueIdentifier: string | null;
+  interactionId: string;
+  actionRequestId: string;
+  toolName: string;
+  toolDisplayName: string | null;
+  appDisplayName: string | null;
+  connectionId: string | null;
+  risk: "read" | "write" | "destructive";
+  /** Agent whose tool call opened the review, when known. */
+  requestedByAgentId: string | null;
+  /** True when the card offers "always allow" (remembered permission). */
+  rememberable: boolean;
+  /** True when a formal board approval gates the action; never auto-approvable. */
+  formalApprovalRequired: boolean;
+  /** Gateway-produced arguments summary (already redacted by the gateway). */
+  argumentsSummary: unknown;
+  createdAt: string;
+}
+
+/**
+ * Outcome of `ctx.issues.approveToolAction`. ControleOnline fork (#127).
+ *
+ * - `approved`: this call approved the action (it runs, or is queued to run).
+ * - `already_resolved`: the card was no longer pending; nothing changed.
+ * - `target_changed`: the reviewed target changed (`approved_tool_target_changed`);
+ *   the host declined the card with that reason so the agent is woken to redo it.
+ * - `failed`: the host refused or could not apply; see `errorCode`/`errorMessage`.
+ */
+export interface PluginToolActionApprovalResult {
+  outcome: "approved" | "already_resolved" | "target_changed" | "failed";
+  /** The human member the decision was attributed to. */
+  approverUserId: string | null;
+  rememberedAction: boolean;
+  executionStatus: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+}
+
+/**
  * `ctx.issues` — read and mutate issues plus comments.
  *
  * Requires:
@@ -1586,6 +1631,7 @@ export interface PluginIssueAttachmentContent {
  * - `issue.interactions.create` for `createInteraction`, `suggestTasks`, `askUserQuestions`, `requestConfirmation`, and `requestCheckboxConfirmation`
  * - `issue.interactions.read` for `listInteractions`
  * - `issue.interactions.respond` for `respondInteraction`
+ * - `tool.actions.approve` for `listPendingToolActions` and `approveToolAction`
  * - `issue.attachments.read` for `listAttachments` and `getAttachmentContent`
  * - `issue.documents.read` for `documents.list` and `documents.get`
  * - `issue.documents.write` for `documents.upsert` and `documents.delete`
@@ -1785,6 +1831,31 @@ export interface PluginIssuesClient {
     input: { action: "accept" | "reject"; actorUserId?: string; reason?: string | null },
     companyId: string,
   ): Promise<{ interaction: IssueThreadInteraction; applied: boolean }>;
+  /**
+   * List pending tool-action review cards of a company (optionally one issue).
+   * Requires `tool.actions.approve`. ControleOnline fork (#127).
+   */
+  listPendingToolActions(input: {
+    companyId: string;
+    issueId?: string;
+    limit?: number;
+  }): Promise<PluginPendingToolAction[]>;
+  /**
+   * Approve a pending tool-action review card on behalf of an active human
+   * member. Requires `tool.actions.approve`. ControleOnline fork (#127).
+   *
+   * Only cards with server-owned `payload.toolAction` are accepted; any other
+   * card kind is refused. `actorUserId` is optional: without it the host uses
+   * the company's default responsible user, then its oldest active owner. The
+   * host re-verifies the approver is an active, non-viewer human member.
+   */
+  approveToolAction(input: {
+    companyId: string;
+    issueId: string;
+    interactionId: string;
+    actorUserId?: string | null;
+    rememberAction?: boolean;
+  }): Promise<PluginToolActionApprovalResult>;
   /** List attachment metadata for an issue. Requires `issue.attachments.read`. */
   listAttachments(issueId: string, companyId: string): Promise<IssueAttachment[]>;
   /**

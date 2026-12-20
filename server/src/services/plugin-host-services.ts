@@ -77,6 +77,7 @@ import {
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
 import { createDbPluginConnectionTokens } from "./plugin-connection-tokens.js";
 import { logActivity } from "./activity-log.js";
+import { createPluginToolActionApproval, type PluginToolActionApprovalDeps } from "./plugin-tool-action-approval.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -670,6 +671,9 @@ export function buildHostServices(
     pluginWorkerManager?: PluginWorkerManager;
     manifest?: import("@paperclipai/shared").PaperclipPluginManifestV1;
     heartbeatRuntimeEnv?: Record<string, string | undefined>;
+    /** Tool gateway review paths for `tool.actions.approve` (fork #127). */
+    approveToolActionRequest?: PluginToolActionApprovalDeps["approveToolActionRequest"];
+    declineToolActionRequest?: PluginToolActionApprovalDeps["declineToolActionRequest"];
   } = {},
 ): HostServices & { dispose(): void } {
   const registry = pluginRegistryService(db);
@@ -1028,6 +1032,13 @@ export function buildHostServices(
       throw new Error(`actorUserId "${userId}" has viewer (read-only) access and cannot take this write action`);
     }
   };
+
+  const toolActionApproval = createPluginToolActionApproval({
+    db,
+    approveToolActionRequest: options.approveToolActionRequest,
+    declineToolActionRequest: options.declineToolActionRequest,
+    requireActiveHumanMember: (companyId, userId) => requireActiveHumanMember(companyId, userId),
+  });
 
   /**
    * Wake the assignee of a continuation issue after a plugin-relayed board-user
@@ -2134,9 +2145,22 @@ export function buildHostServices(
         if (patch.reviewerAgentId !== undefined) {
           const reviewerAgentId = typeof patch.reviewerAgentId === "string" && patch.reviewerAgentId ? patch.reviewerAgentId : null;
           delete patch.reviewerAgentId;
-          if (existing.executionState) throw new Error("Cannot change the reviewer of an issue with a review in progress");
-          const assigneeAgentId = typeof patch.assigneeAgentId === "string" ? patch.assigneeAgentId : existing.assigneeAgentId ?? null;
-          patch.executionPolicy = await pluginReviewerPolicy(existing.executionPolicy ?? null, reviewerAgentId, assigneeAgentId, companyId);
+          if (existing.executionState) {
+            // #266: asking for the reviewer the issue already has is not a
+            // change; drop it so the rest of the patch applies. A real change
+            // during a review still fails.
+            const currentReviewers = (normalizeIssueExecutionPolicy(existing.executionPolicy ?? null)?.stages ?? [])
+              .filter((stage) => stage.type === "review")
+              .flatMap((stage) => stage.participants.map((p) => (p as { agentId?: string | null }).agentId ?? null))
+              .filter((id): id is string => Boolean(id));
+            const unchanged = reviewerAgentId
+              ? currentReviewers.length === 1 && currentReviewers[0] === reviewerAgentId
+              : currentReviewers.length === 0;
+            if (!unchanged) throw new Error("Cannot change the reviewer of an issue with a review in progress");
+          } else {
+            const assigneeAgentId = typeof patch.assigneeAgentId === "string" ? patch.assigneeAgentId : existing.assigneeAgentId ?? null;
+            patch.executionPolicy = await pluginReviewerPolicy(existing.executionPolicy ?? null, reviewerAgentId, assigneeAgentId, companyId);
+          }
         }
         if (patch.originKind !== undefined) {
           patch.originKind = normalizePluginOriginKind(patch.originKind);
@@ -2803,6 +2827,17 @@ export function buildHostServices(
         });
 
         return { interaction: resolved as any, applied: true };
+      },
+      async listPendingToolActions(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        return toolActionApproval.listPending({ ...params, companyId });
+      },
+      async approveToolAction(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        requireInCompany("Issue", await issues.getById(params.issueId), companyId);
+        return toolActionApproval.approve({ ...params, companyId });
       },
       async listAttachments(params) {
         const companyId = ensureCompanyId(params.companyId);

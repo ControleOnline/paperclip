@@ -187,7 +187,7 @@ import type {
   AgentToolDescriptor,
   PluginToolDispatcher,
 } from "./plugin-tool-dispatcher.js";
-import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
+import { logActivity, publishActivity, publishPluginDomainEvent, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import { secretService } from "./secrets.js";
 import { connectionGrantCredentialRef, resolveConnectionGrantSecret } from "./connection-credentials.js";
 import { railwayCommandBudgetMs, createRailwayClient, isRailwayConnection, isRailwayEndpoint, isRailwayToolBlocked, normalizeRailwayToolName, RAILWAY_API_URL, RAILWAY_TOOL_PREFIX, RailwayError } from "./railway.js";
@@ -3206,6 +3206,26 @@ export function createToolGatewayService(
           interactionId: interaction.id,
         })
         .onConflictDoNothing();
+    });
+
+    // ControleOnline fork (#127): tell plugins a signed tool review is waiting
+    // (e.g. the auto-approval plugin). Ids only; plugins re-read the card.
+    publishPluginDomainEvent({
+      eventId: randomUUID(),
+      eventType: "issue.tool_action.review_requested",
+      occurredAt: new Date().toISOString(),
+      actorId: input.session.agentId ?? input.session.actorId ?? undefined,
+      actorType: input.session.agentId ? "agent" : "system",
+      entityId: input.session.issueId!,
+      entityType: "issue",
+      companyId: input.session.companyId,
+      payload: {
+        interactionId: interaction.id,
+        actionRequestId: actionRequest.id,
+        toolName: input.tool.name,
+        agentId: input.session.agentId ?? null,
+        formalApprovalRequired: formalApprovalId !== null,
+      },
     });
 
     await writeToolCallEvent({
