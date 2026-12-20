@@ -53,6 +53,8 @@ const PRODUCTION_LABEL = "agent:devops:production";
 const DEPLOY_COLUMNS = new Set(["deploy", "deploy hlg"]);
 /** A queued Deploy wake that has not started yet counts as in flight for this long. */
 const DEPLOY_WAKE_GRACE_MS = 5 * 60_000;
+/** Statuses a release hold parks in backlog (agents-brain-community#538). */
+const RELEASE_HOLD_PARKS = new Set(["todo", "in_progress", "blocked"]);
 
 function reviewerIds(issue: Issue): string[] {
   return (issue.executionPolicy?.stages ?? [])
@@ -1193,6 +1195,9 @@ export class SyncEngine {
     // delivery tags, not a hand-off. They never reassign, reopen or wake.
     if (task.state.category === "terminal") return issue;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
+    // Handled before the fingerprint check so tasks already looping when this
+    // shipped (labels unchanged since the repository fallback) are parked too.
+    if (route.ruleKind === "release_hold") return this.applyReleaseHold(link, issue, route);
     if (!route.agentId) return issue;
     // #236: the fingerprint covers labels/column/assignee only, so it does not
     // change when a deploy or a code fix alters the decision for an issue that
@@ -1309,6 +1314,30 @@ export class SyncEngine {
       && !issue.assigneeUserId
       && issue.assigneeAgentId !== route.agentId
       && link.routing.agentId !== route.agentId;
+  }
+
+  /**
+   * agents-brain-community#538: an issue waiting in a frozen RC has no work
+   * for any agent. Park the task once (backlog, owned by DevOps when it is not
+   * checked out) and wake nobody, so no owner loops on continuation wakes. A
+   * new stage label later re-activates it through applyLabelRoute.
+   */
+  private async applyReleaseHold(link: TaskLink, issue: Issue, route: RoutingDecision): Promise<Issue> {
+    if (link.routing.ruleKind === "release_hold") return issue;
+    for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
+    link.routing = { ruleKind: "release_hold", agentId: route.agentId ?? link.routing.agentId, fingerprint: route.fingerprint };
+    const patch: Parameters<PluginContext["issues"]["update"]>[1] = {};
+    if (RELEASE_HOLD_PARKS.has(issue.status)) patch.status = "backlog";
+    const checkedOut = Boolean(issue.checkoutRunId || issue.executionRunId);
+    if (route.agentId && issue.assigneeAgentId !== route.agentId && !checkedOut) {
+      patch.assigneeAgentId = route.agentId;
+      patch.reviewerAgentId = await this.reviewerFor(route.agentId);
+    }
+    if (Object.keys(patch).length === 0) return issue;
+    const updated = await this.updateIssue(issue.id, patch);
+    if (patch.status) link.baseSnapshot.paperclipStatus = "backlog";
+    await this.comment(issue.id, `GitHub ${link.externalKey} is in a frozen RC (rc/* label, every delivery gate accepted, no stage label): this is homologation, not new work, so no agent is woken and the task waits in backlog. It resumes when a stage label (agent:<role>) is applied, a gate is reopened or the issue is closed after production.`);
+    return updated;
   }
 
   private async applyAssignment(link: TaskLink, issue: Issue, route: RoutingDecision): Promise<Issue> {
