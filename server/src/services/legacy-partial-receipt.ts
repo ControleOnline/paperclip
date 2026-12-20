@@ -46,7 +46,7 @@ export const PARTIAL_RECEIPT_EVIDENCE = `final usage never became ready; settled
 /** "partial" only names a checkpoint whose money is known: a priced charge or
  * subscription-included usage. Billable usage without a price stays "unpriced"
  * so it keeps counting as unavailable cost instead of settling as US$ 0. */
-export function partialReceiptCostStatus(input: { costUsd: number | null; billingType: string; hasBillableEvidence: boolean }) {
+export function partialReceiptCostStatus(input: { costUsd: string | number | null; billingType: string; hasBillableEvidence: boolean }) {
   return input.costUsd === null && input.billingType !== "subscription_included" && input.hasBillableEvidence
     ? "unpriced" as const : "partial" as const;
 }
