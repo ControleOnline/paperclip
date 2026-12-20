@@ -1655,6 +1655,8 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "GET /api/instance/server-metrics",
   "GET /api/instance/storage",
   "POST /api/instance/storage/migration",
+  "GET /api/instance/maintenance",
+  "POST /api/instance/maintenance/auto-update/check",
   "POST /api/admin/users/{userId}/promote-instance-admin",
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
@@ -1716,6 +1718,7 @@ const CREATED_OPERATIONS = new Set([
 
 const ACCEPTED_OPERATIONS = new Set([
   "POST /api/instance/storage/migration",
+  "POST /api/instance/maintenance/auto-update/check",
   "POST /api/companies/{companyId}/email/send",
   "POST /api/companies/import",
   "POST /api/health/dev-server/restart",
@@ -5490,6 +5493,16 @@ registry.registerPath({
     401: r.unauthorized,
     404: r.notFound,
   },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/projects/{id}/workspaces/{workspaceId}/branch-sync",
+  tags: ["projects"],
+  summary: "Sync a project workspace checkout with its configured branch",
+  description: "Pulls the configured branch into the workspace's local checkout and returns the refreshed workspace. Requires project read and workspace write access. Returns 422 when branch sync or a local checkout path is not configured.",
+  request: { params: z.object({ id: z.string(), workspaceId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
 });
 
 registry.registerPath({
@@ -10522,6 +10535,26 @@ registry.registerPath({
     body: jsonBody(z.object({ provider: z.enum(["local_disk", "s3", "database"]), removeSource: z.boolean().optional() })),
   },
   responses: { 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict },
+});
+
+// ─── Instance maintenance ─────────────────────────────────────────────────────
+
+registry.registerPath({
+  method: "get",
+  path: "/api/instance/maintenance",
+  tags: ["instance"],
+  summary: "Get auto-update and backup maintenance status",
+  description: "Instance admins only, self-hosted instances only (cloud-managed instances receive 403). Returns the auto-update settings and state and the database backup history shown in the instance settings panel.",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/instance/maintenance/auto-update/check",
+  tags: ["instance"],
+  summary: "Check for an update now",
+  description: "Instance admins only, self-hosted instances only. Compares the deployed commit with the configured repository branch. Returns 202 when an update was requested and 200 with the outcome otherwise.",
+  responses: { 200: r.ok(), 202: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
 
 // ─── LLM text endpoints ───────────────────────────────────────────────────────

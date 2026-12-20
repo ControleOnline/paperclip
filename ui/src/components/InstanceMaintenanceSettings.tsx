@@ -61,7 +61,6 @@ export function InstanceMaintenanceSettings({
     queryKey: queryKeys.instance.maintenance,
     queryFn: () => instanceSettingsApi.getMaintenance(),
     refetchInterval: 30_000,
-    retry: false,
   });
 
   const checkMutation = useMutation({
