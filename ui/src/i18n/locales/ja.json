@@ -5,5 +5,23 @@
       "description": "会社を作成して始めましょう。",
       "newCompany": "新しい会社"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "今すぐ再試行を解放 ({{count}})",
+      "inactiveHint": "エージェントは一時停止中または非アクティブです。再試行を解放してもエージェントは再開されません",
+      "dialogTitle": "今すぐ再試行を解放しますか？",
+      "dialogDescription": "クォータまたは再試行を待っている {{agent}} の実行: {{count}}。リセットを待たずに今すぐキューに戻ります。エージェントごとに1件の実行という制限は引き続き適用されます。",
+      "cancel": "キャンセル",
+      "confirm": "解放",
+      "successTitle": "再試行を解放しました",
+      "errorTitle": "再試行を解放できませんでした",
+      "result": {
+        "promoted": "キューに戻った件数: {{count}}",
+        "waiting": "クリーンアップ待ち: {{count}}",
+        "gateSuppressed": "ルールでブロック: {{count}}",
+        "alreadyPromoted": "解放済み: {{count}}"
+      }
+    }
   }
 }

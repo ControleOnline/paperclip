@@ -5,5 +5,23 @@
       "description": "Inizia creando un'azienda.",
       "newCompany": "Nuova azienda"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Rilascia nuovo tentativo ora ({{count}})",
+      "inactiveHint": "Agente in pausa o inattivo: il rilascio non riattiva l'agente",
+      "dialogTitle": "Rilasciare il nuovo tentativo ora?",
+      "dialogDescription": "Esecuzioni di {{agent}} in attesa di quota o nuovo tentativo: {{count}}. Tornano in coda ora, senza attendere il reset. Il limite di un'esecuzione per agente resta valido.",
+      "cancel": "Annulla",
+      "confirm": "Rilascia",
+      "successTitle": "Nuovo tentativo rilasciato",
+      "errorTitle": "Impossibile rilasciare il nuovo tentativo",
+      "result": {
+        "promoted": "Di nuovo in coda: {{count}}",
+        "waiting": "In attesa di pulizia: {{count}}",
+        "gateSuppressed": "Bloccate da una regola: {{count}}",
+        "alreadyPromoted": "Già rilasciate: {{count}}"
+      }
+    }
   }
 }

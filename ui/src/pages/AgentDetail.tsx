@@ -1,5 +1,6 @@
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { AgentModelStatus } from "@/components/agents/AgentProviderLimit";
+import { AgentScheduledRetryRelease } from "@/components/agents/AgentScheduledRetryRelease";
 import { describeError } from "../api/errors";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
 import { grokBotApi } from "@/api/grokBot";
@@ -901,6 +902,7 @@ export function AgentDetail() {
           </div>
           <AgentLifecycleStatus agent={currentAgent} refreshError={lifecycle.isError} onRetry={() => agentAction.mutate("retryLifecycle")} retryPending={agentAction.isPending} />
           <AgentModelStatus agent={agent} />
+          <AgentScheduledRetryRelease agent={currentAgent} companyId={resolvedCompanyId} />
         </div>
         <AgentActionButtons
           agent={currentAgent}

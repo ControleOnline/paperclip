@@ -5,5 +5,23 @@
       "description": "Începeți prin crearea unei companii.",
       "newCompany": "Companie nouă"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Eliberează reîncercarea acum ({{count}})",
+      "inactiveHint": "Agent întrerupt sau inactiv: eliberarea nu reia agentul",
+      "dialogTitle": "Eliberezi reîncercarea acum?",
+      "dialogDescription": "Rulări ale {{agent}} în așteptarea cotei sau a reîncercării: {{count}}. Revin acum în coadă, fără a aștepta resetarea. Limita de o rulare per agent rămâne valabilă.",
+      "cancel": "Anulează",
+      "confirm": "Eliberează",
+      "successTitle": "Reîncercare eliberată",
+      "errorTitle": "Reîncercarea nu a putut fi eliberată",
+      "result": {
+        "promoted": "Înapoi în coadă: {{count}}",
+        "waiting": "În așteptarea curățării: {{count}}",
+        "gateSuppressed": "Blocate de o regulă: {{count}}",
+        "alreadyPromoted": "Deja eliberate: {{count}}"
+      }
+    }
   }
 }
