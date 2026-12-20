@@ -5,5 +5,23 @@
       "description": "Kezdje egy vállalat létrehozásával.",
       "newCompany": "Új vállalat"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Újrapróbálás felszabadítása most ({{count}})",
+      "inactiveHint": "Az ügynök szüneteltetve vagy inaktív: a felszabadítás nem indítja újra",
+      "dialogTitle": "Felszabadítja most az újrapróbálást?",
+      "dialogDescription": "{{agent}} kvótára vagy újrapróbálásra váró futásai: {{count}}. Most visszakerülnek a sorba, a visszaállítás megvárása nélkül. Az ügynökönkénti egy futás korlát továbbra is érvényes.",
+      "cancel": "Mégse",
+      "confirm": "Felszabadítás",
+      "successTitle": "Újrapróbálás felszabadítva",
+      "errorTitle": "Nem sikerült felszabadítani az újrapróbálást",
+      "result": {
+        "promoted": "Újra a sorban: {{count}}",
+        "waiting": "Takarításra vár: {{count}}",
+        "gateSuppressed": "Szabály által blokkolva: {{count}}",
+        "alreadyPromoted": "Már felszabadítva: {{count}}"
+      }
+    }
   }
 }

@@ -5,5 +5,23 @@
       "description": "Comece por criar uma empresa.",
       "newCompany": "Nova empresa"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Libertar nova tentativa agora ({{count}})",
+      "inactiveHint": "Agente em pausa ou inativo: libertar a nova tentativa não retoma o agente",
+      "dialogTitle": "Libertar nova tentativa agora?",
+      "dialogDescription": "Execuções de {{agent}} à espera de quota ou nova tentativa: {{count}}. Voltam para a fila agora, sem esperar pela reposição. O limite de uma execução por agente mantém-se.",
+      "cancel": "Cancelar",
+      "confirm": "Libertar",
+      "successTitle": "Nova tentativa libertada",
+      "errorTitle": "Não foi possível libertar a nova tentativa",
+      "result": {
+        "promoted": "De volta à fila: {{count}}",
+        "waiting": "À espera de limpeza: {{count}}",
+        "gateSuppressed": "Bloqueadas por regra: {{count}}",
+        "alreadyPromoted": "Já libertadas: {{count}}"
+      }
+    }
   }
 }

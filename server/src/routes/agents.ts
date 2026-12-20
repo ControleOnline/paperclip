@@ -6045,6 +6045,61 @@ export function agentRoutes(
     res.json(redactAgentRowForResponse(agent));
   });
 
+  router.get("/agents/:id/scheduled-retries", async (req, res) => {
+    const id = req.params.id as string;
+    const existing = await getAccessibleAgent(req, res, id);
+    if (!existing) {
+      return;
+    }
+    const runs = await heartbeat.listAgentScheduledRetries({ companyId: existing.companyId, agentId: existing.id });
+    res.json({ total: runs.length, runs });
+  });
+
+  // Manual escape hatch for stale quota / pool-wait retries (paperclip#170).
+  // It only moves this agent's scheduled_retry runs into the normal dispatch
+  // queue; it never resumes a paused agent or bypasses the per-agent cap.
+  router.post("/agents/:id/scheduled-retries/release", async (req, res) => {
+    assertBoard(req);
+    const id = req.params.id as string;
+    const existing = await getAccessibleAgent(req, res, id);
+    if (!existing) {
+      return;
+    }
+    const inactive = ["paused", "terminated", "pending_approval"];
+    const lifecycleState = (existing as { lifecycleState?: string }).lifecycleState;
+    if (inactive.includes(existing.status) || (lifecycleState && inactive.includes(lifecycleState))) {
+      res.status(409).json({ error: "Agent is not active; releasing retries does not resume it" });
+      return;
+    }
+
+    const actor = getActorInfo(req);
+    const result = await heartbeat.retryAgentScheduledRetriesNow({
+      companyId: existing.companyId,
+      agentId: existing.id,
+      actor: { actorType: actor.actorType, actorId: actor.actorId },
+    });
+
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: existing.id,
+      action: "agent.scheduled_retries_released",
+      entityType: "agent",
+      entityId: existing.id,
+      details: {
+        total: result.total,
+        promoted: result.promoted,
+        waiting: result.waiting,
+        gateSuppressed: result.gateSuppressed,
+        alreadyPromoted: result.alreadyPromoted,
+        runIds: result.runs.map((run) => run.runId),
+      },
+    });
+
+    res.json(result);
+  });
+
   router.post("/agents/:id/approve", async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
