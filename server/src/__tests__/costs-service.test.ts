@@ -750,6 +750,9 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       equivalentUnpricedRunCount: 0,
       equivalentUnpricedModels: [],
       equivalentByModel: [],
+      byAgent: [],
+      byRun: [],
+      byRunTotalCount: 0,
     });
   });
 

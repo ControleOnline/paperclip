@@ -15,6 +15,10 @@ const explanations: Record<CostDataQualityReason, { label: string; description: 
     label: "Billing category unknown",
     description: "This run did not identify API or subscription billing. Any recorded charges are included in the inference ledger. For future runs, select an AI connection in the agent’s configuration so Paperclip can identify its billing.",
   },
+  inferred_billing: {
+    label: "Billing inferred — no AI connection",
+    description: "This agent has no AI connection selected, so the run did not report its billing. Paperclip inferred the provider and subscription billing from the agent’s adapter and model. Select an AI connection in the agent’s configuration so future runs report their billing directly.",
+  },
   missing_model: {
     label: "Model not reported",
     description: "Token usage was recorded without a model, so Paperclip cannot estimate its cost. Select an explicit model in the agent’s configuration for future runs. Changing settings will not reprice this past run.",
@@ -37,13 +41,16 @@ const explanations: Record<CostDataQualityReason, { label: string; description: 
   },
 };
 
-export function CostDataQualityNotice({ companyId, from, to, reportKey, unpricedCount, pendingCount, unknownBillingCount }: {
+export function CostDataQualityNotice({ companyId, from, to, reportKey, unpricedCount, pendingCount, unknownBillingCount, inferredBillingCount = 0 }: {
   companyId: string; from?: string; to?: string; reportKey: readonly unknown[];
   unpricedCount: number; pendingCount: number; unknownBillingCount: number;
+  /** Receipts whose billing was inferred because the agent has no AI connection. */
+  inferredBillingCount?: number;
 }) {
   const [open, setOpen] = useState(false);
   const unavailableCount = unpricedCount + pendingCount;
-  const hasCostGaps = unavailableCount > 0 || unknownBillingCount > 0;
+  // Inferred billing is not a cost gap, but the agent still needs an AI connection.
+  const hasCostGaps = unavailableCount > 0 || unknownBillingCount > 0 || inferredBillingCount > 0;
   const detailsId = useId();
   const client = useQueryClient();
   const { pushToast } = useToastActions();
@@ -69,7 +76,9 @@ export function CostDataQualityNotice({ companyId, from, to, reportKey, unpriced
   });
   const label = unavailableCount > 0
     ? `${unavailableCount} run ${unavailableCount === 1 ? "cost" : "costs"} unavailable`
-    : `${unknownBillingCount} billing ${unknownBillingCount === 1 ? "type" : "types"} unknown`;
+    : unknownBillingCount > 0
+      ? `${unknownBillingCount} billing ${unknownBillingCount === 1 ? "type" : "types"} unknown`
+      : `${inferredBillingCount} billing ${inferredBillingCount === 1 ? "type" : "types"} inferred — no AI connection`;
 
   const groups = new Map<string | null, {
     agent: { id?: string; name: string; appearance?: CostDataQualityItem["agentAppearance"] };
