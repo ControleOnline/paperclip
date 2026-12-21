@@ -110,8 +110,8 @@ const manifest: PaperclipPluginManifestV1 = {
       },
       appId: {
         type: "string",
-        title: "GitHub App ID",
-        description: "Numeric App ID shown on the App's settings page (About > App ID).",
+        title: "GitHub App number",
+        description: "The number shown on the App's settings page (About > App ID).",
         "x-paperclip-section": "connection",
         "x-paperclip-show-when": { field: "authMode", equals: "app" },
       },
