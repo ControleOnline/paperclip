@@ -233,6 +233,21 @@ export function resolveRoute(
           if (stage && usable(stage.id, `stage label ${label}`)) return decide(stage.id, "agent_label");
         }
       }
+      // agents-brain-community#570: the repository rule picks the first owner
+      // only. Past delivery, with no stage label (DevOps removes agent:devops
+      // when it moves the card to In Review), the release columns belong to
+      // DevOps: a configured project_column rule (Deploy HLG / Deploy, the
+      // human authorization) wins over the repository owner. Otherwise the
+      // owner (CTO) picks the task up again and its hand-on moves the card
+      // out of Deploy, undoing the human authorization (paperclip#233).
+      // In Review stays a human column here (#272); DevOps keeps its stage
+      // label there until production instead.
+      const column = normalizeName(task.envelope.projectColumn ?? "");
+      if (column && issueStateKey(task) !== "closed") {
+        for (const rule of config.routingRules.filter((r) => r.enabled && r.kind === "project_column")) {
+          if (normalizeName(rule.match) === column && usable(rule.agentId, `project_column ${rule.match}`)) return decide(rule.agentId, "project_column");
+        }
+      }
       for (const rule of repositoryRules) {
         if (usable(rule.agentId, `repository ${rule.match}`)) return decide(rule.agentId, "repository");
       }
