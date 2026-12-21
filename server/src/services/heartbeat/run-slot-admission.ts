@@ -1,7 +1,7 @@
 import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, notInArray, sql } from "drizzle-orm";
-import { maxConcurrentRunsSql } from "./timer-policy.js";
+import { maxConcurrentRunsSql, outsideInstanceRunLimitSql } from "./timer-policy.js";
 
 export class AgentRunSlotsFull extends Error {
   constructor(readonly agentId: string, readonly running: number, readonly limit: number) {
@@ -19,7 +19,7 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
   const [running] = await tx.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.status, "running"),
     notInArray(heartbeatRuns.id, replaced)));
-  const [agent] = await tx.select({ limit: maxConcurrentRunsSql() }).from(agents)
+  const [agent] = await tx.select({ limit: maxConcurrentRunsSql(), outsideHostLimit: outsideInstanceRunLimitSql() }).from(agents)
     .where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
   if (!agent) return;
   const count = Number(running?.count ?? 0);
@@ -27,8 +27,12 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
   const hostLimit = instanceMaxConcurrentRuns();
   if (hostLimit === null) return;
-  const [hostRunning] = await tx.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.status, "running"), notInArray(heartbeatRuns.id, replaced)));
+  // An agent outside the instance limit (an incident responder, the board
+  // supervisor) starts at once and its runs leave the others' slots alone.
+  if (agent.outsideHostLimit === true) return;
+  const [hostRunning] = await tx.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns)
+    .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
+    .where(and(eq(heartbeatRuns.status, "running"), notInArray(heartbeatRuns.id, replaced), sql`not ${outsideInstanceRunLimitSql()}`));
   const hostCount = Number(hostRunning?.count ?? 0);
   if (hostCount >= hostLimit) throw new AgentRunSlotsFull(run.agentId, hostCount, hostLimit);
 }
@@ -39,6 +43,8 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
  * A small host (memory-bound local CLIs) sets it so concurrent agents queue
  * instead of all starting and timing out together. A run left out stays queued
  * and starts on its agent's next dispatch, like a full per-agent slot.
+ * Agents with `runtimeConfig.heartbeat.outsideInstanceRunLimit` neither wait
+ * for this limit nor count against it.
  */
 export function instanceMaxConcurrentRuns(env: NodeJS.ProcessEnv = process.env): number | null {
   // parseInt would read "2.5" or "2abc" as 2; accept digits only.
