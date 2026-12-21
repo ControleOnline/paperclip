@@ -1,9 +1,5 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { execFile, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { promisify } from "node:util";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
 import { isSupportedNodeVersion, MINIMUM_NODE_VERSION } from "@paperclipai/shared/node-version";
@@ -22,82 +18,25 @@ import {
   type InstallChannel,
   type InstallRecord,
 } from "../install-store.js";
+import { runCommandWithDiagnostics, runGitHubCurl, type CommandRunner } from "./install/command-runner.js";
+import { smokePayload } from "./install/smoke.js";
+import { assertFreeDiskSpace } from "./install/disk-space.js";
+import { assertSourceBuildToolchain, gitBuildEnv } from "./install/toolchain.js";
+import { createBuildLog } from "./install/build-log.js";
+import { installPublishedGitPayload } from "./install/published-payload.js";
 
-const execFileAsync = promisify(execFile);
+// Helpers live in ./install/ to keep this command under the 500-line quality limit;
+// re-exported so existing importers (onboard-service, tests) keep a single entry point.
+export { runCommandWithDiagnostics, smokePayload, assertFreeDiskSpace, assertSourceBuildToolchain, installPublishedGitPayload };
+export type { CommandRunner };
+
 export const PUBLIC_NPM_REGISTRY = "https://registry.npmjs.org";
 const DEFAULT_GITHUB_REPO = "paperclipai/paperclip";
 const EXACT_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 export type InstallOptions = { canary?: boolean; version?: string; ref?: string; repo?: string; yes?: boolean };
 
-export type CommandRunner = (
-  file: string,
-  args: string[],
-  options?: Parameters<typeof execFileAsync>[2],
-) => Promise<{ stdout: string; stderr: string }>;
-
 type ReleasePackageEntry = { dir: string; name: string };
-
-/**
- * Runs a command and captures its output. Unlike execFile, output beyond
- * maxBuffer does not abort the command: only the most recent maxBuffer bytes of
- * each stream are kept, so chatty builds (pnpm install, tar, package builds)
- * cannot fail an update with "maxBuffer length exceeded".
- */
-export async function runCommandWithDiagnostics(
-  file: string,
-  args: string[],
-  options?: Parameters<typeof execFileAsync>[2],
-): Promise<{ stdout: string; stderr: string }> {
-  const limit = typeof options?.maxBuffer === "number" && options.maxBuffer > 0 ? options.maxBuffer : 1024 * 1024;
-  const timeoutMs = typeof options?.timeout === "number" && options.timeout > 0 ? options.timeout : 0;
-  return await new Promise((resolve, reject) => {
-    const child = spawn(file, args, {
-      cwd: options?.cwd as string | undefined,
-      env: options?.env as NodeJS.ProcessEnv | undefined,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const capture = () => {
-      let chunks: Buffer[] = [];
-      let size = 0;
-      return {
-        push(chunk: Buffer) {
-          chunks.push(chunk);
-          size += chunk.length;
-          while (size > limit && chunks.length > 1) size -= chunks.shift()!.length;
-          if (size > limit) {
-            chunks = [chunks[0]!.subarray(chunks[0]!.length - limit)];
-            size = limit;
-          }
-        },
-        text: () => Buffer.concat(chunks).toString("utf8"),
-      };
-    };
-    const out = capture();
-    const err = capture();
-    child.stdout?.on("data", (chunk: Buffer) => out.push(chunk));
-    child.stderr?.on("data", (chunk: Buffer) => err.push(chunk));
-    let timedOut = false;
-    const timer = timeoutMs ? setTimeout(() => { timedOut = true; child.kill("SIGTERM"); }, timeoutMs) : null;
-    child.on("error", (error) => {
-      if (timer) clearTimeout(timer);
-      reject(error);
-    });
-    child.on("close", (code, signal) => {
-      if (timer) clearTimeout(timer);
-      const stdout = out.text();
-      const stderr = err.text();
-      if (code === 0 && !timedOut) return resolve({ stdout, stderr });
-      const reason = timedOut ? `timed out after ${timeoutMs}ms` : signal ? `killed by ${signal}` : `exited with code ${code}`;
-      const tail = stderr.trim().split("\n").slice(-40).join("\n");
-      const error = new Error(`Command failed: ${file} ${args.join(" ")} (${reason})${tail ? `\n${tail}` : ""}`) as Error & { stdout?: string; stderr?: string; code?: number | null };
-      error.stdout = stdout;
-      error.stderr = stderr;
-      error.code = code;
-      reject(error);
-    });
-  });
-}
 
 export function resolveGitInstallWorkspacePackages(checkoutPath: string): ReleasePackageEntry[] {
   const manifestPath = path.join(checkoutPath, "scripts", "release-package-manifest.json");
@@ -185,46 +124,12 @@ export function resolveGitInstallRequest(options: InstallOptions): { repo: strin
   return { repo, ref, pinned: /^[0-9a-f]{7,40}$/i.test(ref) };
 }
 
-async function runGitHubCurl(
-  args: string[],
-  runCommand: CommandRunner,
-  options?: Parameters<CommandRunner>[2],
-): Promise<{ stdout: string; stderr: string }> {
-  // Anonymous GitHub requests are rate-limited per source IP (CI runners and
-  // corporate NAT exhaust the shared quota); honor an ambient token when present.
-  // The token travels via a curl --config file so it never appears in process args.
-  const token = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN;
-  if (!token) return runCommand("curl", args, options);
-  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclipai-gh-"));
-  const configFile = path.join(configDir, "headers");
-  try {
-    fs.writeFileSync(configFile, `header = "Authorization: Bearer ${token}"\n`, { mode: 0o600 });
-    return await runCommand("curl", ["--config", configFile, ...args], options);
-  } finally {
-    fs.rmSync(configDir, { recursive: true, force: true });
-  }
-}
-
 export async function resolveGitHubRef(repo: string, ref: string, runCommand: CommandRunner): Promise<string> {
   const result = await runGitHubCurl(["--fail", "--silent", "--show-error", "--location", "--header", "Accept: application/vnd.github+json", "--header", "User-Agent: paperclipai-install", `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(ref)}`], runCommand, { maxBuffer: 4 * 1024 * 1024 });
   let sha: unknown;
   try { sha = (JSON.parse(result.stdout) as { sha?: unknown }).sha; } catch { throw new Error(`GitHub returned an invalid response while resolving ${repo}@${ref}.`); }
   if (typeof sha !== "string" || !/^[0-9a-f]{40}$/i.test(sha)) throw new Error(`GitHub did not return a full commit SHA for ${repo}@${ref}.`);
   return sha.toLowerCase();
-}
-
-function payloadEntrypoint(payloadPath: string): string {
-  return path.join(payloadPath, "node_modules", "paperclipai", "dist", "index.js");
-}
-
-export async function smokePayload(payloadPath: string, expectedVersion: string, runCommand: CommandRunner): Promise<void> {
-  const entrypoint = payloadEntrypoint(payloadPath);
-  if (!fs.existsSync(entrypoint)) throw new Error(`Installed package is missing its CLI entrypoint: ${entrypoint}`);
-  const result = await runCommand(process.execPath, [entrypoint, "--version"], { maxBuffer: 1024 * 1024 });
-  const reportedVersion = result.stdout.trim().split(/\s+/)[0];
-  if (reportedVersion !== expectedVersion) {
-    throw new Error(`Installed CLI smoke check reported ${reportedVersion || "no version"}; expected ${expectedVersion}.`);
-  }
 }
 
 export async function installNpmPayload(
@@ -281,88 +186,6 @@ export async function installNpmPayload(
     fs.rmSync(stagingPath, { recursive: true, force: true });
     fs.rmSync(npmUserConfigPath, { force: true });
   }
-}
-
-/** A payload takes ~3.5 GB on disk; the download/extract or source build needs headroom on top. */
-const DEFAULT_UPDATE_MIN_FREE_GB = 6;
-const RETAINED_BUILD_LOGS = 5;
-
-/**
- * Refuse to start downloading or building a payload when the payload root does
- * not have enough free space: a half-written payload on a full disk takes the
- * whole host down. PAPERCLIP_UPDATE_MIN_FREE_GB overrides the threshold (0 disables it).
- */
-export function assertFreeDiskSpace(
-  directory: string,
-  env: NodeJS.ProcessEnv = process.env,
-  statfs: (target: string) => { bavail: number | bigint; bsize: number | bigint } = fs.statfsSync,
-): void {
-  const configured = Number.parseFloat(env.PAPERCLIP_UPDATE_MIN_FREE_GB ?? "");
-  const minGb = Number.isFinite(configured) && configured >= 0 ? configured : DEFAULT_UPDATE_MIN_FREE_GB;
-  if (minGb === 0) return;
-  const stats = statfs(directory);
-  const freeBytes = Number(stats.bavail) * Number(stats.bsize);
-  const requiredBytes = minGb * 1024 ** 3;
-  if (freeBytes < requiredBytes) {
-    throw new Error(`Not enough free disk space for the update: ${(freeBytes / 1024 ** 3).toFixed(1)} GB free at ${directory}, at least ${minGb} GB required (a payload takes several GB). Free disk space or set PAPERCLIP_UPDATE_MIN_FREE_GB.`);
-  }
-}
-
-function hasExecutableOnPath(name: string, env: NodeJS.ProcessEnv): boolean {
-  return (env.PATH ?? "").split(path.delimiter).filter(Boolean).some((entry) => {
-    try {
-      fs.accessSync(path.join(entry, name), fs.constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  });
-}
-
-/**
- * The runner package compiles its Rust daemon with cargo unless release
- * artifacts are staged. A production host normally has no Rust toolchain, so
- * fail up front with an actionable message instead of after a long pnpm install.
- */
-export function assertSourceBuildToolchain(checkoutPath: string, env: NodeJS.ProcessEnv, identifier: string): void {
-  const needsCargo = fs.existsSync(path.join(checkoutPath, "packages", "paperclip-runner", "runner", "Cargo.toml"));
-  if (!needsCargo || env.PAPERCLIP_RELEASE_RUNNER_ARTIFACTS_DIR?.trim() || hasExecutableOnPath("cargo", env)) return;
-  throw new Error(`No prebuilt payload is published for ${identifier} yet, and building it from source needs the Rust toolchain (cargo), which this host does not have. Wait for the fork's payload workflow to publish payload-${identifier} and retry, or install cargo.`);
-}
-
-/** Keeps every command and its full output of a source build, so a failed update can be diagnosed. */
-function createBuildLog(paths: ReturnType<typeof resolveInstallStorePaths>, identifier: string) {
-  const logsDir = path.join(paths.cliRoot, "logs");
-  fs.mkdirSync(logsDir, { recursive: true, mode: 0o700 });
-  const logPath = path.join(logsDir, `git-build-${identifier}-${Date.now()}.log`);
-  fs.writeFileSync(logPath, "", { mode: 0o600 });
-  const builds = fs.readdirSync(logsDir).filter((entry) => entry.startsWith("git-build-") && entry.endsWith(".log")).sort((a, b) => fs.statSync(path.join(logsDir, b)).mtimeMs - fs.statSync(path.join(logsDir, a)).mtimeMs);
-  for (const stale of builds.slice(RETAINED_BUILD_LOGS)) fs.rmSync(path.join(logsDir, stale), { force: true });
-  const append = (text: string) => fs.appendFileSync(logPath, text.endsWith("\n") ? text : `${text}\n`);
-  const wrap = (runCommand: CommandRunner): CommandRunner => async (file, args, options) => {
-    append(`$ ${file} ${args.join(" ")}`);
-    try {
-      const result = await runCommand(file, args, options);
-      if (result.stdout) append(result.stdout);
-      if (result.stderr) append(result.stderr);
-      return result;
-    } catch (error) {
-      const failure = error as Error & { stdout?: string; stderr?: string };
-      if (failure.stdout) append(failure.stdout);
-      if (failure.stderr) append(failure.stderr);
-      append(`! ${failure.message ?? String(error)}`);
-      throw error;
-    }
-  };
-  return { logPath, wrap };
-}
-
-function gitBuildEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  const env = { ...process.env, ...extra };
-  // Source builds need devDependencies (esbuild, typescript); ambient NODE_ENV=production
-  // makes pnpm/npm omit them, so the checkout build must not inherit it.
-  delete env.NODE_ENV;
-  return env;
 }
 
 export async function installGitPayload(repo: string, sha: string, runCommand: CommandRunner, paths = resolveInstallStorePaths()): Promise<{ payloadPath: string; reused: boolean; version: string }> {
@@ -439,59 +262,6 @@ export async function installGitPayload(repo: string, sha: string, runCommand: C
     if (error instanceof Error) error.message = `${error.message}\nBuild log: ${buildLog.logPath}`;
     throw error;
   } finally { fs.rmSync(stagingRoot, { recursive: true, force: true }); }
-}
-
-async function sha256File(file: string): Promise<string> {
-  const hash = createHash("sha256");
-  for await (const chunk of fs.createReadStream(file)) hash.update(chunk as Buffer);
-  return hash.digest("hex");
-}
-
-/**
- * ControleOnline fork: a fork's CI publishes each commit's built payload as the
- * release `payload-<sha12>` with a sha256 file. Installing it avoids building
- * on a small host. Returns the payload version, or null when no verified
- * prebuilt payload exists (the caller then builds from source). Set
- * PAPERCLIP_GIT_PREBUILT_PAYLOAD=0 to always build.
- */
-export async function installPublishedGitPayload(
-  repo: string,
-  identifier: string,
-  payloadPath: string,
-  stagingRoot: string,
-  runCommand: CommandRunner,
-): Promise<string | null> {
-  if (process.env.PAPERCLIP_GIT_PREBUILT_PAYLOAD === "0") return null;
-  const asset = `paperclip-payload-${identifier}.tar.gz`;
-  const base = `https://github.com/${repo}/releases/download/payload-${identifier}`;
-  const prebuiltRoot = path.join(stagingRoot, "prebuilt");
-  const archivePath = path.join(stagingRoot, asset);
-  fs.mkdirSync(prebuiltRoot, { recursive: true, mode: 0o700 });
-  try {
-    try {
-      await runGitHubCurl(["--fail", "--silent", "--show-error", "--location", "--output", `${archivePath}.sha256`, `${base}/${asset}.sha256`], runCommand, { maxBuffer: 1024 * 1024 });
-    } catch {
-      return null; // Not published for this commit.
-    }
-    const expected = fs.readFileSync(`${archivePath}.sha256`, "utf8").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
-    if (!/^[0-9a-f]{64}$/.test(expected)) throw new Error(`Published payload checksum for ${identifier} is malformed.`);
-    await runGitHubCurl(["--fail", "--silent", "--show-error", "--location", "--output", archivePath, `${base}/${asset}`], runCommand, { maxBuffer: 4 * 1024 * 1024 });
-    const actual = await sha256File(archivePath);
-    if (actual !== expected) throw new Error(`Published payload ${identifier} failed its sha256 check.`);
-    await runCommand("tar", ["-xzf", archivePath, "-C", prebuiltRoot], { maxBuffer: 4 * 1024 * 1024 });
-    fs.rmSync(archivePath, { force: true });
-    const extracted = path.join(prebuiltRoot, identifier);
-    const metadataPath = path.join(extracted, "node_modules", "paperclipai", "package.json");
-    if (!fs.existsSync(metadataPath)) throw new Error(`Published payload ${identifier} does not contain the paperclipai CLI.`);
-    const metadata = JSON.parse(fs.readFileSync(metadataPath, "utf8")) as { version: string };
-    await smokePayload(extracted, metadata.version, runCommand);
-    fs.renameSync(extracted, payloadPath);
-    return metadata.version;
-  } finally {
-    fs.rmSync(prebuiltRoot, { recursive: true, force: true });
-    fs.rmSync(archivePath, { force: true });
-    fs.rmSync(`${archivePath}.sha256`, { force: true });
-  }
 }
 
 function pathContains(directory: string): boolean {
