@@ -41,6 +41,9 @@ const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
 const LABEL_ROUTES = new Set(["label", "agent_label", "delivery_gates"]);
 // Statuses a label route activates to todo; a finished round is reopened.
 const LABEL_ACTIVATES = new Set(["backlog", "blocked"]);
+// agents-brain-community#571: the last of the six delivery tags. A closed
+// issue that carries it is delivered, so its task is done.
+const PRODUCTION_LABEL = "agent:devops:production";
 
 function reviewerIds(issue: Issue): string[] {
   return (issue.executionPolicy?.stages ?? [])
@@ -1069,6 +1072,9 @@ export class SyncEngine {
    */
   private async reactToComments(link: TaskLink, issue: Issue, task: ExternalTask, fresh: ExternalComment[]): Promise<Issue> {
     if (fresh.length === 0) return issue;
+    // agents-brain-community#571: a note on a closed issue (a production
+    // report) is not a rejection. Only reopening the issue reopens the task.
+    if (task.state.category === "terminal") return issue;
     const symphony = this.deps.config.runMode === "symphony_compatible";
     if (this.deps.config.reopenOnExternalComment && symphony && FINISHED.has(issue.status)) {
       return this.reopen(link, issue, task, fresh, `New GitHub comment on ${this.keyOf(link, task)}`);
@@ -1101,6 +1107,9 @@ export class SyncEngine {
   }
 
   private async syncRouting(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
+    // agents-brain-community#571: labels on a closed issue are the final
+    // delivery tags, not a hand-off. They never reassign, reopen or wake.
+    if (task.state.category === "terminal") return issue;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (!route.agentId) return issue;
     // #236: the fingerprint covers labels/column/assignee only, so it does not
@@ -1199,6 +1208,11 @@ export class SyncEngine {
   private async syncState(link: TaskLink, issue: Issue, task: ExternalTask, fresh: ExternalComment[]): Promise<Issue> {
     const prev = link.baseSnapshot;
     const next = task.state;
+    // agents-brain-community#571: a closed issue that is finished settles the
+    // task on every pass, so links already in a closure conflict heal on the
+    // next reconcile instead of waking the assignee for nothing.
+    const settled = await this.settleClosedIssue(link, issue, task);
+    if (settled) return settled;
     if (normalizeName(prev.stateName) === normalizeName(next.name)) return issue;
     if (link.expectedExternalState && normalizeName(link.expectedExternalState) === normalizeName(next.name)) {
       link.expectedExternalState = null;
@@ -1238,6 +1252,37 @@ export class SyncEngine {
       return issue;
     }
     return issue;
+  }
+
+  /**
+   * agents-brain-community#571: closes the task of a GitHub issue that is
+   * closed and finished: closed as not planned (cancelled), or closed as
+   * completed with the production delivery tag (done). A task with a live run
+   * waits for the run to end; the next pass settles it. Reopening the GitHub
+   * issue reopens the task, so the close is reversible. Returns null when the
+   * issue is open, the task is already closed, or the close is not finished
+   * (that stays a closure conflict for an operator).
+   */
+  private async settleClosedIssue(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue | null> {
+    if (task.state.category !== "terminal" || CLOSED.has(issue.status)) return null;
+    if (issue.executionRunId || issue.checkoutRunId) return null;
+    const notPlanned = task.envelope.stateReason === "not_planned";
+    const delivered = !notPlanned && task.labels.some((l) => normalizeName(l) === PRODUCTION_LABEL);
+    if (!notPlanned && !delivered) return null;
+    const status = notPlanned ? "cancelled" : "done";
+    const why = notPlanned ? "closed as not planned" : `closed as completed with \`${PRODUCTION_LABEL}\``;
+    await this.comment(issue.id, `GitHub ${this.keyOf(link, task)} is ${why}, so this issue is now ${status}. Reopening the GitHub issue reopens it.`);
+    const updated = await this.updateIssue(issue.id, { status });
+    link.baseSnapshot.paperclipStatus = status;
+    const now = this.nowIso();
+    for (const c of link.conflicts) {
+      if (c.status === "open" && c.kind === "closure") {
+        c.status = "resolved";
+        c.resolution = `settled_${status}`;
+      }
+    }
+    if (link.status === "conflict" && !link.conflicts.some((c) => c.status === "open")) transitionLink(link, "healthy", "closure_settled", now);
+    return updated;
   }
 
   /** todo, and the delivery agent when the task still holds a default route. */
