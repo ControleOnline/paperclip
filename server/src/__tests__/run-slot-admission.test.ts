@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { AgentRunSlotsFull, assertAgentRunSlotFree, instanceMaxConcurrentRuns } from "../services/heartbeat/run-slot-admission.js";
 
-// Answers the admission queries in order: agent running count, agent limit,
-// instance running count.
-function fakeTx(answers: Array<Record<string, number>>) {
+// Answers the admission queries in order: agent running count, agent limit
+// (and whether it runs outside the instance limit), instance running count.
+function fakeTx(answers: Array<Record<string, number | boolean>>) {
   const queue = [...answers];
-  const query = { from: () => query, where: async () => [queue.shift()] };
+  const query = { from: () => query, innerJoin: () => query, where: async () => [queue.shift()] };
   return { select: () => query } as unknown as Parameters<typeof assertAgentRunSlotFree>[0];
 }
 
@@ -41,5 +41,24 @@ describe("run slot admission", () => {
     await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1 }, { count: 1 }]), run())).resolves.toBeUndefined();
     await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1 }, { count: 2 }]), run()))
       .rejects.toMatchObject({ name: "AgentRunSlotsFull", running: 2, limit: 2 });
+  });
+
+  it("starts an agent outside the instance limit even when the instance is full", async () => {
+    process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
+    // No instance count is answered: the exempt agent never reads it.
+    await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1, outsideHostLimit: true }]), run()))
+      .resolves.toBeUndefined();
+  });
+
+  it("keeps the agent's own slot limit for an agent outside the instance limit", async () => {
+    process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
+    await expect(assertAgentRunSlotFree(fakeTx([{ count: 1 }, { limit: 1, outsideHostLimit: true }]), run()))
+      .rejects.toMatchObject({ name: "AgentRunSlotsFull", running: 1, limit: 1 });
+  });
+
+  it("still holds other agents at the instance limit", async () => {
+    process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
+    await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1, outsideHostLimit: false }, { count: 1 }]), run()))
+      .rejects.toMatchObject({ name: "AgentRunSlotsFull", running: 1, limit: 1 });
   });
 });
