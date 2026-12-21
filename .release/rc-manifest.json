@@ -1,12 +1,12 @@
 {
-  "branch": "rc/203",
-  "baseMaster": "cc753c2293a09b6b12cfdd97dc3806cab84e65f8",
-  "baseNote": "base = payload instalado em produção (rc/198-233-199, cc753c2293a0). Urgente (ordem do dono, CON-1415): só a #203.",
-  "tasks": [203],
+  "branch": "rc/170-rc.3",
+  "baseMaster": "9494e01425aef65ade1f056fa21bdaca57259e41",
+  "baseNote": "base = payload instalado em produção (rc/203, 9494e01425, install.json 2026-12-21T23:54Z). rc/170-rc.2 (base cc753c2293) removeria #203 se instalada; um deploy concorrente de rc/203 sobrescreveu a instalação da rc.2.",
+  "supersedes": "rc/170-rc.2",
+  "tasks": [170],
   "composition": {
-    "task-203": "cherry-pick -x -m1 6fc6c68f82 (PR #316)"
+    "task-170": "cherry-pick -x -m1 5ca01f2e34 (PR #297) + cherry-pick -x -m1 e41801c4b7 (PR #302); diff idêntico ao de rc/170-rc.2"
   },
-  "excluded": { "rc/570": "em preparo sobre a mesma base cc753c2; a próxima RC precisa partir desta (ou incluir task-203) para não remover a #203 da produção" },
-  "repositories": { "ControleOnline/paperclip": "79f808671588010d67f995f0ee51e1b7ea6413da" },
+  "gates": { "qa": "agent:qa:accepted", "security": "agent:security:accepted" },
   "frozen": true
 }
