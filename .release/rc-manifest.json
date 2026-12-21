@@ -1,0 +1,11 @@
+{
+  "branch": "rc/170",
+  "baseMaster": "f9fb23d8cb03f5aa75230a68265d7bb13c56e1b7",
+  "baseNote": "base = payload instalado em produção (rc/225-204-177, f9fb23d8cb03). Independente de rc/198-233-199: a RC promovida por último precisa de rc.N+1 rebaseada na outra.",
+  "tasks": [170],
+  "composition": {
+    "task-170": "cherry-pick -x -m1 592e5d8d2e (PR #297) + cherry-pick -x -m1 78c291856d (PR #302)"
+  },
+  "gates": { "qa": "agent:qa:accepted", "security": "agent:security:accepted" },
+  "frozen": true
+}
