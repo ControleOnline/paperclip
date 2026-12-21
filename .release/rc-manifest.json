@@ -1,0 +1,14 @@
+{
+  "branch": "rc/198-233-199",
+  "baseMaster": "f9fb23d8cb03f5aa75230a68265d7bb13c56e1b7",
+  "baseNote": "base = payload instalado em produção (rc/225-204-177, f9fb23d8cb03)",
+  "tasks": [198, 233, 199],
+  "composition": {
+    "task-198": "cherry-pick -x -m1 4fcb0c1514 (PR #293)",
+    "task-233": "cherry-pick -x -m1 675a0d6b58 (PR #294)",
+    "task-199": "cherry-pick -x -m1 506eddd802 (PR #299)"
+  },
+  "excluded": { "task-209": "cherry-pick de 82fd67f96 conflita: depende da refatoração do scheduler de #170 (Ready, fora do Deploy)" },
+  "repositories": { "ControleOnline/paperclip": "0c00c2c5aeef02bb9994bebeadaac4d0ace0b3eb" },
+  "frozen": true
+}
