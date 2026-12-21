@@ -2326,6 +2326,16 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                   className={inputClass}
                 />
               </Field>
+              <ToggleField
+                label="Outside the instance run limit"
+                hint={help.outsideInstanceRunLimit}
+                checked={eff(
+                  "heartbeat",
+                  "outsideInstanceRunLimit",
+                  heartbeat.outsideInstanceRunLimit === true,
+                )}
+                onChange={(v) => mark("heartbeat", "outsideInstanceRunLimit", v)}
+              />
               <div className="rounded-md border border-border/70 px-3 py-2">
                 <ToggleField
                   label="Continue after max-turn stop"

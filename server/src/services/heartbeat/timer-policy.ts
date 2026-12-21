@@ -33,6 +33,14 @@ export function maxConcurrentRunsSql(): SQL<number> {
     else ${HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT} end)`;
 }
 
+/**
+ * True when the agent runs outside `PAPERCLIP_MAX_CONCURRENT_RUNS`
+ * (`runtimeConfig.heartbeat.outsideInstanceRunLimit`), read in SQL.
+ */
+export function outsideInstanceRunLimitSql(): SQL<boolean> {
+  return sql<boolean>`coalesce((${agents.runtimeConfig}->'heartbeat'->'outsideInstanceRunLimit') = 'true'::jsonb, false)`;
+}
+
 export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSelect): boolean {
   const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
   if (!record(agent.runtimeConfig)) return false;
@@ -40,7 +48,7 @@ export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSele
   if (heartbeat === undefined) return true;
   if (!record(heartbeat)) return false;
   for (const key of ["enabled", "wakeOnDemand", "wakeOnAssignment", "wakeOnOnDemand", "wakeOnAutomation",
-    "skipTimerWhenNoActionableWork", "requireActionableTimerWork", "issueOnlyTimer"]) {
+    "skipTimerWhenNoActionableWork", "requireActionableTimerWork", "issueOnlyTimer", "outsideInstanceRunLimit"]) {
     if (heartbeat[key] !== undefined && typeof heartbeat[key] !== "boolean") return false;
   }
   for (const key of ["intervalSec", "maxConcurrentRuns", "maxActiveIssues", "maxDailyRuns", "dailyRunLimit", "dailyRunCap", "maxRunsPerDay",
