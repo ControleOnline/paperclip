@@ -25,6 +25,8 @@ beforeEach(() => {
   previousPaperclipHome = process.env.PAPERCLIP_HOME;
   process.env.HOME = path.join(root, "home");
   process.env.PAPERCLIP_HOME = path.join(root, "paperclip");
+  // CI temp dirs can be small; the free-space gate is tested in install-command.test.ts.
+  vi.stubEnv("PAPERCLIP_UPDATE_MIN_FREE_GB", "0");
 });
 afterEach(() => {
   vi.restoreAllMocks();
