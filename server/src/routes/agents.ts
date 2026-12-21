@@ -6045,7 +6045,10 @@ export function agentRoutes(
     res.json(redactAgentRowForResponse(agent));
   });
 
+  // Board-only, like the release route: the payload exposes another agent's
+  // runIds/issueIds, so agent actors must not read it (paperclip#170 security).
   router.get("/agents/:id/scheduled-retries", async (req, res) => {
+    assertBoard(req);
     const id = req.params.id as string;
     const existing = await getAccessibleAgent(req, res, id);
     if (!existing) {
