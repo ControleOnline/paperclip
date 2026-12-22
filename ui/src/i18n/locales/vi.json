@@ -5,5 +5,23 @@
       "description": "Bắt đầu bằng cách tạo một công ty.",
       "newCompany": "Công ty mới"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Giải phóng lần thử lại ngay ({{count}})",
+      "inactiveHint": "Tác tử đang tạm dừng hoặc không hoạt động: giải phóng lần thử lại không tiếp tục tác tử",
+      "dialogTitle": "Giải phóng lần thử lại ngay?",
+      "dialogDescription": "Các lượt chạy của {{agent}} đang chờ hạn mức hoặc thử lại: {{count}}. Chúng quay lại hàng đợi ngay, không chờ đặt lại. Giới hạn một lượt chạy mỗi tác tử vẫn áp dụng.",
+      "cancel": "Hủy",
+      "confirm": "Giải phóng",
+      "successTitle": "Đã giải phóng lần thử lại",
+      "errorTitle": "Không thể giải phóng lần thử lại",
+      "result": {
+        "promoted": "Trở lại hàng đợi: {{count}}",
+        "waiting": "Đang chờ dọn dẹp: {{count}}",
+        "gateSuppressed": "Bị chặn bởi quy tắc: {{count}}",
+        "alreadyPromoted": "Đã giải phóng trước đó: {{count}}"
+      }
+    }
   }
 }

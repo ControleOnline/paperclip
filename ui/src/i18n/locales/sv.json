@@ -5,5 +5,23 @@
       "description": "Kom igång genom att skapa ett företag.",
       "newCompany": "Nytt företag"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Släpp nytt försök nu ({{count}})",
+      "inactiveHint": "Agenten är pausad eller inaktiv: att släppa försöket återupptar inte agenten",
+      "dialogTitle": "Släpp nytt försök nu?",
+      "dialogDescription": "Körningar för {{agent}} som väntar på kvot eller nytt försök: {{count}}. De återgår till kön nu utan att vänta på återställningen. Gränsen på en körning per agent gäller fortfarande.",
+      "cancel": "Avbryt",
+      "confirm": "Släpp",
+      "successTitle": "Nytt försök släppt",
+      "errorTitle": "Kunde inte släppa det nya försöket",
+      "result": {
+        "promoted": "Tillbaka i kön: {{count}}",
+        "waiting": "Väntar på rensning: {{count}}",
+        "gateSuppressed": "Blockerade av en regel: {{count}}",
+        "alreadyPromoted": "Redan släppta: {{count}}"
+      }
+    }
   }
 }

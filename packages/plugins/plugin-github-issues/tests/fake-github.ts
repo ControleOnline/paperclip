@@ -45,6 +45,10 @@ export class FakeGitHub {
   projectAdds: string[] = [];
   pageSize = 100;
   viewerForbidden = false;
+  /** #266: renamed repositories, old "owner/name" to new; old paths answer a redirect. */
+  renames = new Map<string, string>();
+  /** #266: where a renamed repository redirects to (another origin is refused by the client). */
+  redirectOrigin = API;
   private seq = 1000;
   private bump = 0;
 
@@ -101,6 +105,9 @@ export class FakeGitHub {
     return this.comments.filter((c) => c.issueId === issue.id && c.login === SERVICE_LOGIN);
   }
 
+  /** Repository files served by the contents API, keyed by "owner/repo/path". */
+  files = new Map<string, string>();
+
   writes(): FakeRequest[] {
     return this.requests.filter((r) => r.method !== "GET" && !(r.url.endsWith("/graphql") && !String((r.body as { query?: string })?.query ?? "").startsWith("mutation")));
   }
@@ -140,9 +147,22 @@ export class FakeGitHub {
     if (!headers.Authorization?.startsWith("Bearer ")) return json({ message: "Bad credentials" }, 401);
     const parsed = new URL(url);
     const path = parsed.pathname;
+    const moved = /^\/repos\/([^/]+\/[^/]+)(\/.*)?$/.exec(path);
+    const renamed = moved ? this.renames.get(decodeURIComponent(moved[1] ?? "")) : undefined;
+    if (moved && renamed) {
+      // GitHub answers 301 to reads and 307 to writes on a renamed repository.
+      const location = `${this.redirectOrigin}/repos/${renamed}${moved[2] ?? ""}${parsed.search}`;
+      return json({ message: "Moved Permanently", url: location }, method === "GET" ? 301 : 307, { location });
+    }
 
     if (path === "/user") return this.viewerForbidden ? json({ message: "forbidden" }, 403) : json({ login: SERVICE_LOGIN });
     if (path === `/orgs/${OWNER}/repos`) return json([{ full_name: REPO, archived: false, has_issues: true }, { full_name: "acme/old", archived: true }]);
+    const file = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)$/.exec(path);
+    if (file && method === "GET") {
+      const content = this.files.get(`${decodeURIComponent(file[1] ?? "")}/${decodeURIComponent(file[2] ?? "")}`);
+      if (content === undefined) return json({ message: "Not Found" }, 404);
+      return json({ encoding: "base64", content: Buffer.from(content).toString("base64") });
+    }
     if (path === "/graphql" && method === "POST") return this.graphql(body as { query: string; variables: Record<string, unknown> }, json);
 
     const list = /^\/repos\/([^/]+\/[^/]+)\/issues$/.exec(path);
@@ -221,6 +241,14 @@ export class FakeGitHub {
     if (q.includes("node(id:")) {
       const issue = [...this.issues.values()].find((i) => i.node_id === body.variables.id);
       return json({ data: { node: issue ? { number: issue.number, repository: { nameWithOwner: issue.repo } } : null } });
+    }
+    if (q.includes("items(first: 100")) {
+      const nodes = [...this.columns.entries()].map(([id, column]) => ({
+        id: `item-${id}`,
+        fieldValueByName: { name: column },
+        content: { id },
+      }));
+      return json({ data: { organization: { projectV2: { items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } } });
     }
     if (q.includes("projectV2(number:")) {
       return json({ data: { organization: { projectV2: { id: "proj-node", field: { id: "field-status", options: this.projectOptions } } } } });

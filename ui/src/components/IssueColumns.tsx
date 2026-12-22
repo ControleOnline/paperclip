@@ -3,7 +3,11 @@ import { AgentQueueWaitChip } from "./AgentQueueWait";
 import type { IssueWaiting } from "../lib/liveIssueIds";
 import type { AvatarAgent } from "./AgentAvatar";
 import type { ReactNode } from "react";
-import { deriveOriginatingActor, type Issue } from "@paperclipai/shared";
+import { deriveOriginatingActor, type CostByIssueId, type Issue } from "@paperclipai/shared";
+import { issueColumnLabels, issueTrailingGridTemplate } from "./IssueColumnMeta";
+import { IssueCostCell } from "./IssueCostCell";
+import { issueColumnDescription } from "./IssueColumnMeta";
+export { issueColumnDescription };
 import { Columns3 } from "lucide-react";
 import { pickTextColorForPillBg } from "@/lib/color-contrast";
 import { Button } from "@/components/ui/button";
@@ -26,44 +30,7 @@ import { StatusIcon } from "./StatusIcon";
 import { Badge } from "@/components/ui/badge";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
-export const issueTrailingColumns: InboxIssueColumn[] = ["assignee", "kickedOffBy", "project", "workspace", "parent", "labels", "updated"];
-
-const issueColumnLabels: Record<InboxIssueColumn, string> = {
-  status: "Status",
-  id: "ID",
-  assignee: "Responsible",
-  kickedOffBy: "Kicked off by",
-  project: "Project",
-  workspace: "Workspace",
-  parent: "Parent task",
-  labels: "Tags",
-  updated: "Last updated",
-};
-
-const issueColumnDescriptions: Record<InboxIssueColumn, string> = {
-  status: "Task state chip on the left edge.",
-  id: "Ticket identifier like PAP-1009.",
-  assignee: "Responsible agent or board user.",
-  kickedOffBy: "Board user or agent who created the task.",
-  project: "Linked project pill with its color.",
-  workspace: "Execution or project workspace used for the task.",
-  parent: "Parent task identifier and title.",
-  labels: "Task labels and tags.",
-  updated: "Latest visible activity time.",
-};
-
-export function issueColumnDescription(
-  column: InboxIssueColumn,
-  presentation: "legacy" | "task" = "legacy",
-): string {
-  if (column === "id" && presentation === "task") {
-    return "Task identifier like PAP-1009 on the trailing edge.";
-  }
-  if (column === "status" && presentation === "task") {
-    return "Task state icon on the leading edge.";
-  }
-  return issueColumnDescriptions[column];
-}
+export const issueTrailingColumns: InboxIssueColumn[] = ["assignee", "kickedOffBy", "project", "workspace", "parent", "labels", "cost", "updated"];
 
 export function issueActivityTimestamp(issue: Issue): string {
   return timeAgo(issue.lastActivityAt ?? issue.lastExternalCommentAt ?? issue.updatedAt);
@@ -71,20 +38,6 @@ export function issueActivityTimestamp(issue: Issue): string {
 
 export function issueActivityText(issue: Issue): string {
   return `Updated ${issueActivityTimestamp(issue)}`;
-}
-
-function issueTrailingGridTemplate(columns: InboxIssueColumn[]): string {
-  return columns
-    .map((column) => {
-      if (column === "assignee") return "minmax(6rem, 8rem)";
-      if (column === "kickedOffBy") return "minmax(6rem, 8rem)";
-      if (column === "project") return "minmax(4.5rem, 7rem)";
-      if (column === "workspace") return "minmax(6rem, 9rem)";
-      if (column === "parent") return "minmax(3.5rem, 5.5rem)";
-      if (column === "labels") return "minmax(3rem, 6rem)";
-      return "minmax(3.5rem, 4.5rem)";
-    })
-    .join(" ");
 }
 
 export function IssueColumnPicker({
@@ -294,6 +247,9 @@ export function InboxIssueTrailingColumns({
   parentTitle,
   assigneeContent,
   onFilterWorkspace,
+  cost,
+  costUnavailable = false,
+  costLoading = false,
 }: {
   issue: Issue;
   columns: InboxIssueColumn[];
@@ -315,6 +271,10 @@ export function InboxIssueTrailingColumns({
   parentTitle: string | null;
   assigneeContent?: ReactNode;
   onFilterWorkspace?: (workspaceId: string) => void;
+  /** Batch-loaded totals for the cost column; undefined renders as zero. */
+  cost?: CostByIssueId | null;
+  costUnavailable?: boolean;
+  costLoading?: boolean;
 }) {
   const activityText = issueActivityTimestamp(issue);
   const userLabel = assigneeUserName ?? formatAssigneeUserLabel(issue.assigneeUserId, currentUserId) ?? "User";
@@ -512,6 +472,10 @@ export function InboxIssueTrailingColumns({
               )}
             </span>
           );
+        }
+
+        if (column === "cost") {
+          return <IssueCostCell key={column} cost={cost} unavailable={costUnavailable} loading={costLoading} />;
         }
 
         if (column === "updated") {

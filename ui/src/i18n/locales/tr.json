@@ -5,5 +5,23 @@
       "description": "Bir şirket oluşturarak başlayın.",
       "newCompany": "Yeni Şirket"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Yeniden denemeyi şimdi serbest bırak ({{count}})",
+      "inactiveHint": "Ajan duraklatılmış veya etkin değil: serbest bırakmak ajanı devam ettirmez",
+      "dialogTitle": "Yeniden deneme şimdi serbest bırakılsın mı?",
+      "dialogDescription": "{{agent}} için kota veya yeniden deneme bekleyen çalıştırmalar: {{count}}. Sıfırlamayı beklemeden şimdi kuyruğa dönerler. Ajan başına bir çalıştırma sınırı geçerliliğini korur.",
+      "cancel": "İptal",
+      "confirm": "Serbest bırak",
+      "successTitle": "Yeniden deneme serbest bırakıldı",
+      "errorTitle": "Yeniden deneme serbest bırakılamadı",
+      "result": {
+        "promoted": "Kuyruğa geri döndü: {{count}}",
+        "waiting": "Temizlik bekliyor: {{count}}",
+        "gateSuppressed": "Kural tarafından engellendi: {{count}}",
+        "alreadyPromoted": "Zaten serbest bırakıldı: {{count}}"
+      }
+    }
   }
 }

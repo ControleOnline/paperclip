@@ -15,8 +15,11 @@ import { scrubGitCredentialText, type GitRemoteAuthProvider } from "./git-creden
  * Keeps a project workspace checkout on a configured remote branch.
  *
  * The configuration and the last outcome live under `metadata.branchSync` of the project
- * workspace row. A sync only fetches and fast-forwards: local changes, local commits, a
- * diverged history, or another checked-out branch are recorded and left untouched.
+ * workspace row. A sync fetches and fast-forwards. When an agent left the checkout on another
+ * branch (or a detached HEAD) with a clean tree, the sync switches it back to the configured
+ * branch, because agents read instructions from this checkout and must never read a task
+ * branch. Local changes, local commits on the configured branch, a diverged history, and a
+ * detached HEAD whose commits exist on no ref are recorded and left untouched.
  *
  * There is no timer. Run preparation calls {@link syncCompanyProjectWorkspaceBranches}, so a
  * checkout is refreshed when an agent is about to work and stays idle otherwise.
@@ -121,8 +124,31 @@ function errorText(error: unknown) {
 }
 
 /**
- * Fetch `origin/<branch>` and fast-forward the checkout when that is safe. Never resets,
- * stashes, switches branches, or merges with a new commit.
+ * Switch a clean checkout back to the configured branch. Work on another named branch stays
+ * on that branch, so the switch loses nothing; a detached HEAD is left alone when its commit
+ * is on no ref, because switching away would orphan it. Returns the reason when it refuses.
+ */
+async function restoreConfiguredBranch(cwd: string, branch: string, currentBranch: string | null): Promise<string | null> {
+  const where = currentBranch ? `branch "${currentBranch}"` : "a detached HEAD";
+  const changes = await git(cwd, ["status", "--porcelain", "--untracked-files=no"]);
+  if (changes) {
+    const count = changes.split("\n").filter(Boolean).length;
+    return `The checkout is on ${where}, not "${branch}", and ${count} tracked file(s) have local changes. Commit or discard them to resume syncing.`;
+  }
+  if (!currentBranch) {
+    const refs = await git(cwd, ["for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)", "refs/heads", "refs/remotes"]);
+    if (!refs) return `The checkout is on a detached HEAD whose commit is on no branch, not "${branch}". Nothing was changed.`;
+  }
+  const hasLocalBranch = await gitSucceeds(cwd, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]);
+  await git(cwd, hasLocalBranch
+    ? ["switch", "--quiet", branch]
+    : ["switch", "--quiet", "--create", branch, "--track", `origin/${branch}`]);
+  return null;
+}
+
+/**
+ * Fetch `origin/<branch>` and fast-forward the checkout when that is safe. Switches a clean
+ * checkout back to the configured branch; never resets, stashes, or merges with a new commit.
  */
 export async function syncCheckoutToRemoteBranch(input: {
   cwd: string;
@@ -155,12 +181,15 @@ export async function syncCheckoutToRemoteBranch(input: {
     });
     remoteCommit = await git(input.cwd, ["rev-parse", "--verify", `${remoteRef}^{commit}`]);
     const currentBranch = await git(input.cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => null);
+    let restoredFrom: string | null = null;
     if (currentBranch !== input.branch) {
-      return result("branch_mismatch", currentBranch
-        ? `The checkout is on branch "${currentBranch}", not "${input.branch}". Switch it by hand to resume syncing.`
-        : `The checkout is on a detached HEAD, not "${input.branch}". Switch it by hand to resume syncing.`);
+      const refusal = await restoreConfiguredBranch(input.cwd, input.branch, currentBranch);
+      if (refusal) return result("branch_mismatch", refusal);
+      restoredFrom = currentBranch ? `branch "${currentBranch}"` : "a detached HEAD";
+      headCommit = await git(input.cwd, ["rev-parse", "--verify", "HEAD"]);
     }
-    if (headCommit === remoteCommit) return result("up_to_date", null, true);
+    const restoredNote = restoredFrom ? `Switched the checkout back to "${input.branch}" from ${restoredFrom}.` : null;
+    if (headCommit === remoteCommit) return result("up_to_date", restoredNote, true);
     if (!await gitSucceeds(input.cwd, ["merge-base", "--is-ancestor", "HEAD", remoteRef])) {
       return await gitSucceeds(input.cwd, ["merge-base", "--is-ancestor", remoteRef, "HEAD"])
         ? result("ahead", `The checkout has local commits that are not on origin/${input.branch}. Nothing was changed.`)
@@ -173,7 +202,7 @@ export async function syncCheckoutToRemoteBranch(input: {
     }
     await git(input.cwd, ["merge", "--ff-only", "--quiet", remoteRef]);
     headCommit = await git(input.cwd, ["rev-parse", "--verify", "HEAD"]);
-    return result("synced", null, true);
+    return result("synced", restoredNote, true);
   } catch (error) {
     if (headCommit) headCommit = await git(input.cwd, ["rev-parse", "--verify", "HEAD"]).catch(() => headCommit);
     return result("error", errorText(error));

@@ -1085,6 +1085,8 @@ export function heartbeatService(
     promoteDueScheduledRetries,
     nextScheduledRetryAt,
     retryScheduledRetryNow,
+    listAgentScheduledRetries,
+    retryAgentScheduledRetriesNow,
     scheduleBoundedRetry,
   } = createHeartbeatRetries(db, {
     hasCaseHandoffForRun: async (run) => Boolean(await pendingCaseHandoffForRun(db, run.id, run.companyId)),
@@ -4776,6 +4778,8 @@ export function heartbeatService(
       }, () => canRun() && readTaskDrain(new Date()) === null),
     promoteDueScheduledRetries,
     retryScheduledRetryNow,
+    listAgentScheduledRetries,
+    retryAgentScheduledRetriesNow,
 
     resumeQueuedRuns,
 

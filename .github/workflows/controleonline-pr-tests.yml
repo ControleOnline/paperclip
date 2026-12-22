@@ -29,7 +29,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 24.21.0
+          node-version: 24
 
       - name: Select changed test files
         id: select
@@ -42,7 +42,10 @@ jobs:
             printf '%s\n' $INPUT_FILES > "$RUNNER_TEMP/tests.txt"
           else
             git diff --name-only --diff-filter=AM "$BASE_SHA" HEAD \
-              | grep -E '\.(test|spec)\.(ts|tsx|mts|mjs|js)$' > "$RUNNER_TEMP/tests.txt" || true
+              | grep -E '\.(test|spec)\.(ts|tsx|mts|mjs|js)$' \
+              | grep -vE '^tests/(e2e|runner-e2e)/' > "$RUNNER_TEMP/tests.txt" || true
+            # tests/e2e (Playwright) and tests/runner-e2e (own Vitest config) are not
+            # in the root Vitest projects; the main CI runs them in their own jobs.
           fi
           cat "$RUNNER_TEMP/tests.txt"
           echo "count=$(grep -c . "$RUNNER_TEMP/tests.txt" || true)" >> "$GITHUB_OUTPUT"

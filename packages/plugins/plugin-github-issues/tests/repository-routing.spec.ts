@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { createEnv } from "./env.js";
+import { routingFingerprint } from "../src/routing.js";
+import { COMPANY, createEnv } from "./env.js";
 import { REPO } from "./fake-github.js";
 
 // #168: a repository rule sends every issue of that repository to one agent,
@@ -37,6 +38,77 @@ describe("repository routing (#168)", () => {
     await ready(env, 3, "Server down", ["paperclip", "agent:qa"], GOV);
     await env.sync();
     expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-qa");
+  });
+
+  // #224: the repository rule picks the first owner; a stage label then routes
+  // the issue through the delivery pipeline.
+  it("routes an issue of the repository with a stage label to that stage's agent", async () => {
+    const env = await createEnv(BOARD);
+    await ready(env, 6, "Governance delivered", ["paperclip", "agent:developer:done", "agent:qa"], GOV);
+    await ready(env, 7, "Governance new", ["paperclip", "agent:developer:done"], GOV);
+    await env.sync();
+    const issues = await env.issues();
+    expect(issues.find((i) => i.title.includes("delivered"))!.assigneeAgentId).toBe("agent-qa");
+    expect(issues.find((i) => i.title.includes("new"))!.assigneeAgentId).toBe("agent-triage");
+  });
+
+  it("hands an issue of the repository to QA when its owner applies agent:qa", async () => {
+    const env = await createEnv(BOARD);
+    await ready(env, 8, "Governance task", ["paperclip"], GOV);
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    expect(issue.assigneeAgentId).toBe("agent-triage");
+    await env.updateIssue(issue.id, { status: "blocked" });
+    env.clock.advance(3_600_000);
+    env.fake.touch(8, { labels: ["paperclip", "agent:qa"] }, GOV);
+    await env.sync();
+    const after = (await env.issues())[0]!;
+    expect(after.assigneeAgentId).toBe("agent-qa");
+    expect(after.status).toBe("todo");
+  });
+
+  // #236: an issue that already carried the stage label when it was last
+  // synced under the old (repository) decision kept that decision's
+  // fingerprint. A later code/config change must re-route it even though
+  // labels, column and assignees — all the fingerprint covers — did not move.
+  it("re-routes with an unchanged fingerprint when the decision changed", async () => {
+    const env = await createEnv(BOARD);
+    await ready(env, 9, "Governance already labelled", ["paperclip"], GOV);
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    expect(issue.assigneeAgentId).toBe("agent-triage");
+    await env.updateIssue(issue.id, { status: "blocked" });
+    // Simulate the old-code era: the stage label is applied and synced under
+    // the repository decision, so the stored fingerprint already covers the
+    // new labels while routing still points at the repository agent.
+    env.fake.touch(9, { labels: ["paperclip", "agent:qa"] }, GOV);
+    const rows = await env.harness.ctx.entities.list({
+      entityType: "github-issue-link",
+      scopeKind: "company",
+      scopeId: COMPANY,
+      limit: 10,
+    });
+    const row = rows.find((r) => (r.data as { externalKey?: string }).externalKey?.includes("#9"));
+    expect(row).toBeTruthy();
+    const data = row!.data as { routing: { agentId: string; ruleKind: string; fingerprint: string } };
+    data.routing.fingerprint = routingFingerprint(
+      { labels: ["paperclip", "agent:qa"], envelope: { projectColumn: "Ready" }, assignees: [] } as never,
+      false,
+    );
+    await env.harness.ctx.entities.upsert({
+      entityType: row!.entityType,
+      scopeKind: "company",
+      scopeId: COMPANY,
+      externalId: row!.externalId ?? undefined,
+      title: row!.title ?? undefined,
+      status: row!.status ?? undefined,
+      data: row!.data,
+    });
+    env.clock.advance(3_600_000);
+    await env.sync();
+    const after = (await env.issues())[0]!;
+    expect(after.assigneeAgentId).toBe("agent-qa");
+    expect(after.status).toBe("todo");
   });
 
   it("admits the repository's issues first when the priority names it", async () => {

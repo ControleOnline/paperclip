@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { normalizeName, type GitHubConnectorConfig } from "./config.js";
 import type { ExternalTask, RoutingRuleKind } from "./types.js";
+import { designPolicyOf } from "./design.js";
 
 export interface RoutableAgent {
   id: string;
@@ -61,6 +62,20 @@ export function findAgentByName(agents: RoutableAgent[], name: string): Routable
 const LEGACY_DESIGN_UX = new Set(["design", "ux"]);
 
 /** The single Design/UX agent: urlKey design-ux, or name Design/UX / Design-UX. */
+/**
+ * A `repository` rule match against "owner/repo", case-insensitive. "*" is a
+ * wildcard (ControleOnline, 2026-12-18): "ControleOnline/api-*" claims every
+ * api- repository, new ones included, with no rule per repository.
+ */
+export function repositoryMatches(match: string, repository: string): boolean {
+  const wanted = normalizeName(match);
+  const actual = normalizeName(repository ?? "");
+  if (!wanted || !actual) return false;
+  if (!wanted.includes("*")) return wanted === actual;
+  const pattern = wanted.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\/]/g, "\\$&")).join("[^/]*");
+  return new RegExp(`^${pattern}$`).test(actual);
+}
+
 export function designUxAgent(agents: RoutableAgent[]): RoutableAgent | null {
   const live = agents.filter((a) => !UNAVAILABLE.has(a.status));
   for (const pool of [live, agents]) {
@@ -106,9 +121,10 @@ function routeNamed(
   name: string,
   usable: (agentId: string, source: string) => boolean,
   decide: (agentId: string, ruleKind: RoutingRuleKind) => RoutingDecision,
+  ruleKind: RoutingRuleKind = "agent_label",
 ): RoutingDecision | null {
   const agent = findAgentByName(agents, name);
-  return agent && usable(agent.id, `design-first ${name}`) ? decide(agent.id, "agent_label") : null;
+  return agent && usable(agent.id, `design-first ${name}`) ? decide(agent.id, ruleKind) : null;
 }
 
 export function parseCommand(body: string): CommentCommand | null {
@@ -155,12 +171,51 @@ export function resolveRoute(
     if (!agent) warnings.push(`comment_command names unknown agent "${commandAgentName}"`);
   }
 
+  // Delivery gates (#272): when every applicable gate is accepted
+  // (design prototype-accepted or design-nao-aplicavel, developer:done,
+  // qa:accepted, security:accepted) the next owner is DevOps, who builds
+  // the frozen RC, promotes staging and only then moves the task to the
+  // human In Review column. The plugin synthesises this hand-off from the
+  // decision labels themselves: it must not depend on Security remembering
+  // to add agent:devops, nor fall back to the repository/default agent
+  // (api-* -> Developer) when DevOps removed its stage label before moving
+  // the column. It never skips DevOps straight to In Review, never touches
+  // human columns (Backlog/Blocked/In Review/Deploy/Done), never re-calls
+  // DevOps after agent:devops:done, and a SysAdmin/CTO stage still wins
+  // (worker priority SysAdmin > CTO > DevOps).
+  {
+    const labels = task.labels.map((l) => normalizeName(l));
+    const has = (l: string) => labels.includes(l);
+    const column = normalizeName(task.envelope.projectColumn ?? "");
+    const humanColumn = ["backlog", "blocked", "in review", "deploy", "deploy hlg", "done"].includes(column);
+    const designOk = !has("agent:design-ux:prototype-rejected")
+      && (has(designPolicyOf(config).label) || has("agent:design-ux:not-applicable")
+        || has("agent:design-ux:prototype-accepted")
+        || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
+    const gatesReady = designOk && has("agent:developer:done") && has("agent:qa:accepted") && has("agent:security:accepted");
+    const higherStage = has("agent:sysadmin") || has("agent:cto");
+    if (gatesReady && !humanColumn && !higherStage && !has("agent:devops:done") && issueStateKey(task) !== "closed") {
+      const r = routeNamed(agents, "devops", usable, decide, "delivery_gates");
+      if (r) return r;
+    }
+  }
+
   // Repository rules (#168): an issue of a repository owned by one agent (for
   // example governance and internal tools owned by the CTO) goes to that agent
   // before labels, columns and design-first. Only the exclusive (incident)
   // agent's own label still wins, so an outage filed there reaches it.
+  // #224: the repository rule picks only the first owner. Once the issue
+  // carries a stage label (`agent:<role>` with no suffix, such as agent:qa
+  // after the owner's delivery), the delivery pipeline routes it to that
+  // stage's agent, skipping design-first: the work is already past it.
   const repository = normalizeName(task.envelope.repository ?? "");
-  if (repository) {
+  const repositoryRules = repository
+    ? config.routingRules
+      .filter((r) => r.enabled && r.kind === "repository" && repositoryMatches(r.match, repository))
+      // An exact repository rule beats a wildcard one.
+      .sort((a, b) => Number(a.match.includes("*")) - Number(b.match.includes("*")))
+    : [];
+  if (repositoryRules.length > 0) {
     const exclusive = config.admission.exclusiveAgent ? findAgentByName(agents, config.admission.exclusiveAgent) : null;
     const prefix = config.agentLabelPrefix;
     const incident = exclusive !== null && Boolean(prefix) && task.labels.some((label) => {
@@ -169,8 +224,32 @@ export function resolveRoute(
       return named?.id === exclusive.id;
     });
     if (!incident) {
-      for (const rule of config.routingRules.filter((r) => r.enabled && r.kind === "repository")) {
-        if (normalizeName(rule.match) === repository && usable(rule.agentId, `repository ${rule.match}`)) return decide(rule.agentId, "repository");
+      if (prefix) {
+        for (const label of task.labels) {
+          if (!label.startsWith(prefix)) continue;
+          const name = label.slice(prefix.length);
+          if (!name || name.includes(":")) continue;
+          const stage = findAgentForLabelName(agents, name);
+          if (stage && usable(stage.id, `stage label ${label}`)) return decide(stage.id, "agent_label");
+        }
+      }
+      // agents-brain-community#570: the repository rule picks the first owner
+      // only. Past delivery, with no stage label (DevOps removes agent:devops
+      // when it moves the card to In Review), the release columns belong to
+      // DevOps: a configured project_column rule (Deploy HLG / Deploy, the
+      // human authorization) wins over the repository owner. Otherwise the
+      // owner (CTO) picks the task up again and its hand-on moves the card
+      // out of Deploy, undoing the human authorization (paperclip#233).
+      // In Review stays a human column here (#272); DevOps keeps its stage
+      // label there until production instead.
+      const column = normalizeName(task.envelope.projectColumn ?? "");
+      if (column && issueStateKey(task) !== "closed") {
+        for (const rule of config.routingRules.filter((r) => r.enabled && r.kind === "project_column")) {
+          if (normalizeName(rule.match) === column && usable(rule.agentId, `project_column ${rule.match}`)) return decide(rule.agentId, "project_column");
+        }
+      }
+      for (const rule of repositoryRules) {
+        if (usable(rule.agentId, `repository ${rule.match}`)) return decide(rule.agentId, "repository");
       }
     }
   }
@@ -186,7 +265,10 @@ export function resolveRoute(
     const routeDesignUx = () => designUx && usable(designUx.id, "design-first design-ux") ? decide(designUx.id, "agent_label") : null;
     const prototypeRejected = has("agent:design-ux:prototype-rejected")
       || has("agent:design:prototype-rejected") || has("agent:ux:prototype-rejected");
-    const prototypeOk = !prototypeRejected && (has("agent:design-ux:prototype-accepted")
+    // #268: agent:design-ux:design-nao-aplicavel (a task without UI, labelled by
+    // the plugin on admission) satisfies the gate like an accepted prototype.
+    const notApplicable = has(designPolicyOf(config).label);
+    const prototypeOk = !prototypeRejected && (notApplicable || has("agent:design-ux:prototype-accepted")
       || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
     if (prototypeRejected) { const r = routeDesignUx(); if (r) return r; }
     const explicitOther = labels.some((l) => /^agent:(qa|security|sysadmin|devops|marketing|marketing-manager|marketing-analyst|cmo|design-ux|design|ux)(:|$)/.test(l) && !l.includes("prototype"));
@@ -207,6 +289,8 @@ export function resolveRoute(
     for (const label of task.labels) {
       if (!label.startsWith(config.agentLabelPrefix)) continue;
       const name = label.slice(config.agentLabelPrefix.length);
+      // A decision label (agent:<role>:<state>) never routes (#268: not-applicable).
+      if (label === designPolicyOf(config).label) continue;
       const agent = name ? findAgentForLabelName(agents, name) : null;
       if (agent && usable(agent.id, `label ${label}`)) return decide(agent.id, "agent_label");
       if (!agent) warnings.push(`label ${label} names unknown agent`);

@@ -5,6 +5,9 @@ import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { agentService } from "./agents.js";
 import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
+import { parseProviderQuotaClockReset } from "./provider-quota-reset.js";
+import { parseProviderRetryDelayMs } from "./provider-limit-failure.js";
+import { sql } from "drizzle-orm";
 
 type Agent = typeof agents.$inferSelect;
 
@@ -35,7 +38,7 @@ export const DAILY_LIMIT_RE = /daily quota|per[s-]?day|rpd/i;
 const PER_MINUTE_LIMIT_RE =
   /per[\s-]?minute|\b(?:rpm|tpm)\b|requests? per min|tokens? per min|retry in \d+(?:\.\d+)?\s*s(?:ec(?:onds?)?)?\b|reset after \d+(?:\.\d+)?s\b/i;
 const LONG_LIMIT_RE =
-  /exceeded your current quota|daily quota|per[\s-]?day|exhausted your (?:daily )?quota|quota (?:has been )?exceeded|insufficient[_\s](?:quota|credits?|balance|funds)|credit balance|out of credits|no (?:remaining )?credits|payment required|\b402\b|billing|usage limit/i;
+  /exceeded your current quota|daily quota|per[\s-]?day|exhausted your (?:daily )?quota|quota (?:has been )?exceeded|insufficient[_\s](?:quota|credits?|balance|funds)|credit balance|out of credits|no (?:remaining )?credits|payment required|\b402\b|billing|usage limit|(?:weekly|monthly|session|five[\s-]?hour|5[\s-]?hour) limit|hit your [\w -]{0,20}limit|terminal limit failure|limit (?:reached|exceeded)|\b(?:503|529)\b|overloaded|service unavailable|temporarily unavailable|at capacity/i;
 // Claude Code: "There's an issue with the selected model (x). It may not exist or you may not have access to it."
 const SELECTED_MODEL_REJECTED_RE = /issue with the selected model\b/i;
 const MODEL_UNAVAILABLE_RE =
@@ -83,6 +86,29 @@ export function readModelFallbackState(agent: Pick<Agent, "runtimeConfig">): Mod
   if (typeof state.activeIndex !== "number" || !state.primary || typeof state.primary.adapterType !== "string"
     || typeof state.restoreAt !== "string") return null;
   return state as ModelFallbackState;
+}
+
+
+/**
+ * ControleOnline fork (#247): when the provider says when its limit resets
+ * ("resets 1pm (America/Sao_Paulo)", "retry in 2h", or the run's own reset
+ * time), the agent goes back to its primary model then, not only after
+ * `restoreAfterMinutes`. The earlier of the two wins.
+ */
+export function fallbackRestoreAt(input: {
+  now: Date; restoreAfterMinutes: number; errorMessage?: string | null; resetAt?: Date | null;
+}): Date {
+  const { now } = input;
+  const byPolicy = now.getTime() + input.restoreAfterMinutes * 60_000;
+  const candidates: number[] = [];
+  if (input.resetAt && input.resetAt.getTime() > now.getTime()) candidates.push(input.resetAt.getTime());
+  const message = input.errorMessage ?? "";
+  const clock = message ? parseProviderQuotaClockReset(message, now) : null;
+  if (clock && clock.getTime() > now.getTime()) candidates.push(clock.getTime());
+  const delay = message ? parseProviderRetryDelayMs(message) : null;
+  if (delay !== null && delay > 0) candidates.push(now.getTime() + delay);
+  const reset = candidates.length ? Math.min(...candidates) : Number.POSITIVE_INFINITY;
+  return new Date(Math.min(byPolicy, reset));
 }
 
 /**
@@ -144,6 +170,8 @@ export async function applyModelFallbackAfterFailure(db: Db, input: {
    * it (#97). The next option is used instead of waiting.
    */
   longLimit?: boolean;
+  /** When the provider said the limit resets (#247). */
+  resetAt?: Date | null;
   now?: Date;
 }): Promise<{ adapterType: string; adapterConfig: Record<string, unknown>; label: string; restored?: boolean } | null> {
   const { agent } = input;
@@ -179,7 +207,7 @@ export async function applyModelFallbackAfterFailure(db: Db, input: {
     activeIndex: nextIndex,
     primary,
     switchedAt: now.toISOString(),
-    restoreAt: new Date(now.getTime() + restoreAfterMinutes * 60_000).toISOString(),
+    restoreAt: fallbackRestoreAt({ now, restoreAfterMinutes, errorMessage: input.errorMessage, resetAt: input.resetAt }).toISOString(),
     reason,
   };
   const from = describeModelConfiguration({
@@ -215,6 +243,28 @@ export async function restorePrimaryModelIfDue(db: Db, agent: Agent, now = new D
   if (!state || Date.parse(state.restoreAt) > now.getTime()) return false;
   await restorePrimaryModel(db, agent, state);
   return true;
+}
+
+
+/**
+ * ControleOnline fork (#247): restore every agent whose restore time passed,
+ * also when it has no run finishing (idle, or stopped in error after the
+ * fallback model failed). Agents with a run in progress are left for that
+ * run's completion. Returns how many agents were restored.
+ */
+export async function restoreDueModelFallbacks(db: Db, now = new Date()): Promise<number> {
+  const due = await db.select().from(agents).where(sql`${agents.status} <> 'running'
+    and ${agents.runtimeConfig} -> 'modelFallbackState' ->> 'restoreAt' is not null
+    and (${agents.runtimeConfig} -> 'modelFallbackState' ->> 'restoreAt')::timestamptz <= ${now.toISOString()}::timestamptz`);
+  let restored = 0;
+  for (const agent of due) {
+    try {
+      if (await restorePrimaryModelIfDue(db, agent, now)) restored++;
+    } catch (err) {
+      logger.warn({ err, agentId: agent.id }, "failed to restore the agent's primary model");
+    }
+  }
+  return restored;
 }
 
 async function restorePrimaryModel(

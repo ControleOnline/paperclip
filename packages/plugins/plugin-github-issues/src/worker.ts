@@ -1,12 +1,14 @@
 import { PLUGIN_RPC_ERROR_CODES, definePlugin, runWorker, type PluginContext, type PluginWebhookInput } from "@paperclipai/plugin-sdk";
 import { clearSecretCache, createGitHubClient, resolveSecretCached } from "./auth.js";
 import { connectorInstanceId, normalizeName, parseConfig, type GitHubConnectorConfig } from "./config.js";
-import type { FetchLike } from "./github-client.js";
+import type { FetchLike, GitHubClient } from "./github-client.js";
+import { applyGovernance, parseBoard, type GovernanceBoard } from "./governance.js";
 import type { ErrorCategory } from "./types.js";
 import { HealthStore, LinkStore, emptyHealth, recordError } from "./link-store.js";
 import { PLUGIN_ID, SYNC_JOB_KEY } from "./manifest.js";
 import { SyncEngine, linkScope } from "./sync-engine.js";
 import { parseWebhook, verifySignature } from "./webhook.js";
+import { Watchdog } from "./watchdog.js";
 
 export interface GitHubIssuesPluginOptions {
   fetch?: FetchLike;
@@ -50,8 +52,41 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
     return next;
   }
 
+  // ControleOnline fork (#45): the governance board is read at most every
+  // few minutes per company; a failed read keeps the last good board.
+  const boards = new Map<string, { key: string; at: number; board: GovernanceBoard }>();
+  const BOARD_TTL_MS = 5 * 60_000;
+  const rawConfigs = new Map<string, Record<string, unknown>>();
+
+  async function governed(companyId: string, config: GitHubConnectorConfig, client: GitHubClient): Promise<{ config: GitHubConnectorConfig; warnings: string[] }> {
+    const source = config.governance;
+    if (!source) return { config, warnings: [] };
+    const key = `${source.repository}:${source.path}:${source.ref ?? ""}`;
+    const cached = boards.get(companyId);
+    let board = cached?.key === key ? cached.board : null;
+    const warnings: string[] = [];
+    if (!board || now().getTime() - (cached?.at ?? 0) > BOARD_TTL_MS) {
+      try {
+        const raw = await client.fileJson(source.repository, source.path, source.ref);
+        if (raw === null) throw new Error("file not found");
+        const parsed = parseBoard(raw);
+        if (!parsed.board) throw new Error(parsed.errors.join("; "));
+        board = parsed.board;
+        boards.set(companyId, { key, at: now().getTime(), board });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        warnings.push(`governance: could not read ${source.repository}/${source.path} (${reason}); ${board ? "using the last board read" : "using the panel config"}`);
+      }
+    }
+    if (!board) return { config, warnings };
+    const applied = applyGovernance(config, board, rawConfigs.get(companyId) ?? {}, source.overrides);
+    return { config: applied.config, warnings: [...warnings, ...applied.warnings] };
+  }
+
   async function loadConfig(ctx: PluginContext, companyId: string): Promise<GitHubConnectorConfig | null> {
-    const parsed = parseConfig(await ctx.config.get(companyId));
+    const raw = await ctx.config.get(companyId);
+    rawConfigs.set(companyId, raw ?? {});
+    const parsed = parseConfig(raw);
     if (!parsed.config.enabled) return null;
     if (parsed.errors.length > 0) {
       const store = new HealthStore(ctx, companyId, connectorInstanceId(companyId, parsed.config));
@@ -66,13 +101,17 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
 
   async function withEngine<T>(ctx: PluginContext, companyId: string, fn: (engine: SyncEngine) => Promise<T>): Promise<T | null> {
     return serialize(companyId, async () => {
-      const config = await loadConfig(ctx, companyId);
-      if (!config) return null;
+      const panelConfig = await loadConfig(ctx, companyId);
+      if (!panelConfig) return null;
+      let config = panelConfig;
       const fetchImpl: FetchLike = options.fetch ?? ((url, init) => ctx.http.fetch(url, init));
       let engine: SyncEngine | null = null;
       try {
         const client = await createGitHubClient(ctx, companyId, config, fetchImpl);
+        const governance = await governed(companyId, config, client);
+        config = governance.config;
         engine = await SyncEngine.open({ ctx, pluginId: ctx.manifest.id ?? PLUGIN_ID, companyId, config, client, now });
+        engine.health.warnings.push(...governance.warnings);
         return await fn(engine);
       } catch (error) {
         const store = new HealthStore(ctx, companyId, connectorInstanceId(companyId, config));
@@ -130,6 +169,31 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
     return result;
   }
 
+  // ControleOnline fork (#198): after each scheduled poll, alert the board
+  // when the queue stalls or a task's status diverges from GitHub. A failed
+  // check never fails the poll; it becomes a health warning.
+  async function runWatchdog(ctx: PluginContext, companyId: string, engine: SyncEngine): Promise<void> {
+    try {
+      const result = await new Watchdog({
+        ctx,
+        pluginId: ctx.manifest.id ?? PLUGIN_ID,
+        companyId,
+        config: engine.config,
+        now,
+        links: () => engine.links.list(),
+        link: (externalTaskId) => engine.links.get(externalTaskId),
+        projectStatus: (issueId) => engine.onIssueUpdated(issueId),
+        refreshLink: (link) => engine.refreshLink(link),
+        warn: (message) => engine.health.warnings.push(message),
+      }).run();
+      if (Object.values(result.alerts).some((a) => a !== "unchanged") || result.drift.length > 0) {
+        ctx.logger.info("github issues watchdog", { companyId, alerts: result.alerts, staleTodo: result.staleTodo.length, idleQueue: result.idleQueue, drift: result.drift.length });
+      }
+    } catch (error) {
+      engine.health.warnings.push(`watchdog failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   return definePlugin({
     // Every handler reads the config of the company it acts on, so one worker
     // serves every configured company.
@@ -145,7 +209,11 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
         const failures: string[] = [];
         for (const { companyId } of companies) {
           try {
-            const stats = await withEngine(ctx, companyId, async (engine) => ({ ...(await engine.poll(full)), lastError: engine.health.lastError?.message ?? null }));
+            const stats = await withEngine(ctx, companyId, async (engine) => {
+              const polled = await engine.poll(full);
+              await runWatchdog(ctx, companyId, engine);
+              return { ...polled, lastError: engine.health.lastError?.message ?? null };
+            });
             if (stats) ctx.logger.info("github issues sync finished", { companyId, ...stats });
             if (stats && stats.errors > 0) failures.push(`${companyId}: ${stats.errors} error(s)${stats.lastError ? `, last: ${stats.lastError}` : ""}`);
           } catch (error) {
@@ -159,14 +227,19 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
         if (failures.length > 0) throw new Error(`github issues sync failed for ${failures.join("; ")}`);
       });
 
-      ctx.events.on("issue.updated", async (event) => {
+      // A checkout moves the task to in_progress and emits issue.checked_out, not
+      // issue.updated, so the write-back listens to both. A checkout that emits
+      // nothing is caught up by the next poll (SyncEngine.catchUpStatus).
+      const project = async (event: { entityId?: string | null; companyId: string }) => {
         if (!event.entityId) return;
         try {
           await withEngine(ctx, event.companyId, (engine) => engine.onIssueUpdated(event.entityId as string));
         } catch (error) {
           ctx.logger.warn("github issues outbound projection failed", { issueId: event.entityId, error: error instanceof Error ? error.message : String(error) });
         }
-      });
+      };
+      ctx.events.on("issue.updated", project);
+      ctx.events.on("issue.checked_out", project);
 
       ctx.data.register("health", async (params) => {
         const companyId = requireStr(params, "companyId");

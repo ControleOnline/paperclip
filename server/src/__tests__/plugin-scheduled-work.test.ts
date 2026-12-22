@@ -388,10 +388,58 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await runs())[0]).toMatchObject({ status: "failed", error: "plugin rejected job" });
     await settled(); expect(coordinator!.nextWakeAt()! > Date.now()).toBe(true);
   });
-  it("does not replay an unresolved run left by another process", async () => {
-    const row = await due(); await pluginJobStore(db).createRun({ jobId: row.id, pluginId, trigger: "schedule" });
-    await start(); await quiet(); expect(rpc).not.toHaveBeenCalled();
-    const [run] = await runs(); await pluginJobStore(db).completeRun(run.id, { status: "cancelled" }); await completed();
+  // Default lease: jobTimeoutMs 5 min + settlementTimeoutMs 30 s + orphanGraceMs 60 s.
+  const orphanLeaseMs = 390_000;
+  async function wakesAt(at: number) {
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(coordinator!.nextWakeAt()).toBe(at);
+    }, { timeout: 5000 });
+  }
+  async function leftRun(jobId: string, startedAgoMs: number, status: "queued" | "running" = "running") {
+    const at = new Date(Date.now() - startedAgoMs);
+    const [run] = await db.insert(pluginJobRuns).values({ jobId, pluginId, trigger: "schedule", status,
+      createdAt: at, startedAt: status === "running" ? at : null }).returning();
+    return run;
+  }
+  it("does not replay an unresolved run left by another process while its lease is live", async () => {
+    const row = await due(); const left = await leftRun(row.id, 0, "queued");
+    await start(); await settled(); expect(rpc).not.toHaveBeenCalled();
+    // It waits for the lease deadline instead of polling.
+    await wakesAt(left.createdAt.getTime() + orphanLeaseMs); expect(rpc).not.toHaveBeenCalled();
+    await pluginJobStore(db).completeRun(left.id, { status: "cancelled" }); await completed();
+  });
+  it("recovers a run orphaned by a crash on restart and resumes the cron schedule (#48)", async () => {
+    const row = await due(); const owed = (await pluginJobStore(db).getJobById(row.id))!.nextRunAt!;
+    const orphan = await leftRun(row.id, 10 * 60_000);
+    await start(); await completed(2);
+    const all = await runs();
+    expect(all.find(run => run.id === orphan.id)).toMatchObject({ status: "failed", error: expect.stringMatching(/^Orphaned run/) });
+    expect(all.find(run => run.id !== orphan.id)).toMatchObject({ status: "succeeded", trigger: "schedule" });
+    expect(rpc).toHaveBeenCalledOnce();
+    expect(rpc.mock.calls[0][2]).toMatchObject({ job: { scheduledAt: owed.toISOString() } });
+    expect((await pluginJobStore(db).getJobById(row.id))!.nextRunAt!.getTime()).toBeGreaterThan(Date.now());
+  });
+  it("recovers a run interrupted just before restart once its lease expires", async () => {
+    const row = await due(); const orphan = await leftRun(row.id, 60_000);
+    await start(); await settled(); expect(rpc).not.toHaveBeenCalled();
+    await wakesAt(orphan.startedAt!.getTime() + orphanLeaseMs); expect(rpc).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(orphan.startedAt!.getTime() + orphanLeaseMs - Date.now());
+    await completed(2); expect(rpc).toHaveBeenCalledOnce();
+    expect((await runs()).find(run => run.id === orphan.id)?.status).toBe("failed");
+  });
+  it("lets a manual trigger replace an expired orphaned run", async () => {
+    const row = await job("manual", ""); const orphan = await leftRun(row.id, 10 * 60_000);
+    await start(); await settled();
+    await scheduler!.triggerJob(row.id); await completed(2);
+    expect((await runs()).find(run => run.id === orphan.id)?.status).toBe("failed");
+  });
+  it("still refuses a manual trigger while a live-leased run is outstanding", async () => {
+    const row = await job("manual", ""); await leftRun(row.id, 0);
+    await start(); await settled();
+    await expect(scheduler!.triggerJob(row.id)).rejects.toThrow(/already has a running execution/);
+    expect(rpc).not.toHaveBeenCalled();
+    await pluginJobStore(db).completeRun((await runs())[0].id, { status: "cancelled" }); await settled();
   });
   it("fills released capacity from completion without a poll", async () => {
     await due("one"); await due("two"); let release!: () => void;

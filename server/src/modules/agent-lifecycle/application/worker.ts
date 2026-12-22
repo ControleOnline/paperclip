@@ -96,7 +96,7 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
         const retryRequired = lifecycleVerificationNeedsRetry(failureContext, error);
         if (!await runStep("defer", () => retryRequired || verificationFailures !== undefined
           ? store.defer(agent, owner, message, new Date(), { retryRequired, ...(verificationFailures !== undefined ? { verificationFailures } : {}) })
-          : store.defer(agent, owner, message, new Date(), usageLimitWaitMs ? { retryAfterMs: usageLimitWaitMs } : undefined))) continue;
+          : store.defer(agent, owner, message, new Date(), ...(usageLimitWaitMs ? [{ retryAfterMs: usageLimitWaitMs }] : [])))) continue;
         return;
       } finally {
         clearInterval(renewal);

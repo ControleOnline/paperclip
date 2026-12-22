@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import { connectorInstanceId, inboundAllowed, normalizeName, outboundAllowed, type GitHubConnectorConfig } from "./config.js";
 import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemState, type ProjectMeta } from "./github-client.js";
+import { humanOwner, linkedHumanOwner, recordSeenHumans, releaseToHuman, resumeFromHuman, type OwnershipPort } from "./human-ownership.js";
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
@@ -10,6 +11,7 @@ import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, rend
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
 import type { WebhookHint } from "./webhook.js";
+import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -20,7 +22,8 @@ export interface EngineDeps {
   now: () => Date;
 }
 
-export type ApplyOutcome = "created" | "updated" | "linked_existing" | "skipped";
+// "unchanged": a linked issue whose GitHub revision was already synced.
+export type ApplyOutcome = "created" | "updated" | "linked_existing" | "skipped" | "unchanged";
 
 interface RawEntry {
   raw: GitHubRawIssue;
@@ -35,7 +38,7 @@ const WAKEABLE = new Set(["todo", "in_progress"]);
 const NOT_STARTED = new Set(["backlog", "todo"]);
 const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
 // Routes a label picked (#131).
-const LABEL_ROUTES = new Set(["label", "agent_label"]);
+const LABEL_ROUTES = new Set(["label", "agent_label", "delivery_gates"]);
 // Statuses a label route activates to todo; a finished round is reopened.
 const LABEL_ACTIVATES = new Set(["backlog", "blocked"]);
 
@@ -66,6 +69,8 @@ export class SyncEngine {
   private agents: RoutableAgent[] | null = null;
   private issueCache = new Map<string, Issue>();
   private readonly deferred = new Map<string, string[]>();
+  /** Earliest stage with a candidate waiting this poll (admission.stages). */
+  private stageWaiting = Number.POSITIVE_INFINITY;
   private projectCache = new Map<string, ProjectItemState>();
   private commentCache = new Map<string, ExternalComment[]>();
   /** Links reopened during the current inbound pass. */
@@ -96,6 +101,11 @@ export class SyncEngine {
     });
     engine.serviceAccountLogin = await engine.resolveServiceAccount();
     return engine;
+  }
+
+  /** The effective config (panel plus governance board) this engine runs with. */
+  get config(): GitHubConnectorConfig {
+    return this.deps.config;
   }
 
   private nowIso(): string {
@@ -134,9 +144,16 @@ export class SyncEngine {
     return this.agents;
   }
 
-  private async issue(issueId: string): Promise<Issue | null> {
-    const cached = this.issueCache.get(issueId);
-    if (cached) return cached;
+  private async issue(issueId: string, fresh = false): Promise<Issue | null> {
+    // The cache is only valid for reads the sync itself drives. A status
+    // projection must bypass it: the harness can check a task out
+    // (todo -> in_progress) while the importing poll is still running, and
+    // the cached todo copy made catchUpStatus conclude nothing changed, so
+    // the hand-on to Working never fired (#280).
+    if (!fresh) {
+      const cached = this.issueCache.get(issueId);
+      if (cached) return cached;
+    }
     const issue = await this.deps.ctx.issues.get(issueId, this.deps.companyId);
     if (issue) this.issueCache.set(issueId, issue);
     return issue;
@@ -149,7 +166,35 @@ export class SyncEngine {
   }
 
   private async updateIssue(issueId: string, patch: Parameters<PluginContext["issues"]["update"]>[1]): Promise<Issue> {
-    const updated = await this.deps.ctx.issues.update(issueId, patch, this.deps.companyId);
+    let effective = patch;
+    if (patch.reviewerAgentId !== undefined) {
+      // #266: the host refuses to change the reviewer while a review runs
+      // (executionState set). The reviewer then stays as the review has it;
+      // the rest of the patch (assignee, status, URL) still applies and the
+      // sync does not count an error for it.
+      const current = await this.deps.ctx.issues.get(issueId, this.deps.companyId);
+      if (current?.executionState) {
+        const { reviewerAgentId, ...rest } = patch;
+        const wanted = reviewerAgentId ?? null;
+        const now = reviewerIds(current);
+        const same = wanted ? now.length === 1 && now[0] === wanted : now.length === 0;
+        if (!same) {
+          this.deps.ctx.logger.info("github sync kept the reviewer: review in progress", {
+            companyId: this.deps.companyId,
+            issueId,
+            identifier: current.identifier ?? null,
+            wantedReviewerAgentId: wanted,
+            currentReviewerAgentIds: now,
+          });
+        }
+        if (Object.keys(rest).length === 0) {
+          this.issueCache.set(issueId, current);
+          return current;
+        }
+        effective = rest;
+      }
+    }
+    const updated = await this.deps.ctx.issues.update(issueId, effective, this.deps.companyId);
     this.issueCache.set(issueId, updated);
     return updated;
   }
@@ -175,7 +220,12 @@ export class SyncEngine {
     if (!project) return;
     const ids = entries.map((e) => e.raw.node_id).filter((id): id is string => typeof id === "string" && !this.projectCache.has(id));
     if (ids.length === 0) return;
-    const states = await this.deps.client.projectStates(ids, project);
+    // #280: a poll reads the whole board in a few paginated queries instead
+    // of one nodes() batch per 50 open issues, which exhausted the GraphQL
+    // budget and stopped every sync. Small lookups keep the node query.
+    const states = ids.length > 20
+      ? await this.deps.client.projectBoardStates(project)
+      : await this.deps.client.projectStates(ids, project);
     for (const id of ids) {
       const state = states.get(id);
       if (state) this.projectCache.set(id, state);
@@ -230,7 +280,7 @@ export class SyncEngine {
     const raw = await this.deps.client.getIssue(link.repository, link.number);
     if (!raw?.node_id) return null;
     this.projectCache.delete(raw.node_id);
-    await this.loadProjectStates([{ raw, repository: link.repository }]);
+    await this.loadProjectStates([{ raw, repository: repositoryOf(raw, link.repository) }]);
     return this.projectCache.get(raw.node_id)?.itemId ?? null;
   }
 
@@ -239,17 +289,21 @@ export class SyncEngine {
     return normalizeIssue(entry.raw, entry.repository, this.deps.config, this.serviceAccountLogin, project);
   }
 
-  /**
-   * The human assignee that owns the task: the task sits in a status where a
-   * person works and someone other than a bot, the connector account or an
-   * agent login is assigned. Such a task is not the orchestrator's.
-   */
+  /** The person that owns the task, if any (#190): see human-ownership.ts. */
   humanOwner(task: ExternalTask): string | null {
-    const column = normalizeName(task.envelope.projectColumn ?? "");
-    if (!column || !this.deps.config.humanWorkStatuses.includes(column)) return null;
-    const agents = new Set(this.deps.config.agentLogins);
-    const human = task.assignees.find((a) => !a.isBot && !a.isConnectorServiceAccount && !agents.has(normalizeName(a.externalUserId)));
-    return human?.externalUserId ?? null;
+    return humanOwner(this.deps.config, task);
+  }
+
+  private get ownership(): OwnershipPort {
+    return {
+      config: this.deps.config,
+      now: () => this.nowIso(),
+      keyOf: (link, task) => this.keyOf(link, task),
+      updateIssue: (issueId, patch) => this.updateIssue(issueId, patch),
+      comment: (issueId, body) => this.comment(issueId, body),
+      wake: (link, issue, reason) => this.wake(link, issue, reason),
+      saveLink: (link) => this.links.save(link),
+    };
   }
 
   isCandidate(task: ExternalTask): boolean {
@@ -382,18 +436,32 @@ export class SyncEngine {
       return stats;
     }
     entries = entries.filter((e) => this.inScope(e.repository));
-    // Highest priority first, so a free slot goes to it (admission.priority).
-    if (this.deps.config.admission.priority.length > 0) {
-      const ranked = entries.map((entry) => ({ entry, rank: this.priorityRank(this.normalize(entry)) }));
-      ranked.sort((a, b) => a.rank - b.rank);
+    // Highest priority first, so a free slot goes to it: the agent's place in
+    // admission.stages, then admission.priority.
+    const { priority, stages } = this.deps.config.admission;
+    if (priority.length > 0 || stages.length > 0) {
+      const agents = stages.length > 0 ? await this.agentList() : [];
+      const ranked = entries.map((entry) => {
+        const task = this.normalize(entry);
+        return { entry, stage: stages.length > 0 ? this.stageRank(resolveRoute(task, this.deps.config, agents).agentId, agents) : 0, rank: this.priorityRank(task) };
+      });
+      ranked.sort((a, b) => a.stage - b.stage || a.rank - b.rank);
       entries = ranked.map((r) => r.entry);
     }
     this.deferred.clear();
+    this.stageWaiting = Number.POSITIVE_INFINITY;
     const seen = new Set<string>();
+    const passed = new Set<string>();
     for (const entry of entries) {
       seen.add(String(entry.raw.id));
       try {
-        const outcome = await this.applyEntry(entry, true);
+        // A manual (full) sync revisits every linked issue; a scheduled one
+        // only those GitHub changed since the last pass.
+        const outcome = await this.applyEntry(entry, true, full);
+        // An unchanged issue stays eligible for the reconcile window, which
+        // repairs drift on the Paperclip side. It still goes through
+        // catchUpStatus: a checkout changes nothing on GitHub (#280).
+        if (outcome !== "unchanged") passed.add(String(entry.raw.id));
         if (outcome === "created" || outcome === "linked_existing") stats.created += 1;
         if (outcome === "updated") stats.updated += 1;
       } catch (error) {
@@ -406,15 +474,35 @@ export class SyncEngine {
       this.health.warnings.push(`admission deferred: ${parts.join("; ")}`);
       this.deps.ctx.logger.info("admission deferred", { companyId: this.deps.companyId, deferred: Object.fromEntries([...this.deferred].map(([r, k]) => [r, k])) });
     }
+    await this.catchUpStatus(seen);
+    await this.dispatchQueued();
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
-    stats.reconciled = await this.reconcile(seen);
+    stats.reconciled = await this.reconcile(passed);
     if (stats.errors === 0) {
       // A clean sync clears the error the last failure left behind, as the Jira connector does.
       this.health.lastError = null;
       if (this.health.status !== "paused") this.health.status = "healthy";
     }
     return stats;
+  }
+
+  /**
+   * Projects a Paperclip status change that reached no event. The harness
+   * checks a task out (todo → in_progress) without an issue.updated event, so
+   * without this the column stays in Ready until some later update.
+   */
+  private async catchUpStatus(externalTaskIds: Set<string>): Promise<void> {
+    if (!outboundAllowed(this.deps.config) || !this.deps.config.writeBack.projectStatus) return;
+    for (const externalTaskId of externalTaskIds) {
+      const link = await this.links.get(externalTaskId);
+      if (!link?.issueId) continue;
+      try {
+        await this.onIssueUpdated(link.issueId);
+      } catch (error) {
+        recordError(this.health, { ...errorOf(error), message: `project ${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
+      }
+    }
   }
 
   async reconcile(skip: Set<string>): Promise<number> {
@@ -430,19 +518,7 @@ export class SyncEngine {
     let count = 0;
     for (const link of window) {
       try {
-        const raw = await this.deps.client.getIssue(link.repository, link.number);
-        if (!raw || String(raw.id) !== link.externalTaskId) {
-          await this.markDeleted(link);
-        } else {
-          const entry = { raw, repository: link.repository };
-          await this.loadProjectStates([entry]);
-          await this.applyEntry(entry, false);
-          const fresh = await this.links.get(link.externalTaskId);
-          if (fresh) {
-            fresh.lastReconcileAt = this.nowIso();
-            await this.links.save(fresh);
-          }
-        }
+        await this.refreshLink(link);
         count += 1;
       } catch (error) {
         recordError(this.health, { ...errorOf(error), message: `${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
@@ -452,14 +528,41 @@ export class SyncEngine {
     return count;
   }
 
-  async applyEntry(entry: RawEntry, fromCandidates: boolean): Promise<ApplyOutcome> {
-    const task = this.normalize(entry);
+  /** Reads one linked GitHub issue back and applies it, as a reconcile pass does. */
+  async refreshLink(link: TaskLink): Promise<void> {
+    const raw = await this.deps.client.getIssue(link.repository, link.number);
+    if (!raw || String(raw.id) !== link.externalTaskId) {
+      await this.markDeleted(link);
+      return;
+    }
+    // #266: a renamed repository answers under its new name; the entry
+    // carries it so the link, external key and URL move to it.
+    const entry = { raw, repository: repositoryOf(raw, link.repository) };
+    await this.loadProjectStates([entry]);
+    // Reconcile always runs the full pass: it repairs drift on the
+    // Paperclip side, which never changes the GitHub revision.
+    await this.applyEntry(entry, false, true);
+    const fresh = await this.links.get(link.externalTaskId);
+    if (fresh) {
+      fresh.lastReconcileAt = this.nowIso();
+      await this.links.save(fresh);
+    }
+  }
+
+  async applyEntry(entry: RawEntry, fromCandidates: boolean, force = false): Promise<ApplyOutcome> {
+    let task = this.normalize(entry);
     const link = await this.links.get(task.externalId);
-    if (link) return this.updateLinked(link, task);
+    if (link) return this.updateLinked(link, task, force);
     // Only a status that opens a task creates one, or a label rule (#131).
     if (!fromCandidates || !this.isCandidate(task)) return "skipped";
     if (task.state.category !== "active" && !(await this.labelOpens(task))) return "skipped";
     if (this.deps.config.syncMode === "observer") return "skipped";
+    // #268: a task without UI is classified on admission. Admission and routing
+    // see the not-applicable label right away, so the task queues for its real
+    // first stage instead of the last one (Design/UX). The label is written to
+    // GitHub only when the task is actually imported.
+    const designNa = this.designNotApplicable(task);
+    if (designNa) task = withDesignLabel(task, designPolicyOf(this.deps.config));
     const deferral = await this.admissionDeferral(task);
     if (deferral) {
       const keys = this.deferred.get(deferral) ?? [];
@@ -467,7 +570,14 @@ export class SyncEngine {
       this.deferred.set(deferral, keys);
       return "skipped";
     }
-    return this.importTask(task);
+    return this.importTask(task, designNa);
+  }
+
+  /** Place of the agent in admission.stages (lower first); agents outside the list are not gated. */
+  private stageRank(agentId: string | null | undefined, agents: RoutableAgent[]): number {
+    if (!agentId) return Number.POSITIVE_INFINITY;
+    const index = this.deps.config.admission.stages.findIndex((s) => findAgentByName(agents, s)?.id === agentId);
+    return index === -1 ? Number.POSITIVE_INFINITY : index;
   }
 
   /** Rank of the task in admission.priority (lower first); unmatched tasks come last. */
@@ -480,33 +590,112 @@ export class SyncEngine {
   }
 
   /**
-   * Why a new task is not admitted now, or null. While the exclusive agent has a
-   * task in progress no other agent receives a new one; an agent with
-   * maxOpenPerAgent open tasks receives no more. A deferred task stays in GitHub
-   * and is tried again on the next poll; running work is never cancelled.
+   * Open work that is actually alive (#280): a todo task, or an in_progress
+   * task with a live execution/checkout. An in_progress task nobody is
+   * running (agent in error, run lost) used to count as a busy stage and
+   * froze admission for every later agent.
    */
-  private async admissionDeferral(task: ExternalTask): Promise<"exclusive_agent_busy" | "agent_queue_full" | null> {
-    const { maxOpenPerAgent, exclusiveAgent } = this.deps.config.admission;
-    if (!maxOpenPerAgent && !exclusiveAgent) return null;
+  private async liveOpen(agentId: string, limit: number): Promise<Issue[]> {
+    const companyId = this.deps.companyId;
+    const todo = await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "todo", limit });
+    if (todo.length >= limit) return todo;
+    const running = (await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "in_progress", limit }))
+      .filter((i) => i.executionRunId || i.checkoutRunId);
+    return [...todo, ...running].slice(0, limit);
+  }
+
+  private agentDown(agent: RoutableAgent | null | undefined): boolean {
+    return !agent || agent.status === "error" || agent.status === "paused" || agent.status === "terminated";
+  }
+
+  /**
+   * Why a new task is not admitted now, or null. While the exclusive agent has
+   * live work no other agent receives a new task; an agent with
+   * maxOpenPerAgent live open tasks receives no more. With stageGate
+   * "pipeline" an earlier stage with live work also holds later stages; with
+   * "priority" stages only order admission and dispatch, so each agent holds
+   * its own task in parallel (#280). A deferred task stays in GitHub and is
+   * tried again on the next poll; running work is never cancelled.
+   */
+  private async admissionDeferral(task: ExternalTask): Promise<"exclusive_agent_busy" | "agent_queue_full" | "earlier_stage_busy" | null> {
+    const { maxOpenPerAgent, exclusiveAgent, stages, stageGate } = this.deps.config.admission;
+    if (!maxOpenPerAgent && !exclusiveAgent && stages.length === 0) return null;
     const agents = await this.agentList();
     const route = resolveRoute(task, this.deps.config, agents);
     if (!route.agentId) return null;
     const companyId = this.deps.companyId;
+    const stage = stages.length > 0 ? this.stageRank(route.agentId, agents) : Number.POSITIVE_INFINITY;
+    if (stageGate === "pipeline" && Number.isFinite(stage)) {
+      // A candidate of an earlier stage is waiting this poll: it goes first.
+      if (this.stageWaiting < stage) return "earlier_stage_busy";
+      for (const name of stages.slice(0, stage)) {
+        const earlier = findAgentByName(agents, name);
+        if (!earlier || earlier.id === route.agentId || this.agentDown(earlier)) continue;
+        if ((await this.liveOpen(earlier.id, 1)).length > 0) {
+          this.stageWaiting = Math.min(this.stageWaiting, stage);
+          return "earlier_stage_busy";
+        }
+      }
+    }
+    const reason = await this.agentDeferral(route.agentId, agents, companyId, maxOpenPerAgent, exclusiveAgent);
+    if (reason && Number.isFinite(stage)) this.stageWaiting = Math.min(this.stageWaiting, stage);
+    return reason;
+  }
+
+  private async agentDeferral(agentId: string, agents: RoutableAgent[], companyId: string, maxOpenPerAgent: number | null, exclusiveAgent: string | null): Promise<"exclusive_agent_busy" | "agent_queue_full" | null> {
+    void companyId;
     if (exclusiveAgent) {
       const gate = findAgentByName(agents, exclusiveAgent);
-      if (gate && gate.id !== route.agentId) {
-        const busy = await this.deps.ctx.issues.list({ companyId, assigneeAgentId: gate.id, status: "in_progress", limit: 1 });
-        if (busy.length > 0) return "exclusive_agent_busy";
+      if (gate && gate.id !== agentId && !this.agentDown(gate)) {
+        const running = (await this.deps.ctx.issues.list({ companyId: this.deps.companyId, assigneeAgentId: gate.id, status: "in_progress", limit: 5 }))
+          .some((i) => i.executionRunId || i.checkoutRunId);
+        if (running) return "exclusive_agent_busy";
       }
     }
-    if (maxOpenPerAgent) {
-      let open = 0;
-      for (const status of ["in_progress", "todo"] as const) {
-        open += (await this.deps.ctx.issues.list({ companyId, assigneeAgentId: route.agentId, status, limit: maxOpenPerAgent })).length;
-        if (open >= maxOpenPerAgent) return "agent_queue_full";
-      }
+    if (maxOpenPerAgent && (await this.liveOpen(agentId, maxOpenPerAgent)).length >= maxOpenPerAgent) {
+      return "agent_queue_full";
     }
     return null;
+  }
+
+  /**
+   * Dispatch (#280): wake idle agents that already hold a todo task, in stage
+   * order, so an admitted queue moves without waiting for a GitHub change or
+   * a manual wake. One task per agent; while the exclusive agent has live
+   * work only it is woken. Human columns (Backlog/Blocked/In Review) are
+   * never dispatched.
+   */
+  private async dispatchQueued(): Promise<void> {
+    if (!this.deps.config.admission.dispatchOnPoll || this.deps.config.runMode !== "symphony_compatible") return;
+    const agents = await this.agentList();
+    const { exclusiveAgent } = this.deps.config.admission;
+    const gate = exclusiveAgent ? findAgentByName(agents, exclusiveAgent) : null;
+    const exclusiveBusy = gate && !this.agentDown(gate) && (await this.liveOpen(gate.id, 1)).length > 0;
+    const ordered = [...agents].sort((a, b) => this.stageRank(a.id, agents) - this.stageRank(b.id, agents) || a.name.localeCompare(b.name));
+    for (const agent of ordered) {
+      if (this.agentDown(agent) || agent.status === "running") continue;
+      if (exclusiveBusy && gate && agent.id !== gate.id) continue;
+      const open = await this.liveOpen(agent.id, 10);
+      if (open.some((i) => i.status === "in_progress")) continue;
+      const todo = open
+        .filter((i) => i.status === "todo")
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+      for (const next of todo) {
+        // Direct lookup per task: listing every link is paginated by the host
+        // and silently dropped older queues from dispatch (#280).
+        const link = await this.links.getByIssue(next.id);
+        if (!link) continue;
+        if (["backlog", "blocked", "in review"].includes(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
+        this.deps.ctx.logger.info("github dispatch wake", { companyId: this.deps.companyId, agent: agent.name, externalKey: link.externalKey, issue: next.identifier ?? next.id });
+        const queued = await this.wake(link, next, `github_dispatch_poll:${new Date(next.updatedAt).toISOString()}`);
+        await this.links.save(link);
+        // The host can refuse to queue a wake without an error (runId null:
+        // e.g. a task held by execution reconciliation). That task must not
+        // poison the agent queue forever: try the next todo task (#280).
+        if (queued) break;
+        this.deps.ctx.logger.info("github dispatch wake not queued; trying next task", { companyId: this.deps.companyId, agent: agent.name, externalKey: link.externalKey, issue: next.identifier ?? next.id });
+      }
+    }
   }
 
   async applyHint(hint: WebhookHint): Promise<ApplyOutcome> {
@@ -515,10 +704,11 @@ export class SyncEngine {
     if (!target || !this.inScope(target.repository)) return "skipped";
     const raw = await this.deps.client.getIssue(target.repository, target.number);
     if (!raw) return "skipped";
-    const entry = { raw, repository: target.repository };
+    const entry = { raw, repository: repositoryOf(raw, target.repository) };
     if (raw.node_id) this.projectCache.delete(raw.node_id);
     await this.loadProjectStates([entry]);
-    return this.applyEntry(entry, true);
+    this.stageWaiting = Number.POSITIVE_INFINITY;
+    return this.applyEntry(entry, true, true);
   }
 
   private async findExistingIssue(task: ExternalTask): Promise<Issue | null> {
@@ -609,7 +799,52 @@ export class SyncEngine {
     return LABEL_ROUTES.has(resolveRoute(task, this.deps.config, await this.agentList()).ruleKind);
   }
 
-  async importTask(task: ExternalTask): Promise<ApplyOutcome> {
+  /**
+   * #268: the not-applicable decision for a task in an operational column
+   * (Ready, or Working without a person on it), or null. It needs outbound
+   * writes: the label has to land on GitHub, or the next sync would route the
+   * task back to Design/UX. Human columns (Backlog, Blocked, In Review) and the
+   * deploy columns are never touched.
+   */
+  private designNotApplicable(task: ExternalTask): DesignDecision | null {
+    if (!outboundAllowed(this.deps.config)) return null;
+    const column = normalizeName(task.envelope.projectColumn ?? "");
+    const operational = new Set([...this.deps.config.openStatuses, ...this.deps.config.humanWorkStatuses].map(normalizeName));
+    if (!column || !operational.has(column)) return null;
+    if (this.humanOwner(task)) return null;
+    return shouldLabelNotApplicable(task, designPolicyOf(this.deps.config));
+  }
+
+  /**
+   * #268: writes agent:design-ux:design-nao-aplicavel on the GitHub issue once per
+   * link, and explains it on both sides. If a person removes the label later,
+   * it is not added again: that removal is the way to ask for a prototype.
+   */
+  private async applyDesignNotApplicable(link: TaskLink, issue: Issue, task: ExternalTask, decision: DesignDecision): Promise<ExternalTask> {
+    const policy = designPolicyOf(this.deps.config);
+    const key = `${link.id}:design-na-v2`;
+    if (link.outboundKeys.includes(key)) return task;
+    try {
+      await this.deps.client.addLabels(link.repository, link.number, [policy.label]);
+      if (task.labels.map((l) => normalizeName(l)).includes(LEGACY_DESIGN_NOT_APPLICABLE_LABEL)) {
+        await this.deps.client.removeLabel(link.repository, link.number, LEGACY_DESIGN_NOT_APPLICABLE_LABEL);
+      }
+    } catch (error) {
+      recordError(this.health, { ...errorOf(error), message: `design label ${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
+      return task;
+    }
+    link.outboundKeys.push(key);
+    const labelled = withDesignLabel(task, policy);
+    const gates = deliveryGates(labelled.labels, policy);
+    const pending = gates.missing.length > 0 ? `Remaining gates: ${gates.missing.join(", ")}.` : "Every gate before the DevOps RC is satisfied.";
+    const text = `Design/UX not applicable (${decision.reason}): label \`${policy.label}\` added. The design gate is satisfied and no prototype is needed. ${pending} In Review and Deploy stay human/DevOps as per the flow. If this task has a UI, remove the label and add \`agent:design-ux\`.`;
+    await this.comment(issue.id, text);
+    await this.safeOutbound(() => this.outbound.postComment(link, "design:design-nao-aplicavel", text, issue));
+    this.deps.ctx.logger.info("[plugin] github design gate not applicable", { externalKey: link.externalKey, reason: decision.reason });
+    return labelled;
+  }
+
+  async importTask(task: ExternalTask, designNa: DesignDecision | null = null): Promise<ApplyOutcome> {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (!route.agentId) throw new GitHubError("config_invalid", `no routing target for ${task.externalKey}; configure routing.deliveryAgent`);
     const comments = await this.fetchComments(task);
@@ -676,7 +911,9 @@ export class SyncEngine {
       conflicts: [],
       transitions: [{ at: now, from: "pending", to: "pending", cause: existing ? "dedupe_linked_existing_issue" : "import" }],
     };
+    recordSeenHumans(this.deps.config, link, task);
     await this.links.save(link);
+    if (designNa) await this.applyDesignNotApplicable(link, issue, task, designNa);
     await this.reportRouting(link, issue, route);
     try {
       await this.outbound.postBacklink(link, issue);
@@ -712,26 +949,39 @@ export class SyncEngine {
     }
   }
 
-  private async wake(link: TaskLink, issue: Issue, reason: string): Promise<void> {
-    if (this.deps.config.runMode !== "symphony_compatible" || !issue.assigneeAgentId || !WAKEABLE.has(issue.status)) return;
+  /** True when the host actually queued a run for the wake. */
+  private async wake(link: TaskLink, issue: Issue, reason: string): Promise<boolean> {
+    if (this.deps.config.runMode !== "symphony_compatible" || !issue.assigneeAgentId || !WAKEABLE.has(issue.status)) return false;
     // One wake per sync pass of a link, whatever moved (label, column, comment).
-    if (this.wokenInPass.has(link.id)) return;
+    if (this.wokenInPass.has(link.id)) return false;
     const now = this.deps.now().getTime();
-    if (link.lastWakeAt && now - new Date(link.lastWakeAt).getTime() < this.deps.config.wakeDebounceSeconds * 1000) return;
+    if (link.lastWakeAt && now - new Date(link.lastWakeAt).getTime() < this.deps.config.wakeDebounceSeconds * 1000) return false;
     try {
-      await this.deps.ctx.issues.requestWakeup(issue.id, this.deps.companyId, {
+      const result = await this.deps.ctx.issues.requestWakeup(issue.id, this.deps.companyId, {
         reason,
         contextSource: "github_issues.sync",
         idempotencyKey: `github:${link.id}:${reason}:${link.lastExternalRevision ?? ""}`,
       });
       link.lastWakeAt = new Date(now).toISOString();
       if (this.passLinks.has(link.id)) this.wokenInPass.add(link.id);
+      if (!result.queued) {
+        this.health.warnings.push(`wake ${link.externalKey} not queued by host (runId null)`);
+        return false;
+      }
+      return true;
     } catch (error) {
       this.health.warnings.push(`wake ${link.externalKey} failed: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
     }
   }
 
-  async updateLinked(link: TaskLink, task: ExternalTask): Promise<ApplyOutcome> {
+  async updateLinked(link: TaskLink, task: ExternalTask, force = false): Promise<ApplyOutcome> {
+    // With a project configured every poll lists all open issues (a column
+    // move does not change updated_at). The revision covers both updated_at
+    // and the column, so an issue whose revision is the one last synced has
+    // nothing new: skip it instead of refetching comments and rewriting the
+    // link on every poll (#225).
+    if (!force && link.status === "healthy" && task.revision !== null && link.lastExternalRevision === task.revision) return "unchanged";
     this.passLinks.add(link.id);
     try {
       return await this.updateLinkedPass(link, task);
@@ -750,9 +1000,9 @@ export class SyncEngine {
       await this.links.save(link);
       return "skipped";
     }
-    const human = this.humanOwner(task);
+    const human = linkedHumanOwner(this.deps.config, link, task);
     if (human) {
-      await this.releaseToHuman(link, issue, task, human);
+      await releaseToHuman(this.ownership, link, issue, task, human);
       return "skipped";
     }
     const now = this.nowIso();
@@ -762,13 +1012,22 @@ export class SyncEngine {
     issue = await this.syncExternalUrl(issue, task.url);
 
     if (!observer) issue = await this.syncFields(link, issue, task);
+    // #268: retroactive pass. A linked open task without UI, in an operational
+    // column and never labelled by this link, gets the label before routing,
+    // so a task held by design-first goes on to its next stage.
+    if (!observer && issue.status !== "cancelled") {
+      const decision = this.designNotApplicable(task);
+      if (decision) task = await this.applyDesignNotApplicable(link, issue, task, decision);
+    }
     if (!observer) issue = await this.syncRouting(link, issue, task);
     if (!observer) issue = await this.syncState(link, issue, task, fresh);
+    if (!observer) issue = await resumeFromHuman(this.ownership, link, issue, task);
     const reopened = this.reopenedLinks.delete(link.id);
     if (!observer && !reopened) issue = await this.reactToComments(link, issue, task, fresh);
 
     link.baseSnapshot.stateName = task.state.name;
     link.baseSnapshot.stateCategory = task.state.category;
+    recordSeenHumans(this.deps.config, link, task);
     link.lastExternalRevision = task.revision;
     link.lastInboundAt = now;
     link.externalKey = task.externalKey;
@@ -778,25 +1037,6 @@ export class SyncEngine {
     if (link.status === "pending" || link.status === "error") transitionLink(link, "healthy", "sync_ok", now);
     await this.links.save(link);
     return "updated";
-  }
-
-  /**
-   * A person took the task (human assignee in a status where people work): the
-   * orchestrator stops working on it. An active issue goes back to backlog with
-   * one note and is not woken; history, comments and links are kept. When the
-   * person hands it back (agent assignee or an open status), the normal sync
-   * resumes.
-   */
-  private async releaseToHuman(link: TaskLink, issue: Issue, task: ExternalTask, human: string): Promise<void> {
-    if (WAKEABLE.has(issue.status)) {
-      await this.updateIssue(issue.id, { status: "backlog" });
-      await this.comment(issue.id, `${this.keyOf(link, task)} está em **${task.envelope.projectColumn}** com responsável humano (@${human}). A task é dessa pessoa: o orquestrador parou e não vai retomar até ela devolver a task.`);
-    }
-    link.baseSnapshot.stateName = task.state.name;
-    link.baseSnapshot.stateCategory = task.state.category;
-    link.lastExternalRevision = task.revision;
-    link.lastInboundAt = this.nowIso();
-    await this.links.save(link);
   }
 
   private async importNewComments(link: TaskLink, issue: Issue, task: ExternalTask): Promise<ExternalComment[]> {
@@ -862,7 +1102,21 @@ export class SyncEngine {
 
   private async syncRouting(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
     const route = resolveRoute(task, this.deps.config, await this.agentList());
-    if (route.fingerprint === link.routing.fingerprint || !route.agentId) return issue;
+    if (!route.agentId) return issue;
+    // #236: the fingerprint covers labels/column/assignee only, so it does not
+    // change when a deploy or a code fix alters the decision for an issue that
+    // already carried those labels when it was last synced under the old
+    // decision (#224: stage label synced while the repository rule still won).
+    // An equal fingerprint therefore suppresses re-routing except for that one
+    // transition — repository decision giving way to a stage-label route —
+    // which a code change can produce without any GitHub-side change. Every
+    // other equal-fingerprint case keeps the standing decision: a comment
+    // command's assignment (#92) and Paperclip-side reassignments must not be
+    // walked back by the next sync. While the issue is in progress the
+    // hand-off comment below fires on the fingerprint-changing event.
+    const sameDecision = route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind;
+    const stageOverRepository = route.ruleKind === "agent_label" && link.routing.ruleKind === "repository";
+    if (route.fingerprint === link.routing.fingerprint && (sameDecision || !stageOverRepository || issue.status === "in_progress")) return issue;
     link.routing.fingerprint = route.fingerprint;
     for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
     // #131: a label added, removed, or switched routes like a column move.
@@ -871,7 +1125,7 @@ export class SyncEngine {
     // #92: the same decision as before is not a new routing. A change that
     // leaves the rule's agent as it was (another label, an assignee, a field)
     // keeps whoever Paperclip assigned since (verdict, escalation, hand-off).
-    if (route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind) return issue;
+    if (sameDecision) return issue;
     if (labelDriven) return this.applyLabelRoute(link, issue, task, route);
     return this.applyAssignment(link, issue, route);
   }
@@ -888,15 +1142,22 @@ export class SyncEngine {
     const activate = symphony && LABEL_ROUTES.has(route.ruleKind);
     const target = (await this.agentList()).find((a) => a.id === agentId);
     const name = target?.name ?? agentId;
-    if (issue.status === "in_progress" && issue.assigneeAgentId !== agentId) {
+    if (issue.status === "in_progress" && issue.assigneeAgentId !== agentId && route.ruleKind !== "delivery_gates") {
       await this.comment(issue.id, `GitHub routing (${route.ruleKind}) now points to ${name}. The current owner should hand off this issue.`);
       return issue;
     }
+    // #276: delivery_gates means every validator already accepted, so the
+    // previous owner is done even if the task still says in_progress (the
+    // Security-owned api-platform-mcp#166 never reached DevOps). Reassign,
+    // activate and wake DevOps, and say why: Working + gates complete is
+    // the homologation trigger, not a reason to wait for Deploy.
     link.routing = { ruleKind: route.ruleKind, agentId, fingerprint: link.routing.fingerprint };
     let updated = issue;
     if (issue.assigneeAgentId !== agentId) {
       updated = await this.updateIssue(issue.id, { assigneeAgentId: agentId, reviewerAgentId: await this.reviewerFor(agentId) });
-      await this.comment(issue.id, `GitHub ${link.externalKey} labels (${route.ruleKind}) route this issue to ${name}.`);
+      await this.comment(issue.id, route.ruleKind === "delivery_gates"
+        ? `GitHub ${link.externalKey}: every delivery gate is accepted, so this routes to ${name} for homologation now. Working/Ready + gates complete is the trigger: compose one frozen RC with the eligible tasks, promote staging until it equals the RC tip, validate, move the inventoried tasks to In Review in GitHub, and only then remove agent:devops. Deploy is production after human homologation; never block this for being in Working.`
+        : `GitHub ${link.externalKey} labels (${route.ruleKind}) route this issue to ${name}.`);
     }
     if (!activate) {
       await this.wake(link, updated, "github_label_routed");
@@ -1104,7 +1365,7 @@ export class SyncEngine {
   async onIssueUpdated(issueId: string): Promise<boolean> {
     const link = await this.links.getByIssue(issueId);
     if (!link || link.status === "paused" || link.status === "unlinked") return false;
-    const issue = await this.issue(issueId);
+    const issue = await this.issue(issueId, true);
     if (!issue || issue.status === link.baseSnapshot.paperclipStatus) return false;
     link.baseSnapshot.paperclipStatus = issue.status;
     try {
@@ -1133,7 +1394,7 @@ export class SyncEngine {
     if (action === "keep_external" && conflict.kind === "field") {
       const raw = await this.deps.client.getIssue(link.repository, link.number);
       if (raw && issue) {
-        const task = this.normalize({ raw, repository: link.repository });
+        const task = this.normalize({ raw, repository: repositoryOf(raw, link.repository) });
         const description = await this.renderBody(task, link.routing.ruleKind);
         const updated = await this.updateIssue(issue.id, { title: renderTitle(task), description });
         link.baseSnapshot.descriptionHash = this.externalHash(task);

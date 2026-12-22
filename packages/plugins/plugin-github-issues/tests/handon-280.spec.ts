@@ -1,0 +1,191 @@
+import { describe, expect, it } from "vitest";
+import { createEnv } from "./env.js";
+import { REPO } from "./fake-github.js";
+
+// #280: the board moves by itself. Stages order admission/dispatch instead of
+// serializing every agent behind the earlier one, dead in_progress work does
+// not count as busy, idle agents with a queue are woken on poll, a worker
+// hand-on moves Working from the columns it may start from (never Backlog/
+// Blocked/In Review), and the DevOps hand-off moves In Review only with the
+// delivery gates on the issue. QA stands in for DevOps in the guard tests.
+const routing = {
+  triageAgentId: "agent-triage",
+  deliveryAgent: "Developer",
+  rules: [{ kind: "label", match: "agent:qa", agentId: "agent-qa" }],
+};
+const COLUMNS = ["Ready", "Working", "In Review", "Deploy HLG", "Deploy"];
+const OPTIONS = [...COLUMNS, "Backlog", "Blocked", "Done"].map((name) => ({ id: `opt-${name}`, name }));
+
+async function ready(env: Awaited<ReturnType<typeof createEnv>>, number: number, title: string, labels: string[] = ["paperclip"], column = "Ready") {
+  env.fake.addIssue({ number, title, labels });
+  env.fake.setColumn(number, column);
+}
+
+describe("admission stageGate priority (#280)", () => {
+  it("admits every agent in parallel, ordered by stage", async () => {
+    const env = await createEnv({
+      runMode: "symphony_compatible", project: { number: 7, columns: COLUMNS }, openStatuses: ["Ready"], routing,
+      admission: { stages: ["QA", "Developer"], stageGate: "priority", maxOpenPerAgent: 1 },
+    });
+    env.fake.projectOptions = OPTIONS;
+    await ready(env, 1, "New feature");
+    await ready(env, 2, "Waiting for QA", ["paperclip", "agent:qa"]);
+    await env.sync();
+    const titles = (await env.issues()).map((i) => i.title);
+    expect(titles.some((t) => t.includes("Waiting for QA"))).toBe(true);
+    expect(titles.some((t) => t.includes("New feature"))).toBe(true);
+  });
+
+  it("a dead in_progress task does not hold later stages (pipeline)", async () => {
+    const env = await createEnv({
+      runMode: "symphony_compatible", project: { number: 7, columns: COLUMNS }, openStatuses: ["Ready"], routing,
+      admission: { stages: ["QA", "Developer"], maxOpenPerAgent: 1 },
+    });
+    env.fake.projectOptions = OPTIONS;
+    await ready(env, 1, "Waiting for QA", ["paperclip", "agent:qa"]);
+    await env.sync();
+    const qa = (await env.issues())[0]!;
+    // in_progress with no live execution/checkout: nobody is running it.
+    await env.harness.ctx.issues.update(qa.id, { status: "in_progress" } as never, "co-1");
+    await ready(env, 2, "New feature");
+    await env.sync();
+    expect((await env.issues()).some((i) => i.title.includes("New feature"))).toBe(true);
+  });
+});
+
+describe("dispatch on poll (#280)", () => {
+  it("wakes an idle agent holding a todo task without a GitHub change", async () => {
+    const env = await createEnv({
+      runMode: "symphony_compatible", project: { number: 7, columns: COLUMNS }, openStatuses: ["Ready"], routing,
+      admission: { stages: ["QA", "Developer"], stageGate: "priority", maxOpenPerAgent: 1, dispatchOnPoll: true },
+    });
+    env.fake.projectOptions = OPTIONS;
+    await ready(env, 1, "New feature");
+    await env.sync();
+    env.wake.mockClear();
+    await env.sync();
+    const reasons = env.wake.mock.calls.map((c) => (c[2] as { reason: string }).reason);
+    expect(reasons.some((r) => r.startsWith("github_dispatch_poll:"))).toBe(true);
+  });
+
+  it("dispatch tries the next todo task when the host does not queue the oldest", async () => {
+    const env = await createEnv({
+      runMode: "symphony_compatible", project: { number: 7, columns: COLUMNS }, openStatuses: ["Ready"], routing,
+      wakeDebounceSeconds: 0,
+      admission: { stages: ["QA", "Developer"], stageGate: "priority", maxOpenPerAgent: 5, dispatchOnPoll: true },
+    });
+    env.fake.projectOptions = OPTIONS;
+    await ready(env, 1, "Held by reconciliation");
+    await env.sync();
+    await ready(env, 2, "Next in queue");
+    await env.sync();
+    const issues = await env.issues();
+    const first = issues.find((i) => i.title.includes("Held by reconciliation"))!;
+    const second = issues.find((i) => i.title.includes("Next in queue"))!;
+    env.wake.mockClear();
+    // The host answers runId null for a task held by execution
+    // reconciliation; that must not poison the whole agent queue.
+    env.wake.mockImplementation((async (issueId: string) =>
+      issueId === first.id ? { queued: false, runId: null } : { queued: true, runId: "run-2" }) as never);
+    await env.sync();
+    const dispatched = env.wake.mock.calls
+      .filter((c) => (c[2] as { reason: string }).reason.startsWith("github_dispatch_poll:"))
+      .map((c) => c[0]);
+    expect(dispatched).toEqual([first.id, second.id]);
+  });
+});
+
+const WRITEBACK = {
+  postBacklink: false,
+  projectStatus: true,
+  transitions: [
+    { paperclipStatus: "in_progress", column: "Working", fromColumns: ["Ready", "Deploy HLG", "Deploy"], excludeAgents: ["QA"] },
+    { paperclipStatus: "in_review", column: "In Review", fromColumns: ["Ready", "Working", "Deploy HLG"], onlyAgents: ["QA"], requireLabels: ["agent:qa:accepted", "agent:security:accepted"] },
+  ],
+};
+
+async function board(labels: string[], column: string) {
+  const env = await createEnv({
+    syncMode: "bidirectional", labels: [], runMode: "symphony_compatible",
+    openStatuses: [...COLUMNS, "Backlog"], project: { number: 7, columns: COLUMNS }, routing,
+    writeBack: WRITEBACK,
+  });
+  env.fake.projectOptions = OPTIONS;
+  env.fake.addIssue({ number: 1, title: "Task", labels });
+  env.fake.setColumn(1, column);
+  await env.sync();
+  const issue = (await env.issues())[0]!;
+  return { env, issue, item: `item-${env.fake.byNumber(REPO, 1).node_id}` };
+}
+
+describe("hand-on / hand-off guards (#280)", () => {
+  it("hand-on sees a checkout that happens during the importing poll", async () => {
+    const env = await createEnv({
+      syncMode: "bidirectional", labels: [], runMode: "symphony_compatible",
+      openStatuses: [...COLUMNS, "Backlog"], project: { number: 7, columns: COLUMNS }, routing,
+      writeBack: WRITEBACK,
+    });
+    env.fake.projectOptions = OPTIONS;
+    env.fake.addIssue({ number: 1, title: "Task", labels: [] });
+    env.fake.setColumn(1, "Ready");
+    // The harness checks the task out as soon as the import wakes the
+    // agent, while the poll still holds its cached todo copy. The poll's
+    // catch-up projection must read the fresh status and move Working.
+    env.wake.mockImplementation((async (issueId: string) => {
+      await env.harness.ctx.issues.update(issueId, { status: "in_progress" } as never, "co-1");
+      return { queued: true, runId: "run-1" };
+    }) as never);
+    await env.sync();
+    const item = `item-${env.fake.byNumber(REPO, 1).node_id}`;
+    expect(env.fake.columnMoves).toEqual([{ itemId: item, optionId: "opt-Working" }]);
+  });
+
+  it("hand-on still projects a checkout on a linked issue GitHub did not change (#225)", async () => {
+    const { env, issue, item } = await board([], "Ready");
+    // The scheduled poll skips the unchanged issue's full pass, but the
+    // silent checkout (no issue.updated event) must still reach Working.
+    await env.harness.ctx.issues.update(issue.id, { status: "in_progress" } as never, "co-1");
+    await env.sync();
+    expect(env.fake.columnMoves).toEqual([{ itemId: item, optionId: "opt-Working" }]);
+  });
+
+  it("worker hand-on moves Deploy HLG back to Working", async () => {
+    const { env, issue, item } = await board([], "Deploy HLG");
+    await env.updateIssue(issue.id, { status: "in_progress" });
+    expect(env.fake.columnMoves).toEqual([{ itemId: item, optionId: "opt-Working" }]);
+  });
+
+  it("the excluded agent (DevOps) never moves Working", async () => {
+    const { env, issue } = await board(["agent:qa"], "Ready");
+    await env.updateIssue(issue.id, { status: "in_progress" });
+    expect(env.fake.columnMoves).toEqual([]);
+  });
+
+  it("hand-on never pulls Backlog or In Review", async () => {
+    for (const column of ["Backlog", "In Review"]) {
+      const { env, issue } = await board([], "Ready");
+      // A person moves it to a human column after import; the next poll
+      // records that column and the hand-on must leave it there.
+      env.fake.setColumn(1, column);
+      await env.sync();
+      await env.updateIssue(issue.id, { status: "in_progress" });
+      expect(env.fake.columnMoves).toEqual([]);
+    }
+  });
+
+  it("hand-off moves In Review only with both gates on the issue", async () => {
+    const gated = await board(["agent:qa", "agent:qa:accepted", "agent:security:accepted"], "Working");
+    await gated.env.updateIssue(gated.issue.id, { status: "in_review" });
+    expect(gated.env.fake.columnMoves).toEqual([{ itemId: gated.item, optionId: "opt-In Review" }]);
+
+    const ungated = await board(["agent:qa", "agent:qa:accepted"], "Working");
+    await ungated.env.updateIssue(ungated.issue.id, { status: "in_review" });
+    expect(ungated.env.fake.columnMoves).toEqual([]);
+  });
+
+  it("a worker hand-off does not move In Review", async () => {
+    const { env, issue } = await board(["agent:qa:accepted", "agent:security:accepted"], "Working");
+    await env.updateIssue(issue.id, { status: "in_review" });
+    expect(env.fake.columnMoves).toEqual([]);
+  });
+});

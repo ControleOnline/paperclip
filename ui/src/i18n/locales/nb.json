@@ -5,5 +5,23 @@
       "description": "Kom i gang ved å opprette et selskap.",
       "newCompany": "Nytt selskap"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Frigi nytt forsøk nå ({{count}})",
+      "inactiveHint": "Agenten er satt på pause eller inaktiv: frigivelse gjenopptar ikke agenten",
+      "dialogTitle": "Frigi nytt forsøk nå?",
+      "dialogDescription": "Kjøringer for {{agent}} som venter på kvote eller nytt forsøk: {{count}}. De går tilbake til køen nå, uten å vente på tilbakestillingen. Grensen på én kjøring per agent gjelder fortsatt.",
+      "cancel": "Avbryt",
+      "confirm": "Frigi",
+      "successTitle": "Nytt forsøk frigitt",
+      "errorTitle": "Kunne ikke frigi nytt forsøk",
+      "result": {
+        "promoted": "Tilbake i køen: {{count}}",
+        "waiting": "Venter på opprydding: {{count}}",
+        "gateSuppressed": "Blokkert av en regel: {{count}}",
+        "alreadyPromoted": "Allerede frigitt: {{count}}"
+      }
+    }
   }
 }

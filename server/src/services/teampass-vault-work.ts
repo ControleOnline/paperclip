@@ -6,6 +6,9 @@ import { readTeamPassSettings, teamPassProvider } from "../secrets/teampass-prov
 import type { SecretProviderVaultRuntimeConfig } from "../secrets/types.js";
 import { issueService } from "./issues.js";
 import { secretService } from "./secrets.js";
+import { registerDeadlineWork } from "./deadline-work.js";
+import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
+import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 
 /**
  * TeamPass vault upkeep (ControleOnline fork #89).
@@ -20,6 +23,13 @@ export const TEAMPASS_VERSION_CHECK_INTERVAL_MS = 6 * 60 * 60_000;
 
 type VersionCheckDeps = {
   checkVersion: typeof teamPassProvider.checkVersion;
+};
+
+type VersionCheckOptions = {
+  /** Only check vaults this returns true for (all vaults when omitted). */
+  isDue?: (vault: { id: string; healthCheckedAt: Date | null }) => boolean;
+  /** Called for each vault a check was attempted on. */
+  onAttempt?: (vaultId: string) => void;
 };
 
 export function teamPassUpgradeOriginId(providerConfigId: string, version: string) {
@@ -69,20 +79,15 @@ export function teamPassUpgradeDescription(input: {
 export async function runTeamPassVersionCheck(
   db: Db,
   deps: VersionCheckDeps = { checkVersion: (config) => teamPassProvider.checkVersion(config) },
+  options: VersionCheckOptions = {},
 ): Promise<{ checked: number; tasksCreated: number }> {
   const secrets = secretService(db);
-  const vaults = await db
-    .select()
-    .from(companySecretProviderConfigs)
-    .where(and(
-      eq(companySecretProviderConfigs.provider, "teampass"),
-      inArray(companySecretProviderConfigs.status, ["ready", "warning"]),
-    ));
+  const vaults = await listVersionCheckVaults(db);
   let checked = 0;
   let tasksCreated = 0;
-  for (const vault of vaults) {
-    const settings = readTeamPassSettings(vault.config ?? {});
-    if (!settings.versionCheckEnabled) continue;
+  for (const { vault, settings } of vaults) {
+    if (options.isDue && !options.isDue(vault)) continue;
+    options.onAttempt?.(vault.id);
     try {
       // Refresh the vault status shown in the panel (connection + version).
       await secrets.checkProviderConfigHealth(vault.id);
@@ -122,18 +127,53 @@ export async function runTeamPassVersionCheck(
   return { checked, tasksCreated };
 }
 
-/** Starts the periodic TeamPass version check inside the Paperclip server. */
-export function startTeamPassVersionCheck(db: Db, canRun: () => boolean): () => void {
-  const run = () => {
-    if (!canRun()) return;
-    void runTeamPassVersionCheck(db).catch((err) => logger.warn({ err }, "teampass version check sweep failed"));
-  };
-  const first = setTimeout(run, 2 * 60_000);
-  first.unref?.();
-  const timer = setInterval(run, TEAMPASS_VERSION_CHECK_INTERVAL_MS);
-  timer.unref?.();
-  return () => {
-    clearTimeout(first);
-    clearInterval(timer);
-  };
+async function listVersionCheckVaults(db: Db) {
+  const vaults = await db
+    .select()
+    .from(companySecretProviderConfigs)
+    .where(and(
+      eq(companySecretProviderConfigs.provider, "teampass"),
+      inArray(companySecretProviderConfigs.status, ["ready", "warning"]),
+    ));
+  return vaults
+    .map((vault) => ({ vault, settings: readTeamPassSettings(vault.config ?? {}) }))
+    .filter(({ settings }) => settings.versionCheckEnabled);
+}
+
+/**
+ * Registers the TeamPass version check with the server's maintenance
+ * scheduler. Each vault is due 6 hours after its last check (the version
+ * check refreshes `health_checked_at`); with no vault to check there is no
+ * deadline, so an instance without TeamPass issues no queries. Creating or
+ * updating a TeamPass vault wakes the queue (see `secretService`).
+ */
+export function registerTeamPassVersionCheckWork(
+  db: Db,
+  coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">,
+  canRun: () => boolean,
+) {
+  // A failed check leaves `health_checked_at` unchanged; the attempt time
+  // keeps such a vault from being retried before its next 6-hour slot.
+  const attemptedAt = new Map<string, number>();
+  const lastCheckedAt = (vault: { id: string; healthCheckedAt: Date | null }) =>
+    Math.max(vault.healthCheckedAt?.getTime() ?? 0, attemptedAt.get(vault.id) ?? 0);
+  return registerDeadlineWork(coordinator, DELIVERY_QUEUES.teamPassVersionCheck, {
+    canRun,
+    retryMs: 60_000,
+    run: async (signal) => {
+      if (signal.aborted) return;
+      const now = Date.now();
+      await runTeamPassVersionCheck(db, undefined, {
+        isDue: (vault) => lastCheckedAt(vault) + TEAMPASS_VERSION_CHECK_INTERVAL_MS <= now,
+        onAttempt: (vaultId) => { attemptedAt.set(vaultId, now); },
+      }).catch((err) => logger.warn({ err }, "teampass version check sweep failed"));
+    },
+    next: async () => {
+      const vaults = await listVersionCheckVaults(db);
+      const known = new Set(vaults.map(({ vault }) => vault.id));
+      for (const id of attemptedAt.keys()) if (!known.has(id)) attemptedAt.delete(id);
+      if (vaults.length === 0) return null;
+      return Math.min(...vaults.map(({ vault }) => lastCheckedAt(vault) + TEAMPASS_VERSION_CHECK_INTERVAL_MS));
+    },
+  });
 }

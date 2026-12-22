@@ -22,6 +22,8 @@ export interface PluginJobSchedulerOptions {
   jobTimeoutMs?: number;
   settlementTimeoutMs?: number;
   maxConcurrentJobs?: number;
+  /** Extra margin past job and settlement timeouts before an unowned run counts as orphaned. */
+  orphanGraceMs?: number;
 }
 export interface TriggerJobResult { runId: string; jobId: string }
 export interface SchedulerDiagnostics {
@@ -47,7 +49,12 @@ function nextCron(schedule: string, now: Date): Date | null {
 
 export function createPluginJobScheduler(options: PluginJobSchedulerOptions): PluginJobScheduler {
   const { db, jobStore, workerManager, tickIntervalMs = 30_000,
-    jobTimeoutMs = 5 * 60_000, settlementTimeoutMs = 30_000, maxConcurrentJobs = 10 } = options;
+    jobTimeoutMs = 5 * 60_000, settlementTimeoutMs = 30_000, maxConcurrentJobs = 10, orphanGraceMs = 60_000 } = options;
+  // A live scheduler bounds every plugin call by jobTimeoutMs and then settles
+  // it. An outstanding run older than that, owned by no local reservation, has
+  // no live owner: its process crashed, was OOM-killed or restarted (#48).
+  // Recovering it as failed lets the job run again from its cron obligation.
+  const maxRunLifetimeMs = jobTimeoutMs + settlementTimeoutMs + orphanGraceMs;
   const log = logger.child({ service: "plugin-job-scheduler" });
   const activeJobs = new Set<string>();
   const pendingSettlements = new Map<string, { persist: () => Promise<void>; running?: Promise<void> }>();
@@ -114,6 +121,42 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     finally { activeJobs.delete(job.id); worker?.wake(); }
   }
 
+  type OutstandingRun = { id: string; jobId: string; createdAt: Date; startedAt: Date | null };
+  const outstandingRunColumns = { id: pluginJobRuns.id, jobId: pluginJobRuns.jobId,
+    createdAt: pluginJobRuns.createdAt, startedAt: pluginJobRuns.startedAt };
+  const orphanDeadline = (run: OutstandingRun) => (run.startedAt ?? run.createdAt).getTime() + maxRunLifetimeMs;
+
+  /**
+   * Fails outstanding runs whose lifetime expired without a live owner.
+   * Returns the jobs still blocked by a younger run and the earliest moment one
+   * of those runs expires, so the deadline worker wakes for it instead of polling.
+   */
+  async function recoverOrphanedRuns(runs: OutstandingRun[], now: Date) {
+    const blocked = new Set<string>();
+    let wakeAt: number | null = null;
+    for (const run of runs) {
+      const deadline = orphanDeadline(run);
+      if (activeJobs.has(run.jobId) || pendingSettlements.has(run.jobId) || deadline > now.getTime()) {
+        blocked.add(run.jobId);
+        if (!activeJobs.has(run.jobId) && !pendingSettlements.has(run.jobId)) wakeAt = wakeAt === null ? deadline : Math.min(wakeAt, deadline);
+        continue;
+      }
+      const recovered = await db.transaction(async tx => {
+        const [current] = await tx.select().from(pluginJobRuns).where(eq(pluginJobRuns.id, run.id)).for("update");
+        // A late completion may have committed after the discovery read; keep it.
+        if (!current || !["running", "queued", "pending"].includes(current.status)) return true;
+        if (activeJobs.has(current.jobId) || pendingSettlements.has(current.jobId)) return false;
+        await pluginJobStore(tx).completeRun(current.id, { status: "failed",
+          error: `Orphaned run: no live scheduler owned it after ${Math.round(maxRunLifetimeMs / 1000)}s (server crash or restart)`,
+          durationMs: current.startedAt ? now.getTime() - current.startedAt.getTime() : null });
+        log.warn({ jobId: current.jobId, runId: current.id }, "recovered orphaned plugin job run");
+        return true;
+      });
+      if (!recovered) blocked.add(run.jobId);
+    }
+    return { blocked, wakeAt };
+  }
+
   async function dispatch(job: Job, trigger: Trigger, signal?: AbortSignal): Promise<TriggerJobResult | null> {
     // Reserve synchronously at the one dispatch boundary. A refresh may have
     // yielded since filtering its snapshot; it cannot borrow a manual run's slot.
@@ -153,13 +196,13 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     const jobs = await db.select().from(pluginJobs).where(eq(pluginJobs.status, "active"));
     const runnable = jobs.filter(job => !unregistered.has(job.pluginId) && workerManager.isRunning(job.pluginId)
       && !activeJobs.has(job.id) && !pendingSettlements.has(job.id) && job.schedule && !validateCron(job.schedule));
-    const outstanding = runnable.length === 0 ? [] : await db.select({ jobId: pluginJobRuns.jobId })
+    const outstanding = runnable.length === 0 ? [] : await db.select(outstandingRunColumns)
       .from(pluginJobRuns).where(and(inArray(pluginJobRuns.jobId, runnable.map(job => job.id)),
         inArray(pluginJobRuns.status, ["pending", "queued", "running"])));
-    const blocked = new Set(outstanding.map(run => run.jobId));
     const now = new Date();
+    const { blocked, wakeAt } = await recoverOrphanedRuns(outstanding, now);
     const dispatches: Promise<unknown>[] = [];
-    next = null;
+    next = wakeAt;
     for (const job of runnable) {
       if (!canRun() || signal?.aborted) break;
       if (blocked.has(job.id) || activeJobs.has(job.id) || pendingSettlements.has(job.id)) continue;
@@ -252,10 +295,10 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
         if (!job) throw new Error(`Job not found: ${jobId}`);
         if (job.status !== "active") throw new Error(`Job "${job.jobKey}" is not active (status: ${job.status})`);
         if (activeJobs.has(jobId) || pendingSettlements.has(jobId)) throw new Error(`Job "${job.jobKey}" is already running`);
-        const runs = await db.select({ id: pluginJobRuns.id }).from(pluginJobRuns).where(and(
+        const runs = await db.select(outstandingRunColumns).from(pluginJobRuns).where(and(
           eq(pluginJobRuns.jobId, jobId), inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
-        )).limit(1);
-        if (runs.length) throw new Error(`Job "${job.jobKey}" already has a running execution`);
+        ));
+        if ((await recoverOrphanedRuns(runs, new Date())).blocked.has(jobId)) throw new Error(`Job "${job.jobKey}" already has a running execution`);
         if (unregistered.has(job.pluginId) || !workerManager.isRunning(job.pluginId)) throw new Error(`Worker for plugin "${job.pluginId}" is not running`);
         const result = await dispatch(job, trigger);
         if (!result) throw new Error(`Job "${job.jobKey}" is no longer available`);
