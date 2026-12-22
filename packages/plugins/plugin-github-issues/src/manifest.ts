@@ -126,7 +126,7 @@ const manifest: PaperclipPluginManifestV1 = {
       },
       appInstallationId: {
         type: "string",
-        title: "Installation ID (optional)",
+        title: "Installation number (optional)",
         description: "Leave empty to find the App's installation on the organization automatically.",
         "x-paperclip-section": "connection",
         "x-paperclip-show-when": { field: "authMode", equals: "app" },
