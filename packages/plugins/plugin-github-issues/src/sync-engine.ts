@@ -496,8 +496,8 @@ export class SyncEngine {
   }
 
   /**
-   * ControleOnline fork (#262): with every watched column (Ready, Working, In
-   * Review) empty and no agent running, one package leaves the backlog column
+   * ControleOnline fork (#262): with every watched column (Ready and Working;
+   * In Review and Deploy do not count) empty and no agent running, one package leaves the backlog column
    * for the queue column. A package is a GitHub sub-issue tree; whichever
    * issue ranks first, parent or sub-issue, the whole tree moves, whatever its
    * size. The first repositories (governance) rank first, then

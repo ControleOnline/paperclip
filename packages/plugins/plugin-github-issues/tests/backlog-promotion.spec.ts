@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { AGENTS, COMPANY, createEnv } from "./env.js";
 
-// #262: with Ready, Working and In Review empty and no agent running, one
+// #262: with Ready and Working empty and no agent running (In Review and
+// Deploy do not count, owner rule of 19/12), one
 // package (a GitHub sub-issue tree) moves from Backlog to Ready, governance
 // repositories first. Any card in a watched column stops the promotion.
 const config = {
@@ -27,7 +28,7 @@ function column(env: Awaited<ReturnType<typeof setup>>, number: number, repo?: s
 }
 
 describe("backlog package promotion", () => {
-  it("moves the governance package first when Ready, Working and In Review are empty", async () => {
+  it("moves the governance package first when Ready and Working are empty", async () => {
     const env = await setup({ repositories: ["app", "governance"] });
     env.fake.addIssue({ number: 1, title: "Old product task" });
     env.fake.setColumn(1, "Backlog");
@@ -50,15 +51,27 @@ describe("backlog package promotion", () => {
   });
 
   it("promotes nothing while any watched column has a card", async () => {
-    for (const busy of ["Ready", "Working", "In Review"]) {
+    for (const busy of ["Ready", "Working"]) {
       const env = await setup();
       env.fake.addIssue({ number: 1, title: "Waiting" });
       env.fake.setColumn(1, "Backlog");
-      env.fake.addIssue({ number: 2, title: "Busy", state: busy === "In Review" ? "closed" : "open" });
+      env.fake.addIssue({ number: 2, title: "Busy" });
       env.fake.setColumn(2, busy);
       await env.sync();
       expect(column(env, 1)).toBe("Backlog");
       expect(env.fake.postedComments(1)).toHaveLength(0);
+    }
+  });
+
+  it("still promotes with cards in In Review or Deploy (owner rule of 19/12)", async () => {
+    for (const other of ["In Review", "Deploy"]) {
+      const env = await setup();
+      env.fake.addIssue({ number: 1, title: "Waiting" });
+      env.fake.setColumn(1, "Backlog");
+      env.fake.addIssue({ number: 2, title: "Elsewhere" });
+      env.fake.setColumn(2, other);
+      await env.sync();
+      expect(column(env, 1)).toBe("Ready");
     }
   });
 
@@ -140,11 +153,12 @@ describe("backlog package promotion", () => {
     }));
     env.fake.addIssue({ number: 1, title: "Waiting" });
     env.fake.setColumn(1, "Backlog");
-    env.fake.addIssue({ number: 2, title: "Reviewing" });
-    env.fake.setColumn(2, "In Review");
+    env.fake.addIssue({ number: 2, title: "Working" });
+    env.fake.setColumn(2, "Working");
     await env.sync();
     expect(column(env, 1)).toBe("Backlog");
-    env.fake.setColumn(2, "Deploy");
+    // In Review and Deploy do not hold the promotion back (owner, 19/12).
+    env.fake.setColumn(2, "In Review");
     await env.sync();
     expect(column(env, 1)).toBe("Ready");
   });

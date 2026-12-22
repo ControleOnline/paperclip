@@ -107,7 +107,7 @@ function boardPromotion(board: GovernanceBoard, owner: string): BacklogPromotion
   const declared = board.backlogPromotion ?? {};
   const from = names(board, "backlog")[0];
   const to = names(board, "queue")[0];
-  const watch = names(board, "queue", "in_progress", "review");
+  const watch = names(board, "queue", "in_progress");
   return parseBacklogPromotion({
     ...declared,
     ...(from ? { fromStatus: from } : {}),

@@ -302,7 +302,7 @@ const manifest: PaperclipPluginManifestV1 = {
           enabled: { type: "boolean", title: "Enabled", default: false },
           fromStatus: { type: "string", title: "Backlog column", default: "Backlog", "x-paperclip-suggestions": { fromFields: ["/project/columns"] } },
           toStatus: { type: "string", title: "Column it moves to", default: "Ready", "x-paperclip-suggestions": { fromFields: ["/project/columns"] } },
-          watchStatuses: { type: "array", items: { type: "string", "x-paperclip-suggestions": { fromFields: ["/project/columns"] } }, title: "Columns that must be empty", default: ["Ready", "Working", "In Review"] },
+          watchStatuses: { type: "array", items: { type: "string", "x-paperclip-suggestions": { fromFields: ["/project/columns"] } }, title: "Columns that must be empty", default: ["Ready", "Working"] },
           firstRepositories: { type: "array", items: { type: "string" }, title: "Repositories promoted first", description: "owner/name (wildcards allowed), highest first, e.g. the governance and internal tools repositories." },
         },
       },

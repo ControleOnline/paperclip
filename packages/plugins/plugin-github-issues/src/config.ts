@@ -47,8 +47,8 @@ export interface AdmissionConfig {
 }
 
 /**
- * ControleOnline fork (#262): when the watched project columns (Ready, Working,
- * In Review) are empty and no agent is running, the connector moves one
+ * ControleOnline fork (#262): when the watched project columns (Ready and
+ * Working; In Review left the rule on 19/12) are empty and no agent is running, the connector moves one
  * package from the backlog column to the queue column. A package is a GitHub
  * sub-issue tree: the parent issue and all its sub-issues, of any size. The
  * first repositories (governance and internal tools) go first, then
@@ -253,7 +253,7 @@ export function parseBacklogPromotion(value: unknown, owner: string): BacklogPro
     enabled: bool(raw.enabled, false),
     fromStatus: normalizeName(optStr(raw.fromStatus) ?? "Backlog"),
     toStatus: normalizeName(optStr(raw.toStatus) ?? "Ready"),
-    watchStatuses: watch.length > 0 ? watch : ["ready", "working", "in review"],
+    watchStatuses: watch.length > 0 ? watch : ["ready", "working"],
     firstRepositories: strings(raw.firstRepositories).map((r) => (r.includes("/") ? r : `${owner}/${r}`)),
   };
 }
