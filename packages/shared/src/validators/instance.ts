@@ -33,6 +33,10 @@ export const instanceGeneralSettingsSchema = z.object({
   // Execution policy. Absent/"any" = unrestricted; "kubernetes" forces the
   // Kubernetes sandbox provider and denies local/ssh execution (cloud_tenant).
   executionMode: z.enum(["kubernetes", "any"]).optional(),
+  // Host command guard for local agent sessions. Absent/true = on: installs,
+  // builds, typecheck, lint and test suites are refused and go to CI. Turn off
+  // only on hosts sized for builds.
+  hostCommandGuard: z.boolean().optional(),
 }).strict();
 
 export const patchInstanceGeneralSettingsSchema = z
