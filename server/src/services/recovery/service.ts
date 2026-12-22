@@ -6,6 +6,7 @@ import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
+import { modelSwitchedSince } from "../model-fallback.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
@@ -2884,7 +2885,19 @@ export function recoveryService(
     if (existing) return existing;
 
     const now = new Date();
-    const retryAt = readProviderQuotaRetryAt(input.latestRun, now);
+    // ControleOnline fork (#312): when the limit moved the agent to its next
+    // model option, the task runs on it now instead of waiting for the old
+    // model's reset (the same rule as the provider limit wait, #97).
+    const [owner] = await database
+      .select({ runtimeConfig: agents.runtimeConfig })
+      .from(agents)
+      .where(and(eq(agents.companyId, input.issue.companyId), eq(agents.id, input.agentId)))
+      .limit(1);
+    const limitObservedAt = input.latestRun?.finishedAt ?? input.latestRun?.startedAt ?? input.latestRun?.createdAt ?? null;
+    const movedToFallback = Boolean(owner && limitObservedAt && modelSwitchedSince(owner, new Date(limitObservedAt)));
+    const retryAt = movedToFallback
+      ? new Date(now.getTime() + 1000)
+      : readProviderQuotaRetryAt(input.latestRun, now);
     return database.transaction(async (tx) => {
       await notifyScheduledRetryDispatch(tx, { companyId: input.issue.companyId, issueId: input.issue.id });
       const wakeup = await tx
