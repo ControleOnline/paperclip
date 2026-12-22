@@ -1,5 +1,5 @@
 import type { Db } from "@paperclipai/db";
-import { agents } from "@paperclipai/db";
+import { agents, heartbeatRuns } from "@paperclipai/db";
 import { modelFallbackPolicySchema, type ModelFallbackOption, type ModelFallbackPolicy } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
@@ -7,7 +7,7 @@ import { agentService } from "./agents.js";
 import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
 import { parseProviderQuotaClockReset } from "./provider-quota-reset.js";
 import { parseProviderRetryDelayMs } from "./provider-limit-failure.js";
-import { sql } from "drizzle-orm";
+import { and, eq, gt, ne, sql } from "drizzle-orm";
 
 type Agent = typeof agents.$inferSelect;
 
@@ -16,8 +16,9 @@ type Agent = typeof agents.$inferSelect;
  * (adapter, model) options in `runtimeConfig.modelFallback`. When a run fails
  * because the current model is out of allowance for a long period (daily
  * quota, no credit, HTTP 402) or is unavailable, the agent moves to the next
- * option and its task is woken again. After `restoreAfterMinutes` the next
- * completed run puts the agent back on its primary configuration. A per-minute
+ * option and its task is woken again. At the provider's reported reset (or
+ * after `restoreAfterMinutes` when none was given) the agent goes back to its
+ * primary configuration. A per-minute
  * limit (RPM/TPM 429) never switches: the run retries on the same model.
  */
 
@@ -90,10 +91,14 @@ export function readModelFallbackState(agent: Pick<Agent, "runtimeConfig">): Mod
 
 
 /**
- * ControleOnline fork (#247): when the provider says when its limit resets
- * ("resets 1pm (America/Sao_Paulo)", "retry in 2h", or the run's own reset
- * time), the agent goes back to its primary model then, not only after
- * `restoreAfterMinutes`. The earlier of the two wins.
+ * ControleOnline fork (#247, #313): when the provider says when its limit
+ * resets ("resets 1pm (America/Sao_Paulo)", "retry in 2h", or the run's own
+ * reset time), the agent goes back to its primary model then. A weekly limit
+ * that resets in days keeps the agent on its fallback until that date:
+ * returning earlier only fails again on the exhausted primary.
+ * `restoreAfterMinutes` applies only when the provider gave no reset time.
+ * An earlier return happens only when another agent on the same account
+ * proves the allowance is back (see `primaryAllowanceRestored`).
  */
 export function fallbackRestoreAt(input: {
   now: Date; restoreAfterMinutes: number; errorMessage?: string | null; resetAt?: Date | null;
@@ -107,8 +112,7 @@ export function fallbackRestoreAt(input: {
   if (clock && clock.getTime() > now.getTime()) candidates.push(clock.getTime());
   const delay = message ? parseProviderRetryDelayMs(message) : null;
   if (delay !== null && delay > 0) candidates.push(now.getTime() + delay);
-  const reset = candidates.length ? Math.min(...candidates) : Number.POSITIVE_INFINITY;
-  return new Date(Math.min(byPolicy, reset));
+  return new Date(candidates.length ? Math.min(...candidates) : byPolicy);
 }
 
 /**
@@ -240,9 +244,43 @@ export async function applyModelFallbackAfterFailure(db: Db, input: {
  */
 export async function restorePrimaryModelIfDue(db: Db, agent: Agent, now = new Date()): Promise<boolean> {
   const state = readModelFallbackState(agent);
-  if (!state || Date.parse(state.restoreAt) > now.getTime()) return false;
-  await restorePrimaryModel(db, agent, state);
+  if (!state) return false;
+  if (Date.parse(state.restoreAt) <= now.getTime()) {
+    await restorePrimaryModel(db, agent, state);
+    return true;
+  }
+  if (!(await primaryAllowanceRestored(db, agent, state))) return false;
+  await restorePrimaryModel(db, agent, state, {}, "allowance restored: another agent on the same account succeeded");
   return true;
+}
+
+/**
+ * ControleOnline fork (#313): agents on the same adapter share the provider
+ * account. When another agent that runs on the primary adapter (and is not on
+ * a fallback itself) started and finished a successful run after this agent
+ * switched, the primary allowance is back before the reported reset. A run
+ * that started before the switch does not count: it may have been admitted
+ * before the limit was hit.
+ */
+export async function primaryAllowanceRestored(db: Db, agent: Agent, state: ModelFallbackState): Promise<boolean> {
+  const switchedAt = new Date(state.switchedAt);
+  if (Number.isNaN(switchedAt.getTime())) return false;
+  const [later] = await db
+    .select({ id: heartbeatRuns.id })
+    .from(heartbeatRuns)
+    .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
+    .where(and(
+      eq(heartbeatRuns.companyId, agent.companyId),
+      ne(heartbeatRuns.agentId, agent.id),
+      eq(heartbeatRuns.status, "succeeded"),
+      gt(heartbeatRuns.startedAt, switchedAt),
+      gt(heartbeatRuns.finishedAt, switchedAt),
+      eq(agents.companyId, agent.companyId),
+      eq(agents.adapterType, state.primary.adapterType),
+      sql`${agents.runtimeConfig} -> 'modelFallbackState' is null`,
+    ))
+    .limit(1);
+  return Boolean(later);
 }
 
 
@@ -253,9 +291,10 @@ export async function restorePrimaryModelIfDue(db: Db, agent: Agent, now = new D
  * run's completion. Returns how many agents were restored.
  */
 export async function restoreDueModelFallbacks(db: Db, now = new Date()): Promise<number> {
+  // #313: every agent on a fallback is checked, not only those whose restore
+  // time passed, so a proven early return of the allowance restores it too.
   const due = await db.select().from(agents).where(sql`${agents.status} <> 'running'
-    and ${agents.runtimeConfig} -> 'modelFallbackState' ->> 'restoreAt' is not null
-    and (${agents.runtimeConfig} -> 'modelFallbackState' ->> 'restoreAt')::timestamptz <= ${now.toISOString()}::timestamptz`);
+    and ${agents.runtimeConfig} -> 'modelFallbackState' ->> 'restoreAt' is not null`);
   let restored = 0;
   for (const agent of due) {
     try {
