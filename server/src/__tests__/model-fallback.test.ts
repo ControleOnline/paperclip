@@ -45,6 +45,8 @@ describe("model fallback trigger", () => {
 
   it.each([
     ["401 Invalid or expired credentials", "adapter_failed", true],
+    // #305: Google answers an invalid key with HTTP 400, not 401.
+    ['{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}', "acpx_turn_failed", true],
     ["Error: spawn grok ENOENT", null, true],
     [null, "grok_auth_required", true],
     ["You have exhausted your daily quota on this model.", "provider_quota", false],
