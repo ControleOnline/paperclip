@@ -1404,7 +1404,10 @@ export type {
   CostDataQualityReport,
   CostDataQualityReason,
   IssueCostSummary,
+  IssueCostAgentBreakdown,
+  IssueCostRunBreakdown,
   CostByIssue,
+  CostByIssueId,
   CostByAgent,
   CostByUser,
   CostByUserReport,
@@ -3035,6 +3038,7 @@ export * from "./ai-connections.js";
 export * from "./ai-connection-router.js";
 export * from "./ai-connection-usage.js";
 export * from "./subscriptions.js";
+export * from "./subscription-allocation.js";
 export * from "./types/email.js";
 export * from "./validators/email.js";
 export { configureRailwaySshSchema, type ConfigureRailwaySsh, type RailwaySshSetup } from "./railway-connection.js";

@@ -1096,6 +1096,14 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           });
         },
 
+        async listPendingToolActions(input) {
+          return callHost("issues.listPendingToolActions", input);
+        },
+
+        async approveToolAction(input) {
+          return callHost("issues.approveToolAction", input);
+        },
+
         async listAttachments(issueId: string, companyId: string) {
           return callHost("issues.listAttachments", { issueId, companyId });
         },

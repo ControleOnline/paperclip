@@ -48,6 +48,8 @@ import type {
   PrincipalPermissionGrant,
   PermissionKey,
   PrincipalType,
+  PluginPendingToolAction,
+  PluginToolActionApprovalResult,
 } from "./types.js";
 import { NOOP_PLUGIN_TRACER } from "./types.js";
 import type {
@@ -122,6 +124,11 @@ export interface TestHarness {
     issues?: Issue[];
     issueComments?: IssueComment[];
     issueInteractions?: IssueThreadInteraction[];
+    /**
+     * Force the outcome `ctx.issues.approveToolAction` returns for a card
+     * (e.g. `target_changed`). ControleOnline fork (#127).
+     */
+    toolActionApprovalResults?: Array<{ interactionId: string; result: Partial<PluginToolActionApprovalResult> & Pick<PluginToolActionApprovalResult, "outcome"> }>;
     issueAttachments?: Array<IssueAttachment & { contentBase64?: string }>;
     approvals?: Approval[];
     agents?: Agent[];
@@ -529,6 +536,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
   const blockedByIssueIds = new Map<string, string[]>();
   const issueComments = new Map<string, IssueComment[]>();
   const issueInteractions = new Map<string, IssueThreadInteraction[]>();
+  const toolActionApprovalResults = new Map<string, Partial<PluginToolActionApprovalResult> & Pick<PluginToolActionApprovalResult, "outcome">>();
   const issueAttachments = new Map<string, IssueAttachment[]>();
   const attachmentContentById = new Map<string, string>();
   const approvals = new Map<string, Approval>();
@@ -1764,13 +1772,23 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         if (issuePatch.originKind !== undefined) {
           issuePatch.originKind = normalizePluginOriginKind(issuePatch.originKind);
         }
-        if (reviewerAgentId !== undefined) {
+        if (reviewerAgentId !== undefined && record.executionState) {
+          // Mirrors the host (#266): the same reviewer is a no-op, a different one fails.
+          const current = (record.executionPolicy?.stages ?? [])
+            .filter((stage) => stage.type === "review")
+            .flatMap((stage) => stage.participants.map((p) => p.agentId ?? null))
+            .filter(Boolean);
+          const unchanged = reviewerAgentId ? current.length === 1 && current[0] === reviewerAgentId : current.length === 0;
+          if (!unchanged) throw new Error("Cannot change the reviewer of an issue with a review in progress");
+        }
+        const reviewerChange = reviewerAgentId !== undefined && !record.executionState;
+        if (reviewerChange) {
           assertReviewer(reviewerAgentId, issuePatch.assigneeAgentId ?? record.assigneeAgentId ?? null, companyId);
         }
         const updated: Issue = {
           ...record,
           ...issuePatch,
-          ...(reviewerAgentId !== undefined ? { executionPolicy: withReviewer(record.executionPolicy ?? null, reviewerAgentId) } : {}),
+          ...(reviewerChange ? { executionPolicy: withReviewer(record.executionPolicy ?? null, reviewerAgentId ?? null) } : {}),
           updatedAt: new Date(),
         };
         issues.set(issueId, updated);
@@ -1949,6 +1967,78 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         list[index] = resolved;
         issueInteractions.set(issueId, list);
         return { interaction: resolved, applied: true };
+      },
+      async listPendingToolActions(input) {
+        requireCapability(manifest, capabilitySet, "tool.actions.approve");
+        const result: PluginPendingToolAction[] = [];
+        for (const [issueId, list] of issueInteractions) {
+          const issue = issues.get(issueId);
+          if (!isInCompany(issue, input.companyId)) continue;
+          if (input.issueId && input.issueId !== issueId) continue;
+          for (const entry of list) {
+            const toolAction = entry.kind === "request_confirmation" && entry.status === "pending"
+              ? (entry.payload as { toolAction?: Record<string, unknown> }).toolAction
+              : undefined;
+            if (!toolAction) continue;
+            result.push({
+              issueId,
+              issueIdentifier: issue?.identifier ?? null,
+              interactionId: entry.id,
+              actionRequestId: String(toolAction.actionRequestId),
+              toolName: String(toolAction.toolName),
+              toolDisplayName: (toolAction.toolDisplayName as string | undefined) ?? null,
+              appDisplayName: (toolAction.appDisplayName as string | null | undefined) ?? null,
+              connectionId: (toolAction.connectionId as string | null | undefined) ?? null,
+              risk: (toolAction.risk as PluginPendingToolAction["risk"] | undefined) ?? "write",
+              requestedByAgentId: entry.createdByAgentId ?? null,
+              rememberable: typeof toolAction.rememberActionScope === "string",
+              formalApprovalRequired: (toolAction as { formalApprovalRequired?: boolean }).formalApprovalRequired === true,
+              argumentsSummary: toolAction.argumentsSummaryJson ?? null,
+              createdAt: new Date(entry.createdAt).toISOString(),
+            });
+          }
+        }
+        return result.slice(0, input.limit ?? 100);
+      },
+      async approveToolAction(input) {
+        requireCapability(manifest, capabilitySet, "tool.actions.approve");
+        const issue = issues.get(input.issueId);
+        if (!isInCompany(issue, input.companyId)) throw new Error(`Issue not found: ${input.issueId}`);
+        const list = issueInteractions.get(input.issueId) ?? [];
+        const current = list.find((entry) => entry.id === input.interactionId);
+        if (!current) throw new Error(`Interaction not found: ${input.interactionId}`);
+        const toolAction = current.kind === "request_confirmation"
+          ? (current.payload as { toolAction?: Record<string, unknown> }).toolAction
+          : undefined;
+        if (!toolAction) throw new Error("Only tool-action review cards can be approved by a plugin");
+        // Mirror the host's approver fallback: explicit user, else an active owner.
+        const approverUserId = input.actorUserId
+          ?? [...accessMembers.values()].find((entry) =>
+            entry.companyId === input.companyId && entry.principalType === "user"
+            && entry.status === "active" && entry.membershipRole === "owner")?.principalId
+          ?? null;
+        const base = { approverUserId, rememberedAction: false, executionStatus: null, errorCode: null, errorMessage: null };
+        if (!approverUserId) return { ...base, outcome: "failed", errorCode: "approver_unavailable", errorMessage: "No active human member can be attributed" };
+        assertActiveHumanMemberCanWrite(input.companyId, approverUserId);
+        if (current.status !== "pending") return { ...base, outcome: "already_resolved" };
+        const forced = toolActionApprovalResults.get(current.id);
+        const outcome = forced?.outcome ?? "approved";
+        const index = list.indexOf(current);
+        if (outcome === "approved" || outcome === "target_changed") {
+          list[index] = {
+            ...current,
+            status: outcome === "approved" ? "accepted" : "rejected",
+            updatedAt: new Date(),
+          } as IssueThreadInteraction;
+          issueInteractions.set(input.issueId, list);
+        }
+        return {
+          ...base,
+          rememberedAction: outcome === "approved" && input.rememberAction === true && typeof toolAction.rememberActionScope === "string",
+          executionStatus: outcome === "approved" ? "approved" : null,
+          ...forced,
+          outcome,
+        };
       },
       async listAttachments(issueId, companyId) {
         requireCapability(manifest, capabilitySet, "issue.attachments.read");
@@ -2698,6 +2788,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         list.push(row);
         issueInteractions.set(row.issueId, list);
       }
+      for (const row of input.toolActionApprovalResults ?? []) toolActionApprovalResults.set(row.interactionId, row.result);
       for (const row of input.issueAttachments ?? []) {
         const { contentBase64, ...attachment } = row;
         const list = issueAttachments.get(attachment.issueId) ?? [];

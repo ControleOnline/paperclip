@@ -37,6 +37,11 @@ export interface CostSummary {
   estimatedEventCount?: number;
   /** Receipts whose API/subscription billing identity was not established. */
   unknownBillingEventCount?: number;
+  /** Unknown-billing receipts whose provider and subscription billing were
+   * inferred from the agent's local adapter and model (no AI connection). */
+  inferredBillingEventCount?: number;
+  /** Receipts settled from the last usage checkpoint (final usage never arrived). */
+  partialEventCount?: number;
   pricingComplete: boolean;
   companyId: string;
   spendCents: number;
@@ -45,7 +50,7 @@ export interface CostSummary {
   utilizationPercent: number;
 }
 
-export type CostDataQualityReason = "unknown_billing" | "missing_model" | "missing_price"
+export type CostDataQualityReason = "unknown_billing" | "inferred_billing" | "missing_model" | "missing_price"
   | "waiting_for_receipt" | "receipt_unavailable" | "retryable";
 
 export interface CostDataQualityItem {
@@ -91,6 +96,45 @@ export interface IssueCostSummary {
   equivalentUnpricedRunCount?: number;
   equivalentUnpricedModels?: string[];
   equivalentByModel?: Array<{ model: string | null; runCount: number; equivalentCostCents: number | null }>;
+  /** Runs of the tree grouped by agent, most expensive (API-equivalent) first. */
+  byAgent?: IssueCostAgentBreakdown[];
+  /** Most recent runs of the tree, capped (see byRunTotalCount for the full count). */
+  byRun?: IssueCostRunBreakdown[];
+  /** Total runs linked to the tree; byRun holds at most the most recent ones. */
+  byRunTotalCount?: number;
+}
+
+/** Token counts come from the runs' recorded usage; costCents is the real
+ * recorded ledger cost of those runs (0 for subscription runs). */
+export interface IssueCostAgentBreakdown {
+  agentId: string;
+  agentName: string | null;
+  runCount: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  /** input + cached input + output */
+  tokens: number;
+  costCents: number;
+  equivalentCostCents: number;
+  equivalentUnpricedRunCount: number;
+}
+
+export interface IssueCostRunBreakdown {
+  runId: string;
+  agentId: string;
+  agentName: string | null;
+  /** ISO time the run started (falls back to when it was created). */
+  startedAt: string | null;
+  status: string;
+  model: string | null;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  tokens: number;
+  costCents: number;
+  /** null when no rate card covers the run's model */
+  equivalentCostCents: number | null;
 }
 
 /** Cost per task over a date range. `equivalentCostCents` is the API-equivalent
@@ -105,6 +149,20 @@ export interface CostByIssue {
   cachedInputTokens: number;
   outputTokens: number;
   /** real cost recorded on the runs (API billing); 0 for subscription runs */
+  costCents: number;
+  equivalentCostCents: number;
+  equivalentUnpricedRunCount: number;
+}
+
+/** All-time cost totals for one task, returned in batch for the task list.
+ * Tokens and runs come from the task's run usage; costCents is the real
+ * recorded ledger cost; equivalentCostCents is the API-equivalent estimate. */
+export interface CostByIssueId {
+  issueId: string;
+  runCount: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
   costCents: number;
   equivalentCostCents: number;
   equivalentUnpricedRunCount: number;

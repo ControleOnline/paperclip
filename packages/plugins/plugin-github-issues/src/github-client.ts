@@ -123,11 +123,18 @@ function repoPath(repository: string): string {
  * twice that, so one slow response does not fail the whole sync cycle.
  */
 export const MAX_TRANSIENT_READ_RETRIES = 2;
+/** #266: redirect hops followed for a renamed/transferred repository. */
+export const MAX_REDIRECTS = 3;
 export const TRANSIENT_RETRY_BASE_MS = 500;
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export class GitHubClient {
   private readonly base: string;
+  /**
+   * Login the token acts as, when the auth layer already knows it (a GitHub App
+   * installation token acts as "<app-slug>[bot]" and cannot call GET /user).
+   */
+  serviceLogin: string | null = null;
 
   constructor(
     apiBaseUrl: string,
@@ -138,7 +145,47 @@ export class GitHubClient {
     this.base = apiBaseUrl.replace(/\/+$/, "");
   }
 
+  /**
+   * ControleOnline fork (#266): the host's plugin fetch never follows
+   * redirects (SSRF guard), so a renamed or transferred repository answers
+   * 301 (GET) or 307/308 (any method) and every read of its old name failed.
+   * Follow the Location here, only to the same API origin and at most
+   * MAX_REDIRECTS times; each hop goes back through the host's guarded fetch.
+   */
   private async send(method: string, url: string, body?: unknown): Promise<Response> {
+    let target = url;
+    for (let hops = 0; ; hops += 1) {
+      const response = await this.sendWithRetry(method, target, body);
+      const next = this.redirectTarget(method, response);
+      if (!next) return this.check(method, target, response);
+      if (hops >= MAX_REDIRECTS) {
+        throw new GitHubError("provider_status", `GitHub ${method} ${this.pathOf(url)} redirected more than ${MAX_REDIRECTS} times`, response.status);
+      }
+      target = next;
+    }
+  }
+
+  private redirectTarget(method: string, response: Response): string | null {
+    const followable = response.status === 307 || response.status === 308 || (method === "GET" && (response.status === 301 || response.status === 302));
+    if (!followable) return null;
+    const location = response.headers.get("location");
+    if (!location) return null;
+    let next: URL;
+    try {
+      next = new URL(location, `${this.base}/`);
+    } catch {
+      return null;
+    }
+    const base = new URL(this.base);
+    if (next.origin !== base.origin || !next.pathname.startsWith(base.pathname.replace(/\/+$/, ""))) return null;
+    return next.toString();
+  }
+
+  private pathOf(url: string): string {
+    return url.replace(this.base, "").split("?")[0] ?? url;
+  }
+
+  private async sendWithRetry(method: string, url: string, body?: unknown): Promise<Response> {
     for (let retries = 0; ; retries += 1) {
       const canRetry = method === "GET" && retries < MAX_TRANSIENT_READ_RETRIES;
       let response: Response;
@@ -155,7 +202,7 @@ export class GitHubClient {
         await this.sleep(TRANSIENT_RETRY_BASE_MS * 2 ** retries);
         continue;
       }
-      return this.check(method, url, response);
+      return response;
     }
   }
 
@@ -223,6 +270,7 @@ export class GitHubClient {
   }
 
   async viewerLogin(): Promise<string | null> {
+    if (this.serviceLogin) return this.serviceLogin;
     try {
       const me = await this.request<GitHubRawUser>("GET", "/user");
       return me?.login ?? null;
@@ -332,7 +380,7 @@ export class GitHubClient {
     for (let i = 0; i < nodeIds.length; i += 50) {
       const ids = nodeIds.slice(i, i + 50);
       const data = await this.graphql<{ nodes: Array<{ id?: string; projectItems?: { nodes?: Array<{ id: string; project?: { number?: number; owner?: { login?: string } }; fieldValueByName?: { name?: string } | null }> } } | null> }>(
-        `query($ids: [ID!]!, $field: String!) { nodes(ids: $ids) { ... on Issue { id projectItems(first: 20) { nodes { id project { number owner { ... on Organization { login } ... on User { login } } } fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }`,
+        `query($ids: [ID!]!, $field: String!) { nodes(ids: $ids) { ... on Issue { id projectItems(first: 5) { nodes { id project { number owner { ... on Organization { login } ... on User { login } } } fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }`,
         { ids, field: project.statusField },
       );
       for (const node of data.nodes ?? []) {
@@ -341,6 +389,33 @@ export class GitHubClient {
           candidate.project?.number === project.number && (candidate.project.owner?.login ?? "").toLowerCase() === project.owner.toLowerCase());
         if (item) out.set(node.id, { itemId: item.id, column: item.fieldValueByName?.name ?? null });
       }
+    }
+    return out;
+  }
+
+  /**
+   * Every item of the project in a few paginated queries, keyed by issue node
+   * id. One poll over hundreds of open issues used to ask nodes(50) x
+   * projectItems for each of them and burned the GraphQL budget (#280); the
+   * board itself is the cheaper source of the same column state.
+   */
+  async projectBoardStates(project: { owner: string; ownerType: "organization" | "user"; number: number; statusField: string }): Promise<Map<string, ProjectItemState>> {
+    const out = new Map<string, ProjectItemState>();
+    const root = project.ownerType === "user" ? "user" : "organization";
+    let after: string | null = null;
+    for (let page = 0; page < 20; page++) {
+      const data: Record<string, { projectV2?: { items?: { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }; nodes?: Array<{ id: string; fieldValueByName?: { name?: string } | null; content?: { id?: string } | null }> } } | null } | null> =
+        await this.graphql(
+          `query($login: String!, $number: Int!, $field: String!, $after: String) { ${root}(login: $login) { projectV2(number: $number) { items(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } content { ... on Issue { id } } } } } } }`,
+          { login: project.owner, number: project.number, field: project.statusField, after },
+        );
+      const items = data[root]?.projectV2?.items;
+      if (!items) throw new GitHubError("config_invalid", `GitHub project ${project.owner}#${project.number} was not found`);
+      for (const item of items.nodes ?? []) {
+        if (item.content?.id) out.set(item.content.id, { itemId: item.id, column: item.fieldValueByName?.name ?? null });
+      }
+      if (!items.pageInfo?.hasNextPage || !items.pageInfo.endCursor) break;
+      after = items.pageInfo.endCursor;
     }
     return out;
   }

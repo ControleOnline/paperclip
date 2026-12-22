@@ -266,3 +266,36 @@ describe("inbound import", () => {
     expect(await env.issues()).toHaveLength(1);
   });
 });
+
+describe("unchanged linked issues (#225)", () => {
+  const commentReads = (env: Awaited<ReturnType<typeof createEnv>>) =>
+    env.fake.requests.filter((r) => r.method === "GET" && /\/issues\/\d+\/comments/.test(r.url)).length;
+
+  it("skips linked issues GitHub did not change, leaving them to the reconcile window", async () => {
+    const env = await createEnv({ reconcileBatchSize: 1, importBody: "full" });
+    seedIssue(env, 1);
+    seedIssue(env, 2);
+    await env.sync();
+    expect(await env.issues()).toHaveLength(2);
+
+    env.fake.requests = [];
+    await env.sync();
+    // Only the one issue in the reconcile window is read again.
+    expect(commentReads(env)).toBe(1);
+
+    env.fake.addComment(1, "luiz", "Mais um detalhe.");
+    await env.sync();
+    const issue = (await env.issues()).find((i) => i.title.startsWith(`[${REPO}#1]`))!;
+    expect((await env.comments(issue.id)).some((c) => c.body.includes("Mais um detalhe."))).toBe(true);
+  });
+
+  it("still runs the full pass on every linked issue in a manual sync", async () => {
+    const env = await createEnv({ reconcileBatchSize: 1, importBody: "full" });
+    seedIssue(env, 1);
+    seedIssue(env, 2);
+    await env.sync();
+    env.fake.requests = [];
+    await env.harness.runJob("github-issues-sync", { trigger: "manual" });
+    expect(commentReads(env)).toBe(2);
+  });
+});

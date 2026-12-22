@@ -203,6 +203,23 @@ describe("Shared Costs surfaces", () => {
     queryClient.clear();
   });
 
+  it.each(surfaces)("shows the no-AI-connection notice when only inferred billing remains on the %s Overview", async (_name, props) => {
+    for (const mock of Object.values(costsApiMocks)) mock.mockResolvedValue([]);
+    costsApiMocks.byUser.mockResolvedValue({ activeUserCount: 1, rows: [] });
+    costsApiMocks.summary.mockResolvedValue({ spendCents: 0, budgetCents: 0, pricingComplete: true, unknownBillingEventCount: 0,
+      inferredBillingEventCount: 1, unpricedEventCount: 0, pendingRunCount: 0 });
+    costsApiMocks.financeSummary.mockResolvedValue({ netCents: 0, debitCents: 0, creditCents: 0, estimatedDebitCents: 0, eventCount: 0 });
+    costsApiMocks.dataQuality.mockResolvedValue({ canRetry: true, events: [{ id: "event", runId: "run", agentId: "agent", agentName: "Claudia", reason: "inferred_billing", occurredAt: "2026-10-09T12:00:00Z" }], runs: [], hasMoreEvents: false, hasMoreRuns: false });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    root = createRoot(container);
+    await act(async () => root.render(<MemoryRouter><QueryClientProvider client={queryClient}><Costs {...props} /></QueryClientProvider></MemoryRouter>));
+    await act(async () => vi.waitFor(() => expect(container.textContent).toContain("1 billing type inferred — no AI connection")));
+    const button = (label: string) => [...container.querySelectorAll("button")].find(row => row.textContent === label)!;
+    await act(async () => button("1 billing type inferred — no AI connection").click());
+    await act(async () => vi.waitFor(() => expect(container.textContent).toContain("Billing inferred — no AI connection")));
+    queryClient.clear();
+  });
+
   it("opens linked decision history with real date bounds instead of report cache labels", async () => {
     for (const mock of Object.values(costsApiMocks)) mock.mockResolvedValue([]);
     costsApiMocks.byUser.mockResolvedValue({ activeUserCount: 1, rows: [] });

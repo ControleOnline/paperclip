@@ -5,5 +5,23 @@
       "description": "Mulai dengan membuat perusahaan.",
       "newCompany": "Perusahaan Baru"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Lepaskan percobaan ulang sekarang ({{count}})",
+      "inactiveHint": "Agen dijeda atau tidak aktif: melepaskan percobaan ulang tidak melanjutkan agen",
+      "dialogTitle": "Lepaskan percobaan ulang sekarang?",
+      "dialogDescription": "Eksekusi {{agent}} yang menunggu kuota atau percobaan ulang: {{count}}. Eksekusi kembali ke antrean sekarang tanpa menunggu reset. Batas satu eksekusi per agen tetap berlaku.",
+      "cancel": "Batal",
+      "confirm": "Lepaskan",
+      "successTitle": "Percobaan ulang dilepaskan",
+      "errorTitle": "Tidak dapat melepaskan percobaan ulang",
+      "result": {
+        "promoted": "Kembali di antrean: {{count}}",
+        "waiting": "Menunggu pembersihan: {{count}}",
+        "gateSuppressed": "Diblokir oleh aturan: {{count}}",
+        "alreadyPromoted": "Sudah dilepaskan: {{count}}"
+      }
+    }
   }
 }

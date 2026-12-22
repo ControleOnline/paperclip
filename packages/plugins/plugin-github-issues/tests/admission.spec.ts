@@ -46,7 +46,9 @@ describe("lean admission", () => {
     await env.sync();
     const [qaTask] = await env.issues();
     expect(qaTask!.assigneeAgentId).toBe("agent-qa");
-    await env.updateIssue(qaTask!.id, { status: "in_progress" });
+    // Live work (#280): in_progress with an execution. A dead in_progress
+    // task nobody runs no longer freezes admission for everyone.
+    await env.updateIssue(qaTask!.id, { status: "in_progress", executionRunId: "run-1" });
 
     await ready(env, 2, "Developer task");
     await ready(env, 3, "Another QA task", ["paperclip", "agent:qa"]);

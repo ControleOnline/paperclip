@@ -1,5 +1,7 @@
 import type { ImportBody, ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } from "./types.js";
 import { parseGovernanceSource, type GovernanceSource } from "./governance.js";
+import { parseDesignPolicy, type DesignPolicy } from "./design.js";
+import { parseWatchdog, type WatchdogConfig } from "./watchdog.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -25,12 +27,23 @@ export interface AdmissionConfig {
   /** Agent (name or ID) whose active task stops every new admission to other agents. */
   exclusiveAgent: string | null;
   /**
-   * Agents (names or IDs) in priority order, highest first. An agent in the list
-   * receives a new task only while no agent before it has an open task or a
-   * candidate waiting this poll, so one task runs to the end of the pipeline
-   * before the next one starts. Agents outside the list are not gated.
+   * Agents (names or IDs) in priority order, highest first. With
+   * stageGate "pipeline" an agent in the list receives a new task only while
+   * no agent before it has a live open task or a candidate waiting this poll,
+   * so one task runs to the end of the pipeline before the next one starts.
+   * With stageGate "priority" the list only orders admission and dispatch:
+   * every agent may hold its own task in parallel (#280). Agents outside
+   * the list are not gated either way.
    */
   stages: string[];
+  /** How admission.stages gates new tasks. Default "pipeline". */
+  stageGate: "pipeline" | "priority";
+  /**
+   * Each poll also wakes idle agents that already hold a todo task, in stage
+   * order, so a queue admitted earlier never waits for a GitHub change to
+   * move (#280). Default false.
+   */
+  dispatchOnPoll: boolean;
 }
 
 /**
@@ -65,6 +78,18 @@ export interface TransitionMappingEntry {
   addLabels: string[];
   removeLabels: string[];
   column: string | null;
+  /**
+   * Hand-on/hand-off guards (#280): onlyAgents/excludeAgents match the
+   * assignee by name, URL key or ID; requireLabels must all be on the GitHub
+   * issue; fromColumns lists the project columns the move may start from
+   * (null = forward-only along project.columns). Labels and column apply
+   * together or not at all. Backlog/Blocked are human columns and are never
+   * moved out of, whatever fromColumns says.
+   */
+  onlyAgents: string[];
+  excludeAgents: string[];
+  requireLabels: string[];
+  fromColumns: string[] | null;
 }
 
 export interface WriteBackPolicy {
@@ -93,13 +118,15 @@ export interface ProjectConfig {
   autoAddLabelled: boolean;
 }
 
-export type AuthMode = "token" | "connection";
+export type AuthMode = "token" | "connection" | "app";
 
 export interface GitHubConnectorConfig {
   enabled: boolean;
   authMode: AuthMode;
   token: SecretRef | null;
   connectionId: string | null;
+  /** GitHub App auth: the App ID, its private key secret and (optional) the installation ID. */
+  app: { appId: string | null; installationId: string | null; privateKey: SecretRef | null };
   apiBaseUrl: string;
   webBaseUrl: string;
   host: string;
@@ -168,6 +195,16 @@ export interface GitHubConnectorConfig {
    * status lists, repositories and admission. null = the panel alone.
    */
   governance: GovernanceSource | null;
+  /**
+   * Design/UX gate for tasks without UI (#268): the classifier that adds
+   * agent:design-ux:design-nao-aplicavel on admission. Optional: absent = defaults.
+   */
+  design?: DesignPolicy;
+  /**
+   * ControleOnline fork (#198): stalled-queue and status-drift alerts, with
+   * the hours (N) set per instance. Optional: absent = defaults.
+   */
+  watchdog?: WatchdogConfig;
 }
 
 export interface ParsedConfig {
@@ -185,6 +222,12 @@ function str(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
+/** A numeric ID typed as text or number in the panel. */
+function idStr(value: unknown): string | null {
+  if (typeof value === "number" && Number.isFinite(value)) return String(Math.trunc(value));
+  return optStr(value);
+}
+
 function optStr(value: unknown): string | null {
   const v = str(value);
   return v.length > 0 ? v : null;
@@ -198,6 +241,8 @@ function parseAdmission(value: unknown): AdmissionConfig {
     priority: strings(raw.priority).map(normalizeName),
     exclusiveAgent: optStr(raw.exclusiveAgent),
     stages: strings(raw.stages),
+    stageGate: raw.stageGate === "priority" ? "priority" : "pipeline",
+    dispatchOnPoll: raw.dispatchOnPoll === true,
   };
 }
 
@@ -349,7 +394,17 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
   for (const entry of records(writeBackRaw.transitions)) {
     const paperclipStatus = str(entry.paperclipStatus);
     if (!paperclipStatus) continue;
-    const t = { paperclipStatus, addLabels: strings(entry.addLabels), removeLabels: strings(entry.removeLabels), column: optStr(entry.column) };
+    const fromColumns = strings(entry.fromColumns);
+    const t = {
+      paperclipStatus,
+      addLabels: strings(entry.addLabels),
+      removeLabels: strings(entry.removeLabels),
+      column: optStr(entry.column),
+      onlyAgents: strings(entry.onlyAgents),
+      excludeAgents: strings(entry.excludeAgents),
+      requireLabels: strings(entry.requireLabels).map(normalizeName),
+      fromColumns: fromColumns.length > 0 ? fromColumns : null,
+    };
     if (t.addLabels.length === 0 && t.removeLabels.length === 0 && !t.column) continue;
     transitions.push(t);
   }
@@ -371,9 +426,14 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
 
   const config: GitHubConnectorConfig = {
     enabled: bool(input.enabled, false),
-    authMode: pick(input.authMode, ["token", "connection"] as const, "token"),
+    authMode: pick(input.authMode, ["token", "connection", "app"] as const, "token"),
     token: isSecretRef(input.token) ? input.token : null,
     connectionId: optStr(input.connectionId),
+    app: {
+      appId: idStr(input.appId),
+      installationId: idStr(input.appInstallationId),
+      privateKey: isSecretRef(input.appPrivateKey) ? input.appPrivateKey : null,
+    },
     apiBaseUrl,
     webBaseUrl,
     host,
@@ -419,12 +479,19 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
       transitions,
     },
     governance: parseGovernanceSource(input.governance, owner, warnings),
+    design: parseDesignPolicy(input.design),
+    watchdog: parseWatchdog(input.watchdog),
   };
 
   if (config.enabled) {
     if (!config.owner || !NAME.test(config.owner)) errors.push("owner (GitHub organization or user) is required");
     if (config.authMode === "token" && !config.token) errors.push("token must reference the company secret that holds a GitHub token");
     if (config.authMode === "connection" && !config.connectionId) errors.push("connectionId is required for connection auth");
+    if (config.authMode === "app") {
+      if (!config.app.appId || !/^\d+$/.test(config.app.appId)) errors.push("appId (the numeric GitHub App ID) is required for app auth");
+      if (!config.app.privateKey) errors.push("appPrivateKey must reference the company secret that holds the GitHub App private key (.pem)");
+      if (config.app.installationId && !/^\d+$/.test(config.app.installationId)) errors.push("appInstallationId must be numeric");
+    }
     if (!config.deliveryAgent && !config.defaultAgentId && !config.triageAgentId) {
       errors.push("routing.deliveryAgent is required so every import has an assignee");
     }

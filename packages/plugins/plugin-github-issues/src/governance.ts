@@ -86,6 +86,8 @@ export function parseBoard(raw: unknown): ParsedBoard {
       priority: list(a.priority).map(normalizeName),
       exclusiveAgent: typeof a.exclusiveAgent === "string" && a.exclusiveAgent.trim() ? a.exclusiveAgent.trim() : null,
       stages: list(a.stages),
+      stageGate: a.stageGate === "priority" ? "priority" : "pipeline",
+      dispatchOnPoll: a.dispatchOnPoll === true,
     };
   }
   const backlogPromotion = input.backlogPromotion === undefined ? null : obj(input.backlogPromotion);
@@ -126,7 +128,7 @@ export function boardValues(board: GovernanceBoard, owner: string): Pick<GitHubC
     reopenStatuses: names(board, "deploy"),
     humanWorkStatuses: names(board, "in_progress"),
     repositories: (board.repositories ?? []).map((r) => (r.includes("/") ? r : `${owner}/${r}`)),
-    admission: board.admission ?? { maxOpenPerAgent: null, priority: [], exclusiveAgent: null, stages: [] },
+    admission: board.admission ?? { maxOpenPerAgent: null, priority: [], exclusiveAgent: null, stages: [], stageGate: "pipeline", dispatchOnPoll: false },
     backlogPromotion: boardPromotion(board, owner),
   };
   return values;

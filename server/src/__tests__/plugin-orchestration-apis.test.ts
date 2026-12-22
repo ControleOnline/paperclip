@@ -361,6 +361,41 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
     expect(cleared?.executionPolicy ?? null).toBeNull();
   });
 
+  it("keeps a running review: the same reviewer is a no-op, a different one still fails (#266)", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const reviewerId = randomUUID();
+    const otherId = randomUUID();
+    for (const [id, name] of [[reviewerId, "Manager"], [otherId, "QA"]] as const) {
+      await db.insert(agents).values({
+        id,
+        companyId,
+        name,
+        role: "general",
+        status: "idle",
+        adapterType: "process",
+        adapterConfig: { command: "true" },
+        runtimeConfig: {},
+        permissions: {},
+      });
+    }
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());
+    const issue = await services.issues.create({ companyId, title: "In review", assigneeAgentId: agentId, reviewerAgentId: reviewerId });
+    await db.update(issues).set({ status: "in_review", executionState: { status: "pending" } as never }).where(eq(issues.id, issue.id));
+
+    const updated = await services.issues.update({
+      issueId: issue.id,
+      companyId,
+      patch: { reviewerAgentId: reviewerId, externalUrl: "https://github.com/acme/renamed/issues/1" },
+    });
+    expect(updated.externalUrl).toBe("https://github.com/acme/renamed/issues/1");
+    const [kept] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(((kept?.executionPolicy as { stages: Array<{ participants: Array<{ agentId?: string }> }> }).stages).map((s) => s.participants[0]?.agentId))
+      .toEqual([reviewerId]);
+
+    await expect(services.issues.update({ issueId: issue.id, companyId, patch: { reviewerAgentId: otherId } }))
+      .rejects.toThrow("Cannot change the reviewer of an issue with a review in progress");
+  });
+
   it("creates plugin operation issues with the generic operation origin", async () => {
     const { companyId } = await seedCompanyAndAgent();
     const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());

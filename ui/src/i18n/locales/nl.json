@@ -5,5 +5,23 @@
       "description": "Begin door een bedrijf aan te maken.",
       "newCompany": "Nieuw bedrijf"
     }
+  },
+  "agents": {
+    "scheduledRetryRelease": {
+      "button": "Nieuwe poging nu vrijgeven ({{count}})",
+      "inactiveHint": "Agent gepauzeerd of inactief: vrijgeven hervat de agent niet",
+      "dialogTitle": "Nieuwe poging nu vrijgeven?",
+      "dialogDescription": "Runs van {{agent}} die wachten op quotum of nieuwe poging: {{count}}. Ze gaan nu terug naar de wachtrij, zonder op de reset te wachten. De limiet van één run per agent blijft gelden.",
+      "cancel": "Annuleren",
+      "confirm": "Vrijgeven",
+      "successTitle": "Nieuwe poging vrijgegeven",
+      "errorTitle": "Kon de nieuwe poging niet vrijgeven",
+      "result": {
+        "promoted": "Terug in de wachtrij: {{count}}",
+        "waiting": "Wacht op opschoning: {{count}}",
+        "gateSuppressed": "Geblokkeerd door een regel: {{count}}",
+        "alreadyPromoted": "Al vrijgegeven: {{count}}"
+      }
+    }
   }
 }

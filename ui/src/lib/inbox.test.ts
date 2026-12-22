@@ -1126,6 +1126,22 @@ describe("inbox helpers", () => {
     ]);
   });
 
+  it("offers the cost column only when the list enables it", () => {
+    expect(getAvailableInboxIssueColumns(true)).not.toContain("cost");
+    expect(getAvailableInboxIssueColumns(false, { enableCostColumn: true })).toEqual([
+      "status",
+      "id",
+      "assignee",
+      "kickedOffBy",
+      "project",
+      "parent",
+      "labels",
+      "cost",
+      "updated",
+    ]);
+    expect(normalizeInboxIssueColumns(["updated", "cost"])).toEqual(["cost", "updated"]);
+  });
+
   it("allows hiding every optional issue column down to the title-only view", () => {
     saveInboxIssueColumns([]);
     expect(loadInboxIssueColumns()).toEqual([]);

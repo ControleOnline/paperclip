@@ -707,6 +707,33 @@ export function projectAcpxInheritedHostEnvironment(
   return projected;
 }
 
+export const ACPX_MCP_TOKEN_ENV_PREFIX = "PAPERCLIP_ACPX_MCP_TOKEN_";
+
+/**
+ * Keep MCP bearer tokens out of the provider's argv (paperclip#177).
+ *
+ * claude-agent-acp forwards ACP `mcpServers` to the Claude CLI as an inline
+ * `--mcp-config <json>` argument. For a locally launched Claude agent, each
+ * header gets a `${PAPERCLIP_ACPX_MCP_TOKEN_<n>}` reference instead of the
+ * token; the CLI expands it from the launch environment, which only the owning
+ * user can read. The variable name matches the log redaction pattern ("token").
+ * Other agents and remote lanes receive the config over ACP stdio, so they keep
+ * the literal value.
+ */
+export function acpxMcpBearerEnvironment(
+  acpxAgent: string,
+  executionTargetIsRemote: boolean,
+  servers: readonly { token: string }[],
+): { env: Record<string, string>; headerToken: (index: number, token: string) => string } {
+  if (acpxAgent !== "claude" || executionTargetIsRemote) {
+    return { env: {}, headerToken: (_index, token) => token };
+  }
+  return {
+    env: Object.fromEntries(servers.map((server, index) => [`${ACPX_MCP_TOKEN_ENV_PREFIX}${index}`, server.token])),
+    headerToken: (index) => `\${${ACPX_MCP_TOKEN_ENV_PREFIX}${index}}`,
+  };
+}
+
 /**
  * Build the single branded launch environment for a run. This is the sole
  * constructor of `LaunchEnvironment`. It applies each contribution into the base
@@ -2046,11 +2073,17 @@ async function buildRuntime(input: {
     url,
     connectionId,
   }));
-  const mcpServers: NonNullable<AcpRuntimeOptions["mcpServers"]> = runtimeMcpServers.map((server) => ({
+  // The Claude ACP bridge hands `mcpServers` to the Claude CLI as an inline
+  // `--mcp-config <json>` argument, so a literal bearer would be readable by
+  // every local user through `ps` / `/proc/<pid>/cmdline` (paperclip#177).
+  // On the local lane the header carries a `${VAR}` reference that the CLI
+  // expands from its own environment (owner-only `/proc/<pid>/environ`).
+  const mcpBearerEnvironment = acpxMcpBearerEnvironment(acpxAgent, executionTargetIsRemote, runtimeMcpServers);
+  const mcpServers: NonNullable<AcpRuntimeOptions["mcpServers"]> = runtimeMcpServers.map((server, index) => ({
     type: "http",
     name: server.name,
     url: server.url,
-    headers: [{ name: "Authorization", value: `Bearer ${server.token}` }],
+    headers: [{ name: "Authorization", value: `Bearer ${mcpBearerEnvironment.headerToken(index, server.token)}` }],
   }));
   // Resolve the wall-clock timeout through the shared execution-target
   // resolver so sandbox-backed runs pick up the 4h backstop default while
@@ -2157,6 +2190,8 @@ async function buildRuntime(input: {
   if (acpxAgent === "claude" && mcpServers.length > 0 && !env.MCP_TOOL_TIMEOUT) {
     env.MCP_TOOL_TIMEOUT = String(ACPX_CLAUDE_MCP_TOOL_TIMEOUT_MS);
   }
+  // Applied last so adapter config cannot shadow the run-scoped MCP bearers.
+  Object.assign(env, mcpBearerEnvironment.env);
   // Gemini CLI reads GEMINI_MODEL when creating each ACP session. Its ACP
   // implementation supports set_model, but not set_config_option; configure
   // the selected model before startup without changing the transport.

@@ -63,6 +63,24 @@ describe("actionable cost data quality", () => {
     ]);
   });
 
+  it("explains unknown billing of a local CLI agent without an AI connection as inferred, and never lists partial receipts", async () => {
+    const owner = await company();
+    await db.update(agents).set({ adapterType: "claude_local" }).where(eq(agents.id, owner.agentId));
+    const inferred = await event(owner, { provider: "acpx", model: "claude-opus-5-5", billingType: "unknown", costStatus: "unpriced" });
+    const routed = await event(owner, { provider: "opencode", model: "openrouter/anthropic/claude-sonnet-5", billingType: "unknown", costStatus: "unpriced" });
+    await event(owner, { provider: "anthropic", model: "claude-opus-5-5", billingType: "subscription_included", costStatus: "partial" });
+    await event(owner, { costStatus: "partial", costCents: 4 });
+    const report = await costDataQualityReport(db, owner.companyId, true, undefined, now);
+    expect(report.events).toHaveLength(2);
+    expect(report.events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: inferred.id, reason: "inferred_billing", agentName: "Codie" }),
+      expect.objectContaining({ id: routed.id, reason: "unknown_billing" }),
+    ]));
+    const summary = await costService(db).summary(owner.companyId, { allTime: true });
+    expect(summary).toMatchObject({ eventCount: 4, inferredBillingEventCount: 1, unknownBillingEventCount: 1,
+      partialEventCount: 2, unpricedEventCount: 1, spendCents: 4 });
+  });
+
   it("uses sparse ordered indexes for old gaps behind thousands of healthy records", async () => {
     const owner = await company();
     await db.execute(sql`insert into cost_events (company_id,agent_id,provider,model,billing_type,cost_status,cost_cents,occurred_at)
@@ -229,7 +247,8 @@ describe("actionable cost data quality", () => {
 
   it("retry cannot invent a missing receipt; a late receipt is recorded exactly once", async () => {
     const owner = await company();
-    const pending = await run(owner);
+    // A recent run: past the legacy partial-receipt bound it would settle as partial.
+    const pending = await run(owner, { finishedAt: new Date() });
     const integrity = accountingIntegrityService(db);
     expect(await integrity.retry(owner.companyId, pending.id, "board")).toEqual({ accounted: false });
     expect((await db.select().from(costEvents).where(eq(costEvents.companyId, owner.companyId)))).toEqual([]);

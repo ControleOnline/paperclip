@@ -105,6 +105,8 @@ export function createHeartbeatAgentStatus(db: Db) {
       await notifyStrandedAgentStatus(tx, { companyId: existing.companyId, agentId });
       await notifyAttentionRetentionWork(tx, { companyId: existing.companyId, sourceKind: "agent_error_alert" });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+      // ControleOnline fork (#43): an agent a provider limit stopped is revived once it passes.
+      if (nextStatus === "error") await notifyDeliveryWork(tx, DELIVERY_QUEUES.providerLimitRecovery);
       const [updated] = await tx.update(agents).set({
         status: nextStatus,
         errorReason: nextStatus === "error" ? errorReason(failureReason) : null,
@@ -163,6 +165,7 @@ export function createHeartbeatAgentStatus(db: Db) {
           .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
         const nextStatus = settledStatus(lastRun?.status);
         await notifyAttentionRetentionWork(tx, { companyId: candidate.companyId, sourceKind: "agent_error_alert" });
+        if (nextStatus === "error") await notifyDeliveryWork(tx, DELIVERY_QUEUES.providerLimitRecovery);
         // Settling the agent's runs records a heartbeat, as finalizeAgentStatus
         // does; see the agent rule in recovery/changed-tasks.ts.
         const [agent] = await tx.update(agents).set({ status: nextStatus,

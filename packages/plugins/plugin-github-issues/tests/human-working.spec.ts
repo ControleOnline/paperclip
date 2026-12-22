@@ -201,4 +201,56 @@ describe("human Working is never captured", () => {
     expect((await env.issues())[0]!.status).toBe("backlog");
     expect((await env.comments(issue.id)).filter((c) => c.body.includes("responsável humano (@alemac)"))).toHaveLength(1);
   });
+
+  // QA rejection of #240: the humans known at the hand-on are the ones seen
+  // before the move, not the ones the next poll finds.
+  const HANDON = {
+    ...BOARD,
+    syncMode: "bidirectional",
+    writeBack: { postBacklink: false, projectStatus: true, transitions: [{ paperclipStatus: "in_progress", column: "Working" }] },
+  };
+
+  it("a person assigned between the orchestrator's move to Working and the next poll takes the task", async () => {
+    const env = await createEnv(HANDON);
+    env.fake.projectOptions = ["Ready", "Working", "Deploy"].map((name) => ({ id: `opt-${name}`, name }));
+    env.fake.addIssue({ number: 1, title: "Feature", labels: ["paperclip"] });
+    env.fake.setColumn(1, "Ready");
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.updateIssue(issue.id, { status: "in_progress" });
+    expect(env.fake.columnMoves.map((m) => m.optionId)).toEqual(["opt-Working"]);
+
+    env.wake.mockClear();
+    env.clock.advance(3_600_000);
+    env.fake.setColumn(1, "Working");
+    env.fake.touch(1, { assignees: ["leandro"] });
+    await env.sync();
+    expect((await env.issues())[0]!.status).toBe("backlog");
+    expect((await env.comments(issue.id)).filter((c) => c.body.includes("responsável humano (@leandro)"))).toHaveLength(1);
+    expect(env.wake).not.toHaveBeenCalled();
+  });
+
+  it("the same race without write-back also releases the task", async () => {
+    const env = await createEnv(BOARD);
+    env.fake.addIssue({ number: 1, title: "Feature", labels: ["paperclip"] });
+    env.fake.setColumn(1, "Ready");
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.updateIssue(issue.id, { status: "in_progress" });
+    env.clock.advance(3_600_000);
+    env.fake.setColumn(1, "Working");
+    env.fake.touch(1, { assignees: ["leandro"] });
+    await env.sync();
+    expect((await env.issues())[0]!.status).toBe("backlog");
+  });
+
+  it("moving the card out of Working counts as an explicit handback and says so", async () => {
+    const { env, issueId } = await humanOwned();
+    env.clock.advance(3_600_000);
+    env.fake.setColumn(1, "Deploy");
+    await env.sync();
+    const audit = (await env.comments(issueId)).filter((c) => c.body.includes("Transferência registrada: @leandro devolveu"));
+    expect(audit).toHaveLength(1);
+    expect(audit[0]!.body).toContain("o card foi movido para **Deploy**, fora das colunas de trabalho humano");
+  });
 });
