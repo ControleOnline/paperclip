@@ -107,6 +107,31 @@ Each kind keeps one alert task assigned to `alertUserId`, so it shows in that bo
 member's inbox. It is reopened while the condition lasts and marked done when it
 clears. Without `alertUserId` the alerts stay in the connector health warnings.
 
+## Packages of sibling issues
+
+A package is a native GitHub sub-issue tree: a parent issue and its children
+(ControleOnline paperclip#311). Issues created one by one, per repository, enter
+loose, as packages of one. When a loose issue (no parent, not a parent) enters an
+open column, to be imported or promoted, the connector looks for its evident
+siblings among the open issues of the sync (`packages`, section "What to import"):
+
+| Kind | Rule | What happens |
+| --- | --- | --- |
+| `title` | the same normalized title (case, accents, punctuation) in different repositories | grouped |
+| `series` | the same `[x n/N]` marker in one repository | grouped |
+| `batch` | `batchMinSize` (3) or more issues one author opened within `batchWindowMinutes` (5) | alert only: one author opens unrelated issues in a row all the time |
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `grouping` | `create` | `create`: create the parent (in `parentRepository`, else the repository of the oldest sibling) and attach the siblings as sub-issues, then import them; recorded in the activity log. `alert`: the loose siblings wait, not imported, and the Manager gets an alert. `off`: nothing. Without outbound sync, `create` acts as `alert` |
+| `maxParentsPerPass` | 5 | parents created per sync; the rest wait for the next one |
+| `alertAgentId` | empty | the agent (the Manager) that receives the alerts; empty = connector health warnings only |
+| `executeAsOne` | `false` | the parent's task lists every open child and carries the package to one agent in one pass; the children get no task of their own. It changes how many tasks admission counts, so it stays off until the owner orders otherwise |
+
+The loose-siblings alert is one task, updated while siblings wait and done when
+none do. A batch alert is one task per batch, closed by the Manager. Queue,
+admission and parallelism rules do not change.
+
 ## Known limits
 
 - GitHub has no remote-link API: the backlink is a comment.

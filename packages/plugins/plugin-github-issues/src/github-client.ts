@@ -25,6 +25,10 @@ export interface GitHubRawIssue {
   updated_at?: string;
   pull_request?: unknown;
   repository_url?: string;
+  /** #311: set when the issue is a sub-issue. */
+  parent_issue_url?: string | null;
+  /** #311: total > 0 when the issue is a parent. */
+  sub_issues_summary?: { total?: number; completed?: number } | null;
 }
 
 export interface GitHubRawComment {
@@ -311,6 +315,21 @@ export class GitHubClient {
     } catch (error) {
       if (!(error instanceof GitHubError) || error.status !== 404) throw error;
     }
+  }
+
+  /** #311: creates an issue (the parent of a package). */
+  async createIssue(repository: string, input: { title: string; body: string; labels?: string[] }): Promise<GitHubRawIssue> {
+    return this.request<GitHubRawIssue>("POST", `${repoPath(repository)}/issues`, { title: input.title, body: input.body, ...(input.labels?.length ? { labels: input.labels } : {}) });
+  }
+
+  /** #311: attaches an issue (REST id, not the number) as a sub-issue of the parent; it may live in another repository of the owner. */
+  async addSubIssue(repository: string, parentNumber: number, childId: number): Promise<void> {
+    await this.request("POST", `${repoPath(repository)}/issues/${parentNumber}/sub_issues`, { sub_issue_id: childId });
+  }
+
+  /** #311: the sub-issues of a parent. */
+  async listSubIssues(repository: string, number: number, limit = 100): Promise<GitHubRawIssue[]> {
+    return this.paginate<GitHubRawIssue>(`${repoPath(repository)}/issues/${number}/sub_issues?per_page=100`, limit);
   }
 
   async closeIssue(repository: string, number: number): Promise<void> {

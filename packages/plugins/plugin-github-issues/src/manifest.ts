@@ -293,6 +293,21 @@ const manifest: PaperclipPluginManifestV1 = {
           statusDrift: { type: "string", enum: ["fix", "alert", "off"], default: "fix", title: "Status drift with GitHub", description: "fix: write the missed status to GitHub (or read GitHub back) and alert only what is left. alert: only alert. off: do not check." },
         },
       },
+      packages: {
+        type: "object",
+        title: "Packages of sibling issues",
+        description: "When a loose issue (no parent) enters an open column and has evident siblings, the connector groups them under a parent issue as native sub-issues. Same title in different repositories and \"[x n/N]\" series are grouped; a batch by one author in a few minutes only alerts the Manager. Queue, admission and parallelism do not change.",
+        "x-paperclip-section": "import",
+        properties: {
+          grouping: { type: "string", enum: ["create", "alert", "off"], default: "create", title: "Sibling issues without a parent", description: "create: create the parent and attach the siblings. alert: hold the loose issue and alert the Manager. off: do nothing." },
+          parentRepository: { type: "string", title: "Repository of the parents", description: "owner/repo that receives the parents. Empty = the repository of the oldest sibling." },
+          maxParentsPerPass: { type: "number", default: 5, minimum: 0, maximum: 50, title: "Parents created per sync" },
+          batchWindowMinutes: { type: "number", default: 5, minimum: 0, maximum: 120, title: "Batch window (minutes)", description: "Issues one author created within this window count as a batch. 0 = off." },
+          batchMinSize: { type: "number", default: 3, minimum: 2, maximum: 100, title: "Fewest issues in a batch" },
+          alertAgentId: { type: "string", title: "Agent who receives the alerts", description: "Usually the Manager. Empty = the alerts stay in the connector health only.", "x-paperclip-widget": "agent-picker" },
+          executeAsOne: { type: "boolean", default: false, title: "Run the package as one task", description: "The parent's task carries every child to one agent in one pass, and the children get no task of their own. Changes how many tasks admission counts: turn on only by the owner's order." },
+        },
+      },
       agentLogins: {
         type: "array",
         items: { type: "string" },
