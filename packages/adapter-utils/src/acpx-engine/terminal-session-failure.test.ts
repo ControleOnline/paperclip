@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { classifyToolDefinitionFailure, formatTerminalSessionFailure, sanitizeTerminalSessionFailure } from "./terminal-session-failure.js";
+import {
+  classifyToolDefinitionFailure, formatTerminalSessionFailure, isInvalidProviderCredentialText, sanitizeTerminalSessionFailure,
+} from "./terminal-session-failure.js";
 
 describe("terminal session failure diagnostics", () => {
   it.each([
@@ -21,6 +23,21 @@ describe("terminal session failure diagnostics", () => {
     "tools.0.arguments.name: String should have at most 128 characters",
   ])("keeps unrelated errors on their existing recovery path: %s", (details) => {
     expect(classifyToolDefinitionFailure({ category: "service", details })).toBeNull();
+  });
+  it.each([
+    '{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}',
+    '"reason": "API_KEY_INVALID"',
+    "authentication_error: invalid x-api-key",
+    "Incorrect API key provided: sk-...",
+  ])("recognizes a rejected provider API key (#305): %s", (text) => {
+    expect(isInvalidProviderCredentialText(text)).toBe(true);
+  });
+  it.each([
+    "You've hit your weekly limit",
+    "HTTP 503 service unavailable",
+    "set the API key in the environment to continue",
+  ])("does not read other failures as a rejected API key: %s", (text) => {
+    expect(isInvalidProviderCredentialText(text)).toBe(false);
   });
   it("keeps the provider category, message, request id and stack", () => {
     const failure = {
