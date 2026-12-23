@@ -154,6 +154,8 @@ export interface TaskLink {
   lastWakeAt: string | null;
   /** Fingerprint of the GitHub side at the last dispatch wake; dispatch skips an unchanged task (#275). */
   lastDispatchFingerprint?: string | null;
+  /** #595: the release column (normalized) this card was last routed from; cleared when it leaves. */
+  deployRouted?: string | null;
   expectedExternalState: string | null;
   status: LinkStatus;
   statusBeforePause: LinkStatus | null;
