@@ -210,6 +210,28 @@ describePostgres("assigned-work invariant sweep", () => {
       .toMatchObject({ outcome: "ok", verdict: { clause: "live_run" } });
   }, 60_000);
 
+  it("keeps a block the assignee's own run just set while its activity is still being written (#319)", async () => {
+    const f = await seedCompany();
+    const blockedAt = new Date(Date.now() - 1_000);
+    const issueId = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt,
+      unblockDescriptor: { owner: { agentId: f.agentId }, action: "Resume once the package queue reaches this task." } });
+    await f.run(issueId, { status: "queued", errorCode: null, livenessState: null, startedAt: null, finishedAt: null,
+      createdAt: new Date(blockedAt.getTime() - 60_000) });
+    const queue = wakeQueue();
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId }))
+      .toMatchObject({ outcome: "settling", verdict: { reason: "blocked_with_live_run" } });
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].status).toBe("blocked");
+    expect(queue.calls).toHaveLength(0);
+    // The assignee's activity lands: the block is its own declared wait.
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.agentId, agentId: f.agentId,
+      action: "issue.updated", entityType: "issue", entityId: issueId,
+      details: { status: "blocked", previousStatus: "in_progress" }, createdAt: new Date(blockedAt.getTime() + 200) });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId }))
+      .toMatchObject({ outcome: "ok", verdict: { kind: "ok", clause: "live_run" } });
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].status).toBe("blocked");
+  }, 60_000);
+
   it("continues a recent board escalation of a temporary setup failure itself, and leaves old or lasting ones", async () => {
     const f = await seedCompany();
     async function escalated(input: { endedAgoMs: number; cause: string }) {
