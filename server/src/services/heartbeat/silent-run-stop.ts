@@ -1,6 +1,6 @@
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns } from "@paperclipai/db";
-import { and, eq, lt, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { logger } from "../../middleware/logger.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -42,7 +42,7 @@ export function createSilentRunStop(db: Db, deps: {
       eq(heartbeatRuns.runtimeMode, "legacy"),
       scope.companyId ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
       scope.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
-      lt(lastActivity, cutoff),
+      sql`${lastActivity} < ${cutoff.toISOString()}::timestamptz`,
     )).limit(20);
     const stopped: string[] = [];
     for (const run of candidates) {
