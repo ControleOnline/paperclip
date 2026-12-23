@@ -69,17 +69,16 @@ describe("Deploy bypass (#595)", () => {
     env.fake.projectOptions = OPTIONS;
     card(env, 1, "Older QA task", "Ready", ["paperclip", "agent:qa"]);
     await env.sync();
+    env.wake.mockClear();
     card(env, 2, "Deploy one", "Deploy");
     await env.sync();
     const all = await env.issues();
     const older = all.find((i) => i.title.includes("Older QA task"))!;
     const deploy = all.find((i) => i.title.includes("Deploy one"))!;
     expect(older.status).toBe("todo");
-    env.wake.mockClear();
-    await env.sync();
-    const calls = env.wake.mock.calls.map((c) => ({ id: c[0], reason: (c[2] as { reason: string }).reason }));
-    const dispatched = calls.filter((c) => c.reason.startsWith("github_dispatch_poll:"));
-    expect(dispatched[0]?.id).toBe(deploy.id);
+    // The Deploy batch (one wake, batched in deploy-batch-595.spec.ts) is woken before the older task.
+    expect(env.wake.mock.calls[0]?.[0]).toBe(deploy.id);
+    expect((env.wake.mock.calls[0]?.[2] as { reason: string }).reason.startsWith("github_deploy_column")).toBe(true);
   });
 
   it("reopens a done issue and sends it to the Deploy agent when its card moves to Deploy", async () => {
@@ -100,7 +99,7 @@ describe("Deploy bypass (#595)", () => {
     expect(reopened.status).toBe("todo");
     expect(reopened.assigneeAgentId).toBe("agent-qa");
     expect((await env.comments(first.id)).some((c) => c.body.includes("ordered publication now"))).toBe(true);
-    expect(reasons(env)).toContain("github_deploy_column");
+    expect(reasons(env).some((r) => r.startsWith("github_deploy_column"))).toBe(true);
 
     // The agent publishes and finishes while the card is still in Deploy: no loop.
     await env.updateIssue(first.id, { status: "done" });

@@ -49,6 +49,8 @@ const PRODUCTION_LABEL = "agent:devops:production";
 // authorization to publish now. It is exempt from admission, and dispatch,
 // re-route and reopen treat it as work for the rule's agent.
 const DEPLOY_COLUMNS = new Set(["deploy", "deploy hlg"]);
+/** A queued Deploy wake that has not started yet counts as in flight for this long. */
+const DEPLOY_WAKE_GRACE_MS = 5 * 60_000;
 
 function reviewerIds(issue: Issue): string[] {
   return (issue.executionPolicy?.stages ?? [])
@@ -86,6 +88,8 @@ export class SyncEngine {
   // Links inside an updateLinked pass, and those already woken in it (#131).
   private passLinks = new Set<string>();
   private wokenInPass = new Set<string>();
+  /** #595: agents that had a Deploy card routed in this pass; one batch wake each, after the pass. */
+  private deployPending = new Set<string>();
 
   private constructor(private readonly deps: EngineDeps) {
     this.instanceId = connectorInstanceId(deps.companyId, deps.config);
@@ -483,6 +487,7 @@ export class SyncEngine {
       this.deps.ctx.logger.info("admission deferred", { companyId: this.deps.companyId, deferred: Object.fromEntries([...this.deferred].map(([r, k]) => [r, k])) });
     }
     await this.catchUpStatus(seen);
+    await this.flushDeployBatches();
     await this.dispatchQueued();
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
@@ -737,7 +742,14 @@ export class SyncEngine {
       const todo = open
         .filter((i) => i.status === "todo")
         .sort((a, b) => Number(deployIds.has(b.id)) - Number(deployIds.has(a.id)) || String(a.createdAt).localeCompare(String(b.createdAt)));
+      // #595: every Deploy card of this agent is published together, so the
+      // batch gets one wake (its oldest card) and the other cards none.
+      if (deployIds.size > 0 && (await this.wakeDeployBatch(agent)) === "queued") {
+        if (gated) return;
+        continue;
+      }
       for (const next of todo) {
+        if (deployIds.has(next.id)) continue;
         // Direct lookup per task: listing every link is paginated by the host
         // and silently dropped older queues from dispatch (#280).
         const link = await this.links.getByIssue(next.id);
@@ -773,7 +785,9 @@ export class SyncEngine {
     if (raw.node_id) this.projectCache.delete(raw.node_id);
     await this.loadProjectStates([entry]);
     this.stageWaiting = Number.POSITIVE_INFINITY;
-    return this.applyEntry(entry, true, true);
+    const outcome = await this.applyEntry(entry, true, true);
+    await this.flushDeployBatches();
+    return outcome;
   }
 
   private async findExistingIssue(task: ExternalTask): Promise<Issue | null> {
@@ -988,7 +1002,8 @@ export class SyncEngine {
     }
     transitionLink(link, "healthy", "first_sync_ok", now);
     if (this.isDeployRoute(task, route)) link.deployRouted = normalizeName(task.envelope.projectColumn ?? "");
-    if (task.state.category === "active" || this.isDeployRoute(task, route) || (this.deps.config.labelsWake && LABEL_ROUTES.has(route.ruleKind))) await this.wake(link, issue, "github_issue_imported");
+    if (this.isDeployRoute(task, route)) this.deployPending.add(route.agentId!);
+    else if (task.state.category === "active" || (this.deps.config.labelsWake && LABEL_ROUTES.has(route.ruleKind))) await this.wake(link, issue, "github_issue_imported");
     await this.links.save(link);
     await this.deps.ctx.activity.log({
       companyId: this.deps.companyId,
@@ -1262,6 +1277,61 @@ export class SyncEngine {
     return this.updateIssue(issue.id, { assigneeAgentId: route.agentId });
   }
 
+  /** Deploy cards routed to the agent that are still to be published (open, todo or in progress). */
+  private async deployBatchOf(agentId: string): Promise<Array<{ issue: Issue; link: TaskLink }>> {
+    const members: Array<{ issue: Issue; link: TaskLink }> = [];
+    for (const issue of await this.liveOpen(agentId, 100)) {
+      const link = await this.links.getByIssue(issue.id);
+      if (link && link.routing.agentId === agentId && this.linkInDeploy(link)) members.push({ issue, link });
+    }
+    return members.sort((a, b) => String(a.issue.createdAt).localeCompare(String(b.issue.createdAt)) || String(a.issue.identifier ?? a.issue.id).localeCompare(String(b.issue.identifier ?? b.issue.id)));
+  }
+
+  /**
+   * #595: the owner wants ONE publication of everything in Deploy / Deploy HLG.
+   * The agent is woken once per batch, on the oldest card, and the wake reason
+   * and a comment on that card list every card of the batch. No wake while the
+   * agent runs or a Deploy wake is still queued/running, nor while the set of
+   * cards is the one already woken (health.deployBatches, per agent).
+   */
+  private async wakeDeployBatch(agent: RoutableAgent): Promise<"queued" | "skipped"> {
+    if (this.deps.config.runMode !== "symphony_compatible" || this.agentDown(agent)) return "skipped";
+    const members = await this.deployBatchOf(agent.id);
+    const fingerprint = JSON.stringify(members.map((m) => m.issue.id).sort());
+    const batches = (this.health.deployBatches ??= {});
+    const prior = batches[agent.id];
+    if (members.length === 0) {
+      if (prior && prior.fingerprint !== fingerprint) batches[agent.id] = { ...prior, fingerprint, issueIds: [] };
+      return "skipped";
+    }
+    if (prior?.fingerprint === fingerprint) return "skipped";
+    if (agent.status === "running") return "skipped";
+    if (members.some((m) => m.issue.status === "in_progress" && (m.issue.executionRunId || m.issue.checkoutRunId))) return "skipped";
+    const now = this.deps.now().getTime();
+    if (prior?.leadIssueId && now - new Date(prior.wokenAt).getTime() < DEPLOY_WAKE_GRACE_MS && members.some((m) => m.issue.id === prior.leadIssueId && m.issue.status === "todo")) return "skipped";
+    const lead = members[0]!;
+    const labelOf = (m: { issue: Issue; link: TaskLink }) => `${issueLabel(m.issue)} (${m.link.externalKey ?? `${m.link.repository}#${m.link.number}`})`;
+    const list = members.map(labelOf);
+    const queued = await this.wake(lead.link, lead.issue, `github_deploy_column:${list.join(", ")}`);
+    await this.links.save(lead.link);
+    if (!queued) return "skipped";
+    batches[agent.id] = { fingerprint, leadIssueId: lead.issue.id, issueIds: members.map((m) => m.issue.id), wokenAt: new Date(now).toISOString() };
+    this.deps.ctx.logger.info("github deploy batch wake", { companyId: this.deps.companyId, agent: agent.name, lead: lead.issue.identifier ?? lead.issue.id, cards: list.length });
+    await this.comment(lead.issue.id, `Deploy batch: publish ONE version with all ${list.length} card(s) in Deploy / Deploy HLG routed to ${agent.name} (this issue leads the batch; the others are not woken separately):\n${list.map((l) => `- ${l}`).join("\n")}`);
+    return "queued";
+  }
+
+  private async flushDeployBatches(): Promise<void> {
+    if (this.deployPending.size === 0) return;
+    const ids = [...this.deployPending];
+    this.deployPending.clear();
+    const agents = await this.agentList();
+    for (const id of ids) {
+      const agent = agents.find((a) => a.id === id);
+      if (agent) await this.wakeDeployBatch(agent);
+    }
+  }
+
   /**
    * agents-brain-community#595 (temporary): a card in Deploy / Deploy HLG is the
    * owner's order to publish now. Once per stay in the column (link.deployRouted,
@@ -1301,7 +1371,8 @@ export class SyncEngine {
       updated = await this.updateIssue(issue.id, patch);
       if (patch.status) link.baseSnapshot.paperclipStatus = "todo";
     }
-    if (target && target.status !== "running") await this.wake(link, updated, "github_deploy_column");
+    // One wake for the whole batch, after the pass (flushDeployBatches).
+    this.deployPending.add(agentId);
     return updated;
   }
 
