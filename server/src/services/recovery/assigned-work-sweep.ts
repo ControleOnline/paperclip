@@ -617,6 +617,14 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       return { verdict, outcome: "ok", retryAt: new Date(savedWorkRecoveryDueSince(facts.savedWorkRecovery) + SAVED_WORK_RECOVERY_START_BOUND_MS + 1_000) };
     if (verdict.kind === "not_applicable" || verdict.kind === "ok") return { verdict, outcome: "ok", retryAt: null };
     if (verdict.kind === "settling") return { verdict, outcome: "settling", retryAt: verdict.recheckAt };
+    // #319: the sweep is woken by the task row's commit, before the activity
+    // that names who moved it to `blocked` is written. A block set moments
+    // ago with no attribution yet (for example by the assignee's own live run,
+    // which then counted as "a live run behind the block") waits for that
+    // activity instead of being undone.
+    const blockedAt = facts.issue.status === "blocked" && facts.blockedBy === "unknown" ? facts.issue.blockedTransitionAt : null;
+    if (blockedAt && at.getTime() - blockedAt.getTime() < BLOCK_ATTRIBUTION_WINDOW_MS)
+      return { verdict, outcome: "settling", retryAt: new Date(blockedAt.getTime() + BLOCK_ATTRIBUTION_WINDOW_MS + 1_000) };
     if (verdict.stale) return { verdict, outcome: "stale_reported", retryAt: null };
     if (verdict.reason === "saved_work_recovery_overdue") return startSavedWorkRecovery(issue, facts, verdict, at);
     if (isReattachPhaseActive()) return { verdict, outcome: "deferred_reattach_phase", retryAt: reattachPhaseRecheckAt(at.getTime()) };
