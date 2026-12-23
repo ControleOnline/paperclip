@@ -152,6 +152,8 @@ export interface TaskLink {
   lastOutboundAt: string | null;
   lastReconcileAt: string | null;
   lastWakeAt: string | null;
+  /** Fingerprint of the GitHub side at the last dispatch wake; dispatch skips an unchanged task (#275). */
+  lastDispatchFingerprint?: string | null;
   expectedExternalState: string | null;
   status: LinkStatus;
   statusBeforePause: LinkStatus | null;

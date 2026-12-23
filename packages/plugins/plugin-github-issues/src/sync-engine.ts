@@ -668,6 +668,21 @@ export class SyncEngine {
    * work only it is woken. Human columns (Backlog/Blocked/In Review) are
    * never dispatched.
    */
+  /**
+   * What the dispatch wake would tell the agent (#275): the GitHub revision
+   * (updated_at and column), column name, imported comment count, the routing
+   * fingerprint (sorted labels, project status) and the assignee.
+   */
+  private dispatchFingerprint(link: TaskLink, issue: Issue): string {
+    return JSON.stringify([
+      link.lastExternalRevision ?? null,
+      link.baseSnapshot.stateName ?? null,
+      link.importedCommentIds.length,
+      link.routing.fingerprint,
+      issue.assigneeAgentId ?? null,
+    ]);
+  }
+
   private async dispatchQueued(): Promise<void> {
     if (!this.deps.config.admission.dispatchOnPoll || this.deps.config.runMode !== "symphony_compatible") return;
     const agents = await this.agentList();
@@ -675,11 +690,22 @@ export class SyncEngine {
     const gate = exclusiveAgent ? findAgentByName(agents, exclusiveAgent) : null;
     const exclusiveBusy = gate && !this.agentDown(gate) && (await this.liveOpen(gate.id, 1)).length > 0;
     const ordered = [...agents].sort((a, b) => this.stageRank(a.id, agents) - this.stageRank(b.id, agents) || a.name.localeCompare(b.name));
+    const pipeline = this.deps.config.admission.stageGate === "pipeline";
     for (const agent of ordered) {
-      if (this.agentDown(agent) || agent.status === "running") continue;
+      // Pipeline: an agent in the stage list that is running, holds in_progress
+      // work or has a queue holds every later stage; one wake per poll.
+      const gated = pipeline && Number.isFinite(this.stageRank(agent.id, agents));
+      if (this.agentDown(agent)) continue;
+      if (agent.status === "running") {
+        if (gated) return;
+        continue;
+      }
       if (exclusiveBusy && gate && agent.id !== gate.id) continue;
       const open = await this.liveOpen(agent.id, 10);
-      if (open.some((i) => i.status === "in_progress")) continue;
+      if (open.some((i) => i.status === "in_progress")) {
+        if (gated) return;
+        continue;
+      }
       const todo = open
         .filter((i) => i.status === "todo")
         .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
@@ -689,14 +715,22 @@ export class SyncEngine {
         const link = await this.links.getByIssue(next.id);
         if (!link) continue;
         if (["backlog", "blocked", "in review"].includes(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
+        // Nothing changed on GitHub (or in the assignment) since the last
+        // dispatch wake: the agent would only run empty (#275).
+        const fingerprint = this.dispatchFingerprint(link, next);
+        if (link.lastDispatchFingerprint === fingerprint) continue;
         this.deps.ctx.logger.info("github dispatch wake", { companyId: this.deps.companyId, agent: agent.name, externalKey: link.externalKey, issue: next.identifier ?? next.id });
         const queued = await this.wake(link, next, `github_dispatch_poll:${new Date(next.updatedAt).toISOString()}`);
+        if (queued) link.lastDispatchFingerprint = fingerprint;
         await this.links.save(link);
         // The host can refuse to queue a wake without an error (runId null:
         // e.g. a task held by execution reconciliation). That task must not
         // poison the agent queue forever: try the next todo task (#280).
         if (queued) break;
         this.deps.ctx.logger.info("github dispatch wake not queued; trying next task", { companyId: this.deps.companyId, agent: agent.name, externalKey: link.externalKey, issue: next.identifier ?? next.id });
+      }
+      if (gated) {
+        if (todo.length > 0) return;
       }
     }
   }

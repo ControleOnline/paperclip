@@ -154,6 +154,10 @@ export type AssignedWorkFacts = {
     settlingUntil: Date | null;
     operatorStopped: boolean;
   } | null;
+  /** The latest run finished successfully and, since it started, nobody but its own
+   * agent changed the task (#275). The sweep waits for a change instead of
+   * continuing a task that has nothing new for its agent. */
+  unchangedSinceLatestRun?: boolean;
   pendingWakes: number;
   nativeRecoveryPending: boolean;
   pendingHandoff: boolean;

@@ -89,7 +89,8 @@ type IssueRow = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" |
   | "projectId" | "statusVersion" | "executionState" | "identifier" | "createdAt" | "blockedOwnerNotifiedAt">;
 
 type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "finishedAt"
-  | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string };
+  | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string;
+  startedAt?: Date | string | null };
 
 export type AssignedWorkDeps = {
   enqueueWakeup: (agentId: string, opts: {
@@ -114,7 +115,9 @@ export type AssignedWorkCheck = {
   verdict: AssignedWorkVerdict;
   outcome: "ok" | "settling" | "repaired" | "settled_lost_run" | "deferred_rate_limit" | "deferred_cap" | "deferred_reattach_phase" | "stale_reported" | "left_to_hold_owner" | "left_to_native_recovery" | "changed" | "enqueue_refused"
     | "waiting_on_recovery" | "started_saved_work_recovery" | "saved_work_recovery_busy"
-    | "replaced_stalled_run" | "left_person_work" | "left_stalled_replacement" | "waiting_unchanged";
+    | "replaced_stalled_run" | "left_person_work" | "left_stalled_replacement" | "waiting_unchanged"
+    /** The latest run finished successfully and nothing changed for the task since it started (#275). */
+    | "waiting_no_change";
   retryAt: Date | null;
 };
 
@@ -220,7 +223,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         from unnest(${idParam}) as requested(id)
         cross join lateral (
           select r.id, r.status, r.agent_id as "agentId", r.runtime_mode as "runtimeMode", r.error_code as "errorCode",
-            r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
+            r.finished_at as "finishedAt", coalesce(r.started_at, r.created_at) as "startedAt", r.scheduled_retry_at as "scheduledRetryAt",
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType') as "resultJson"
@@ -399,6 +402,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const blockActivityByIssue = new Map(rowsOf<{ issueId: string; actorType: string; actorId: string; agentId: string | null; details: unknown }>(blockActivity)
       .map(row => [row.issueId, row]));
 
+    const unchangedIssueIds = await loadUnchangedSinceLatestRun(database, companyId, issueRows, latestByIssue, resolvedBlockerAt);
+
     const stalledQueuedIds = activeRuns.filter(row => row.stalledQueued).map(row => row.id);
     const personQueuedIds = new Set(stalledQueuedIds.length ? await listPersonOriginSourceRunIds(database, companyId, stalledQueuedIds) : []);
     const ownedRunsByIssue = new Map<string, AssignedWorkFacts["activeRuns"]>();
@@ -447,6 +452,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             [CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, "operator_interrupted"].includes(latest.errorCode ?? "")
             || (latest.status === "cancelled" && ["user", "board"].includes(String(json(latest.resultJson).cancelledByActorType)))),
         } : null,
+        unchangedSinceLatestRun: unchangedIssueIds.has(issue.id),
         pendingWakes: (wakeCounts.get(issue.id) ?? 0) + (chatWakeIds.has(issue.id) ? 1 : 0),
         nativeRecoveryPending: nativeIds.has(issue.id),
         pendingHandoff: handoffIds.has(issue.id),
@@ -595,6 +601,40 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     )).orderBy(issues.id).limit(limit);
   }
 
+  /**
+   * Tasks whose latest run succeeded and saw no change by anyone else since
+   * it started: no comment from another author, no activity by another actor
+   * (status, assignee or description edits), no blocker resolved. The run's
+   * own agent, the run itself and the system never count as a change.
+   */
+  async function loadUnchangedSinceLatestRun(database: Db, companyId: string, issueRows: IssueRow[],
+    latestByIssue: Map<string, RunRow>, resolvedBlockerAt: Map<string, Date>): Promise<Set<string>> {
+    const candidates: Array<{ id: string; since: string; run_id: string; agent_id: string }> = [];
+    for (const issue of issueRows) {
+      const latest = latestByIssue.get(issue.id);
+      if (!latest || latest.status !== "succeeded" || !latest.finishedAt || !latest.startedAt) continue;
+      if (!issue.assigneeAgentId || latest.agentId !== issue.assigneeAgentId) continue;
+      if (issue.status !== "todo" && issue.status !== "in_progress") continue;
+      const since = new Date(latest.startedAt);
+      const resolved = resolvedBlockerAt.get(issue.id);
+      if (resolved && resolved.getTime() >= since.getTime()) continue;
+      candidates.push({ id: issue.id, since: since.toISOString(), run_id: latest.id, agent_id: issue.assigneeAgentId });
+    }
+    if (!candidates.length) return new Set();
+    const changed = rowsOf<{ id: string }>(await database.execute(sql`
+      select c.id from jsonb_to_recordset(${JSON.stringify(candidates)}::jsonb) as c(id text, since timestamptz, run_id text, agent_id text)
+      where exists (
+          select 1 from issue_comments m
+          where m.company_id = ${companyId} and m.issue_id::text = c.id and m.created_at >= c.since
+            and coalesce(m.author_agent_id::text, '') <> c.agent_id and coalesce(m.created_by_run_id::text, '') <> c.run_id)
+        or exists (
+          select 1 from activity_log a
+          where a.company_id = ${companyId} and a.entity_type = 'issue' and a.entity_id = c.id and a.created_at >= c.since
+            and a.actor_type <> 'system' and coalesce(a.agent_id::text, '') <> c.agent_id and coalesce(a.run_id::text, '') <> c.run_id)`));
+    const changedIds = new Set(changed.map(row => row.id));
+    return new Set(candidates.filter(row => !changedIds.has(row.id)).map(row => row.id));
+  }
+
   /** Evaluate one task, and repair it when it violates the invariant. */
   async function checkIssue(scope: { companyId: string; issueId: string;
     onDeferredDeadline?: (at: number, detail?: { unchanged: boolean }) => void }): Promise<AssignedWorkCheck | null> {
@@ -654,6 +694,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           retryAt: new Date(at.getTime() + CONTINUATION_CAP_WINDOW_MS) };
       }
     }
+    // The latest run finished fine and nobody but that agent touched the task
+    // since it started: another wake would only run empty (#275). The task
+    // waits for a change, which wakes it through the ordinary paths.
+    if (verdict.reason === "no_pending_path" && facts.unchangedSinceLatestRun) return { verdict, outcome: "waiting_no_change", retryAt: null };
     const key = stateKey(facts, verdict);
     const refusals = await refusalsInState(issue, key, at);
     if (refusals.count && refusals.lastAt !== null) {
