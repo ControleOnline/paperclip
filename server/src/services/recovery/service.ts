@@ -194,6 +194,7 @@ import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js"
 import { rehomeStrandedLegacyWorkspaceTasks } from "./legacy-workspace-rehome.js";
 import { continueTasksAfterWorkspaceWriterReleased } from "./released-writer-escalation.js";
 import { retryReviewsAfterReviewerRecovered } from "./reviewer-recovered-retry.js";
+import { readmitTransientFailures } from "./transient-failure-readmission.js";
 import {
   collectDispositionRepairSourceState,
   readDispositionRepairDurableWaitingState,
@@ -3753,6 +3754,12 @@ export function recoveryService(
     // that reviewer is repaired, instead of waiting for a person's Retry.
     await retryReviewsAfterReviewerRecovered(db, deps.resumeTaskRetry ?? null, { companyId: opts?.companyId })
       .catch(error => { logger.warn({ err: error }, "Recovered-reviewer Retry deferred to the next sweep"); });
+    // ControleOnline fork (paperclip#211): a task parked in blocked after a
+    // transient failure, with nothing else holding it, is readmitted through
+    // the same Retry a person would press: one per agent per sweep, within
+    // the agent's free maxActiveIssues slot, bounded per failure streak.
+    await readmitTransientFailures(db, deps.resumeTaskRetry ?? null, { companyId: opts?.companyId })
+      .catch(error => { logger.warn({ err: error }, "Transient-failure readmission deferred to the next sweep"); });
     const rows = await db
       .select({
         action: issueRecoveryActions,
