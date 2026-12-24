@@ -40,6 +40,24 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(followUp).toMatchObject(binding(f.workspaceId));
   });
 
+  it("lets a public update clear the reuse_existing binding with isolated workspaces off", async () => {
+    const f = await fixture(), svc = issueService(db);
+    await svc.update(f.issueId, binding(f.workspaceId), db, undefined, undefined, { bindRuntimeSharedWorkspace: true });
+    const cleared = await svc.update(f.issueId, { executionWorkspaceId: null, executionWorkspacePreference: "shared_workspace" });
+    expect(cleared?.executionWorkspaceId).toBeNull();
+    expect(cleared?.executionWorkspacePreference).toBe("shared_workspace");
+
+    await svc.update(f.issueId, binding(f.workspaceId), db, undefined, undefined, { bindRuntimeSharedWorkspace: true });
+    const idOnly = await svc.update(f.issueId, { executionWorkspaceId: null });
+    expect(idOnly?.executionWorkspaceId).toBeNull();
+    expect(idOnly?.executionWorkspacePreference).toBeNull();
+
+    await svc.update(f.issueId, binding(f.workspaceId), db, undefined, undefined, { bindRuntimeSharedWorkspace: true });
+    const isolatedOptIn = await svc.update(f.issueId, { executionWorkspaceId: null, executionWorkspacePreference: "isolated_workspace" });
+    expect(isolatedOptIn?.executionWorkspaceId).toBeNull();
+    expect(isolatedOptIn?.executionWorkspacePreference).toBeNull();
+  });
+
   it("rejects a foreign company workspace and cannot opt into isolated worktrees", async () => {
     const local = await fixture(), foreign = await fixture(), isolated = await fixture("isolated_workspace"), svc = issueService(db);
     await expect(svc.update(local.issueId, binding(foreign.workspaceId), db, undefined, undefined, { bindRuntimeSharedWorkspace: true })).rejects.toThrow("existing shared workspace");
