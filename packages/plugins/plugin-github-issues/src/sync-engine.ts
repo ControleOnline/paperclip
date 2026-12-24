@@ -1206,6 +1206,7 @@ export class SyncEngine {
     const sameDecision = route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind;
     const stageOverRepository = route.ruleKind === "agent_label" && link.routing.ruleKind === "repository";
     if (route.fingerprint === link.routing.fingerprint && (sameDecision || !stageOverRepository || issue.status === "in_progress")) return issue;
+    const previousFingerprint = link.routing.fingerprint;
     link.routing.fingerprint = route.fingerprint;
     for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
     // #131: a label added, removed, or switched routes like a column move.
@@ -1215,7 +1216,7 @@ export class SyncEngine {
     // leaves the rule's agent as it was (another label, an assignee, a field)
     // keeps whoever Paperclip assigned since (verdict, escalation, hand-off).
     if (sameDecision) return issue;
-    if (labelDriven) return this.applyLabelRoute(link, issue, task, route);
+    if (labelDriven) return this.applyLabelRoute(link, issue, task, route, previousFingerprint);
     return this.applyAssignment(link, issue, route);
   }
 
@@ -1225,14 +1226,19 @@ export class SyncEngine {
    * A route that replaces a removed label only reassigns, and wakes the new
    * agent when the task is already open. A task in progress keeps its agent.
    */
-  private async applyLabelRoute(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): Promise<Issue> {
+  private async applyLabelRoute(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision, previousFingerprint: string | null = null): Promise<Issue> {
     const agentId = route.agentId!;
     const symphony = this.deps.config.runMode === "symphony_compatible";
     const activate = symphony && LABEL_ROUTES.has(route.ruleKind);
     const target = (await this.agentList()).find((a) => a.id === agentId);
     const name = target?.name ?? agentId;
-    if (issue.status === "in_progress" && issue.assigneeAgentId !== agentId && route.ruleKind !== "delivery_gates") {
-      await this.comment(issue.id, `GitHub routing (${route.ruleKind}) now points to ${name}. The current owner should hand off this issue.`);
+    // Board stall 2026-12-24: only a run that is actually alive keeps the
+    // issue with its agent. The fingerprint is not consumed while we wait, so
+    // the next poll after the run ends performs the hand-off; before, the
+    // fingerprint was stored here and the hand-off never happened (the agent
+    // waits for the labels, the plugin waited for the agent).
+    if (issue.status === "in_progress" && issue.assigneeAgentId !== agentId && route.ruleKind !== "delivery_gates" && (issue.executionRunId || issue.checkoutRunId)) {
+      link.routing.fingerprint = previousFingerprint ?? link.routing.fingerprint;
       return issue;
     }
     // #276: delivery_gates means every validator already accepted, so the
