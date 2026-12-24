@@ -1224,7 +1224,11 @@ export class SyncEngine {
     // hand-off comment below fires on the fingerprint-changing event.
     const sameDecision = route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind;
     const stageOverRepository = route.ruleKind === "agent_label" && link.routing.ruleKind === "repository";
-    if (route.fingerprint === link.routing.fingerprint && (sameDecision || !stageOverRepository || issue.status === "in_progress")) return issue;
+    // 2026-12-24: gates complete but the task sits with another agent
+    // (parked in_review/blocked) never reached DevOps, because the stored
+    // decision already said DevOps. Delivery gates follow the real assignee.
+    const gatesStray = route.ruleKind === "delivery_gates" && issue.assigneeAgentId !== route.agentId && issue.status !== "done" && issue.status !== "cancelled";
+    if (!gatesStray && route.fingerprint === link.routing.fingerprint && (sameDecision || !stageOverRepository || issue.status === "in_progress")) return issue;
     const previousFingerprint = link.routing.fingerprint;
     link.routing.fingerprint = route.fingerprint;
     for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
@@ -1234,7 +1238,7 @@ export class SyncEngine {
     // #92: the same decision as before is not a new routing. A change that
     // leaves the rule's agent as it was (another label, an assignee, a field)
     // keeps whoever Paperclip assigned since (verdict, escalation, hand-off).
-    if (sameDecision) return issue;
+    if (sameDecision && !gatesStray) return issue;
     if (labelDriven) return this.applyLabelRoute(link, issue, task, route, previousFingerprint);
     return this.applyAssignment(link, issue, route);
   }
