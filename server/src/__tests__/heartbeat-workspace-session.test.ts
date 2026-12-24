@@ -1868,7 +1868,7 @@ describe("effective run execution workspace config freshness", () => {
   it.each([
     { name: "missing", status: null },
     { name: "archived", status: "archived" },
-  ])("fails loudly when the inherited workspace row is $name", async ({ status }) => {
+  ])("realizes a fresh workspace when the inherited workspace row is $name (paperclip#182)", async ({ status }) => {
     const reuseRequest = resolveExecutionWorkspaceReuseRequestForIssue({
       issueExecutionWorkspaceId: "workspace-old",
       issueExecutionWorkspacePreference: "reuse_existing",
@@ -1888,20 +1888,32 @@ describe("effective run execution workspace config freshness", () => {
       existingWorkspaceMetadata: null,
       nextMetadata: metadata,
     });
-    const realizeWorkspace = vi.fn(async () => ({ id: "fallback-workspace", warnings: [] }));
+    const realizeWorkspace = vi.fn(async () => ({ id: "fallback-workspace", warnings: [] as string[] }));
 
-    await expect(provisionExecutionWorkspaceForFreshnessDecision({
+    const result = await provisionExecutionWorkspaceForFreshnessDecision({
       requestedShouldReuseExisting: reuseRequest.requestedShouldReuseExisting,
       existingExecutionWorkspaceId: reuseRequest.requestedExecutionWorkspaceId,
       issueRef: { id: "issue-1", identifier: "PAP-42" },
       runId: "run-1",
       workspaceConfigFreshness: decision,
       restoreExistingWorkspace: reuseRequest.existingExecutionWorkspaceAvailable
-        ? async () => ({ id: "workspace-old", warnings: [] })
+        ? async () => ({ id: "workspace-old", warnings: [] as string[] })
         : null,
       realizeWorkspace,
-    })).rejects.toThrow(/could not be restored/);
-    expect(realizeWorkspace).not.toHaveBeenCalled();
+    });
+
+    expect(realizeWorkspace).toHaveBeenCalledTimes(1);
+    expect(result.executionWorkspace.id).toBe("fallback-workspace");
+    expect(result.executionWorkspace.warnings).toEqual([
+      expect.stringMatching(/workspace-old is archived or missing; a fresh workspace was realized/),
+    ]);
+    expect(result.reusedExecutionWorkspace).toBeNull();
+    // The caller persists a new row (not an update of the stale one).
+    expect(result.policy.shouldRestoreExistingWorkspace).toBe(false);
+    expect(result.staleInheritedWorkspace).toEqual({
+      executionWorkspaceId: "workspace-old",
+      reason: "inherited_workspace_unavailable",
+    });
   });
 
   it("does not mistake a projectless native run-id binding for a missing persisted workspace", () => {
@@ -1974,25 +1986,35 @@ describe("effective run execution workspace config freshness", () => {
     });
   });
 
-  it("fails loudly when explicit reuse restore returns no workspace", async () => {
+  it("realizes a fresh workspace when the active inherited workspace directory is gone (paperclip#182)", async () => {
     const metadata = buildWorkspaceConfigMetadata();
     const decision = resolveExecutionWorkspaceConfigFreshness({
       hasExistingWorkspace: true,
       existingWorkspaceMetadata: persistedWorkspaceConfigFingerprint(metadata),
       nextMetadata: metadata,
     });
-    const realizeWorkspace = vi.fn(async () => ({ id: "fallback-workspace", warnings: [] }));
+    const realizeWorkspace = vi.fn(async () => ({ id: "fallback-workspace", warnings: [] as string[] }));
 
-    await expect(provisionExecutionWorkspaceForFreshnessDecision({
+    const result = await provisionExecutionWorkspaceForFreshnessDecision({
       requestedShouldReuseExisting: true,
       existingExecutionWorkspaceId: "workspace-old",
       issueRef: { id: "issue-1", identifier: "PAP-42" },
       runId: "run-1",
       workspaceConfigFreshness: decision,
+      // ensurePersistedExecutionWorkspaceAvailable returns null when the
+      // recorded cwd is absent from disk.
       restoreExistingWorkspace: async () => null,
       realizeWorkspace,
-    })).rejects.toThrow(/could not be restored/);
-    expect(realizeWorkspace).not.toHaveBeenCalled();
+    });
+
+    expect(realizeWorkspace).toHaveBeenCalledTimes(1);
+    expect(result.executionWorkspace.id).toBe("fallback-workspace");
+    expect(result.reusedExecutionWorkspace).toBeNull();
+    expect(result.policy.shouldRestoreExistingWorkspace).toBe(false);
+    expect(result.staleInheritedWorkspace).toEqual({
+      executionWorkspaceId: "workspace-old",
+      reason: "inherited_workspace_missing_on_disk",
+    });
   });
 
   it("formats a safe workspace operation payload for config drift decisions", () => {
