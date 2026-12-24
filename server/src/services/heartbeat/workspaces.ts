@@ -2349,6 +2349,10 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
   executionWorkspace: T;
   reusedExecutionWorkspace: T | null;
   policy: ExecutionWorkspaceReuseProvisioningPolicy;
+  staleInheritedWorkspace?: {
+    executionWorkspaceId: string | null;
+    reason: "inherited_workspace_unavailable" | "inherited_workspace_missing_on_disk";
+  };
 }> {
   const policy = resolveExecutionWorkspaceReuseProvisioningPolicy({
     requestedShouldReuseExisting: input.requestedShouldReuseExisting,
@@ -2364,10 +2368,47 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
     };
   }
 
+  // ControleOnline/paperclip#182: an inherited workspace that is gone (row
+  // archived/missing, so no restore is offered, or restore reports no
+  // directory on disk) has no files left to protect. Failing here retried the
+  // same dead binding every heartbeat forever and left the agent in error, so
+  // realize a fresh workspace instead and report the stale binding to the
+  // caller. A restore that throws (e.g. a git worktree whose rebuild failed)
+  // still fails loudly: its branch may hold work that must not be abandoned.
+  const fallBackToFreshWorkspace = async (
+    reason: "inherited_workspace_unavailable" | "inherited_workspace_missing_on_disk",
+  ) => {
+    const executionWorkspace = await input.realizeWorkspace();
+    const workspaceLabel = input.existingExecutionWorkspaceId ?? "unknown workspace";
+    const warning = reason === "inherited_workspace_unavailable"
+      ? `Inherited execution workspace ${workspaceLabel} is archived or missing; a fresh workspace was realized for this run.`
+      : `Inherited execution workspace ${workspaceLabel} no longer exists on disk; a fresh workspace was realized for this run.`;
+    executionWorkspace.warnings = [...(executionWorkspace.warnings ?? []), warning];
+    return {
+      executionWorkspace,
+      reusedExecutionWorkspace: null,
+      policy: resolveExecutionWorkspaceReuseProvisioningPolicy({
+        requestedShouldReuseExisting: false,
+        workspaceConfigFreshness: input.workspaceConfigFreshness,
+      }),
+      staleInheritedWorkspace: {
+        executionWorkspaceId: input.existingExecutionWorkspaceId ?? null,
+        reason,
+      },
+    };
+  };
+
+  if (!input.restoreExistingWorkspace) {
+    return fallBackToFreshWorkspace("inherited_workspace_unavailable");
+  }
+
   let restored: T | null = null;
   let reuseFailure: string | null = null;
   try {
-    restored = (await input.restoreExistingWorkspace?.()) ?? null;
+    restored = (await input.restoreExistingWorkspace()) ?? null;
+    if (!restored) {
+      return fallBackToFreshWorkspace("inherited_workspace_missing_on_disk");
+    }
   } catch (error) {
     if (isWorkspaceValidationFailure(error)) {
       throw error;
