@@ -23,5 +23,47 @@
         "alreadyPromoted": "Ήδη αποδεσμευμένες: {{count}}"
       }
     }
+  },
+  "mcpConnect": {
+    "organizations": "Organizations",
+    "selectedCount": "{{selected}} of {{total}}",
+    "selectAll": "Select all",
+    "help": "Help",
+    "helpText": "Only the organizations you check are shared with your assistant. It picks one of them on each request, and your role in each one still applies. You can remove an organization later in Assistant connections.",
+    "readOnly": "Read only",
+    "noCompanies": "This account has no available organizations. Ask an organization owner to add you, then reconnect from your assistant.",
+    "requestedUnavailable": "The selected organization is no longer available to this account. Cancel and reconnect from your assistant to choose an organization you can access.",
+    "readChecked": "Read the data of the checked organizations",
+    "writeChecked": "Edit the data of the checked organizations",
+    "writeUnavailable": "Your role in the checked organizations is read-only.",
+    "selectAtLeastOne": "Check at least one organization",
+    "connectOne": "Connect 1 organization",
+    "connectMany": "Connect {{count}} organizations",
+    "connectNone": "Connect organizations",
+    "connecting": "Connecting…",
+    "cancel": "Cancel"
+  },
+  "assistantConnections": {
+    "title": "Assistant connections",
+    "description": "Revoking a connection stops its future tool calls. Work already delegated continues under your organization’s normal controls.",
+    "loading": "Loading connections…",
+    "empty": "No assistant connections.",
+    "organizations": "Authorized organizations",
+    "remove": "Remove",
+    "removeLabel": "Remove {{company}} from this connection",
+    "removeTitle": "Remove organization?",
+    "removeDescription": "Your assistant will no longer be able to access {{company}} through this connection. The other organizations keep working.",
+    "removeLastDescription": "{{company}} is the last organization of this connection. Removing it revokes the whole connection.",
+    "removeConfirm": "Remove",
+    "removeLastConfirm": "Remove and revoke",
+    "cancel": "Cancel",
+    "worksAs": "Works as",
+    "authorizedBy": "Authorized by {{name}}",
+    "agentConnection": "Agent connection",
+    "readWrite": "Read and edit work",
+    "readOnly": "Read only",
+    "configure": "Configure agents, projects and skills",
+    "revoke": "Revoke connection",
+    "back": "Back to Paperclip"
   }
 }

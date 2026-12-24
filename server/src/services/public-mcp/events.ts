@@ -11,7 +11,7 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.js";
 import { type ApiDispatch } from "./capabilities.js";
-import { PublicMcpDisabledError, type McpPrincipal, type PublicMcpOAuth } from "./oauth.js";
+import { PublicMcpDisabledError, mcpGrantCompanyIds, type McpPrincipal, type PublicMcpOAuth } from "./oauth.js";
 import { boundedJson, callbackUrl, eventFetch, McpEventError, postEvent, signingKey, verifyCallback, type EventFetch } from "./event-webhooks.js";
 
 const names = ["paperclip.task.status_changed", "paperclip.task.comment_created", "paperclip.task.document_updated", "paperclip.dot.work_available", "paperclip.dot.mailbox_updated"] as const;
@@ -74,7 +74,9 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       if (!options.enableDotRunner) throw new McpEventError(-32602, "Dot requires the dedicated agent endpoint.");
       await dotRunnerBroker(db).authorizeBinding(principal, args.companyId, args.bindingId); return;
     }
-    if (args.companyId !== principal.grant.companyId || !principal.grant.scopes.includes("paperclip:read")) throw new McpEventError(-32602, "This task is outside the authorized company.");
+    // Events stay on the connection's anchor company, and only while the person
+    // has not removed that company from the connection (#167).
+    if (args.companyId !== principal.grant.companyId || !mcpGrantCompanyIds(principal.grant).includes(args.companyId) || !principal.grant.scopes.includes("paperclip:read")) throw new McpEventError(-32602, "This task is outside the authorized company.");
     await api(principal, "GET", `/issues/${args.taskId}`);
   }
   async function authorizeCloud(principal: McpPrincipal, authority?: CloudEventAuthority) {

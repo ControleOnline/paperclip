@@ -3515,6 +3515,13 @@
       "when": 1797340863433,
       "tag": "0503_mcp_grant_company_scope",
       "breakpoints": true
+    },
+    {
+      "idx": 504,
+      "version": "7",
+      "when": 1798138361568,
+      "tag": "0504_mcp_grant_company_ids",
+      "breakpoints": true
     }
   ]
 }

@@ -6,10 +6,11 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, expect, it, vi } from "vitest";
 import { api } from "../api/client";
-import { McpConnectPage, McpDevicePage } from "./McpConnect";
+import { AssistantConnectionsPage, McpConnectPage, McpDevicePage } from "./McpConnect";
+import { i18n } from "@/i18n";
 import { isBlockedFromReplay } from "@/lib/analytics/replay-recording.test-utils";
 
-const route = vi.hoisted(() => ({ id: "request-one", companyId: null as string | null, unavailable: false, canWrite: true, requestedWrite: true, requestedConfigure: false, agentConnection: false, requiresSignIn: false, clientName: "Assistant", clientOrigin: null as string | null, setupUrl: "https://my.paperclip.app/orgs/new", reverseCompanies: false, hideFirst: false }));
+const route = vi.hoisted(() => ({ id: "request-one", companyId: null as string | null, unavailable: false, canWrite: true, requestedWrite: true, requestedConfigure: false, agentConnection: false, requiresSignIn: false, clientName: "Assistant", clientOrigin: null as string | null, setupUrl: "https://my.paperclip.app/orgs/new", reverseCompanies: false, hideFirst: false, connections: [] as unknown[] }));
 vi.mock("@/lib/router", () => ({
   useParams: () => ({ id: route.id }),
   Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
@@ -18,7 +19,7 @@ vi.mock("@/components/CompanyPatternIcon", () => ({
   CompanyPatternIcon: ({ companyName, logoUrl }: { companyName: string; logoUrl?: string | null }) => <img alt={`${companyName} logo`} src={logoUrl ?? undefined} />,
 }));
 vi.mock("../api/client", () => ({ api: {
-  get: vi.fn(async () => ({
+  get: vi.fn(async (path: string) => path === "/mcp/connections" ? route.connections : ({
     id: route.id, clientName: route.clientName, clientOrigin: route.clientOrigin, redirectOrigin: "https://assistant.example.test",
     requestedWrite: route.requestedWrite, requestedConfigure: route.requestedConfigure, agentConnection: route.agentConnection, offlineAccess: true, requiresSignIn: route.requiresSignIn, requestedCompanyId: route.companyId,
     companies: route.unavailable ? [] : [
@@ -27,10 +28,11 @@ vi.mock("../api/client", () => ({ api: {
     ].filter(item => !route.hideFirst || item.id !== "company-one").sort((a, b) => route.reverseCompanies ? b.id.localeCompare(a.id) : a.id.localeCompare(b.id)), setupUrl: route.setupUrl,
   })),
   post: vi.fn(() => new Promise(() => {})),
+  delete: vi.fn(async () => null),
 } }));
 
 beforeEach(() => {
-  Object.assign(route, { id: "request-one", companyId: null, unavailable: false, canWrite: true, requestedWrite: true, requestedConfigure: false, agentConnection: false, requiresSignIn: false, clientName: "Assistant", clientOrigin: null, setupUrl: "https://my.paperclip.app/orgs/new", reverseCompanies: false, hideFirst: false });
+  Object.assign(route, { id: "request-one", companyId: null, unavailable: false, canWrite: true, requestedWrite: true, requestedConfigure: false, agentConnection: false, requiresSignIn: false, clientName: "Assistant", clientOrigin: null, setupUrl: "https://my.paperclip.app/orgs/new", reverseCompanies: false, hideFirst: false, connections: [] });
   vi.clearAllMocks();
 });
 
@@ -43,9 +45,11 @@ function setup(device = false, agentPairingOnly = false) {
   render();
   return {
     client, container, render,
-    connect: () => Array.from(container.querySelectorAll("button")).find(item => item.textContent === "Connect organization")!,
+    connect: () => container.querySelector('[data-testid="mcp-connect"]') as HTMLButtonElement,
     checkbox: () => container.querySelector('#mcp-allow-writes') as HTMLButtonElement,
-    allCompanies: () => container.querySelector('#mcp-all-companies') as HTMLButtonElement | null,
+    company: (id: string) => container.querySelector(`[data-company-id="${id}"]`) as HTMLButtonElement | null,
+    count: () => container.querySelector('[data-testid="mcp-selected-count"]')?.textContent,
+    button: (text: string) => Array.from(container.querySelectorAll("button")).find(item => item.textContent === text),
     cleanup: () => { flushSync(() => root.unmount()); container.remove(); client.clear(); },
   };
 }
@@ -153,40 +157,129 @@ it("identifies the receiving app and registered callback origin before approval"
   } finally { page.cleanup(); }
 });
 
-it("sends a multi-organization scope only when the person opts in", async () => {
+it("starts with no organization checked and connects exactly the checked ones", async () => {
   const page = setup();
   try {
-    await vi.waitFor(() => expect(page.allCompanies()).not.toBeNull());
-    expect(page.allCompanies()!.getAttribute("aria-checked")).toBe("false");
-    flushSync(() => page.allCompanies()!.click());
+    await vi.waitFor(() => expect(page.company("company-one")).not.toBeNull());
+    // No main-organization radio and no "all other organizations" switch.
+    expect(page.container.querySelector('input[type="radio"]')).toBeNull();
+    expect(page.container.querySelector("#mcp-all-companies")).toBeNull();
+    expect(page.company("company-one")!.getAttribute("aria-checked")).toBe("false");
+    expect(page.company("company-two")!.getAttribute("aria-checked")).toBe("false");
+    expect(page.count()).toBe("0 of 2");
+    expect(page.connect().disabled).toBe(true);
+    expect(page.connect().textContent).toBe("Connect organizations");
+    expect(page.container.textContent).toContain("Check at least one organization");
+    flushSync(() => page.company("company-two")!.click());
+    expect(page.count()).toBe("1 of 2");
+    expect(page.connect().disabled).toBe(false);
+    expect(page.connect().textContent).toBe("Connect 1 organization");
+    expect(page.container.textContent).not.toContain("Check at least one organization");
+    flushSync(() => page.button("Select all")!.click());
+    expect(page.count()).toBe("2 of 2");
+    expect(page.connect().textContent).toBe("Connect 2 organizations");
+    expect(page.button("Select all")!.disabled).toBe(true);
     flushSync(() => page.connect().click());
-    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith("/mcp/requests/request-one/consent", expect.objectContaining({ decision: "approve", companyId: "company-one", companyScope: "memberships" })));
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith("/mcp/requests/request-one/consent", { decision: "approve", companyIds: ["company-one", "company-two"], allowWrites: true, allowConfiguration: false }));
   } finally { page.cleanup(); }
 });
 
-it("defaults eligible writes on and preserves opt-out across organization changes and refetch", async () => {
+it("checks the only organization of a person with one, and lets it be unchecked", async () => {
+  route.hideFirst = true;
   const page = setup();
   try {
-    await vi.waitFor(() => expect(page.container.querySelector('input[type="radio"]')).not.toBeNull());
-    expect(page.connect().disabled).toBe(false);
-    expect((page.container.querySelector('input[value="company-one"]') as HTMLInputElement).checked).toBe(true);
+    await vi.waitFor(() => expect(page.company("company-two")?.getAttribute("aria-checked")).toBe("true"));
+    expect(page.button("Select all")).toBeUndefined();
+    expect(page.count()).toBe("1 of 1");
+    flushSync(() => page.company("company-two")!.click());
+    expect(page.connect().disabled).toBe(true);
+    expect(page.container.textContent).toContain("Check at least one organization");
+  } finally { page.cleanup(); }
+});
+
+it("keeps a requested organization checked and fixed", async () => {
+  route.companyId = "company-one";
+  const page = setup();
+  try {
+    await vi.waitFor(() => expect(page.company("company-one")?.getAttribute("aria-checked")).toBe("true"));
+    expect(page.company("company-one")!.disabled).toBe(true);
+    expect(page.button("Select all")).toBeUndefined();
+    expect(page.connect().textContent).toBe("Connect 1 organization");
+  } finally { page.cleanup(); }
+});
+
+it("marks read-only organizations and offers edits only where a checked role permits", async () => {
+  route.canWrite = false;
+  const page = setup();
+  try {
+    await vi.waitFor(() => expect(page.company("company-one")).not.toBeNull());
+    const rows = Array.from(page.container.querySelectorAll("label")).filter(label => label.querySelector("[data-company-id]"));
+    expect(rows.find(row => row.textContent?.includes("Acme Research"))?.textContent).toContain("Read only");
+    expect(rows.find(row => row.textContent?.includes("Design Partners"))?.textContent).not.toContain("Read only");
+    expect(page.container.textContent).toContain("Edit the data of the checked organizations");
+    flushSync(() => page.company("company-one")!.click());
+    expect(page.checkbox().disabled).toBe(true);
+    expect(page.checkbox().getAttribute("aria-checked")).toBe("false");
+    expect(page.container.textContent).toContain("Your role in the checked organizations is read-only.");
+    flushSync(() => page.company("company-two")!.click());
+    expect(page.checkbox().disabled).toBe(false);
+    expect(page.checkbox().getAttribute("aria-checked")).toBe("true");
+  } finally { page.cleanup(); }
+});
+
+it("keeps the help text behind the help button", async () => {
+  const page = setup();
+  try {
+    await vi.waitFor(() => expect(page.company("company-one")).not.toBeNull());
+    const help = page.container.querySelector('button[aria-label="Help"]') as HTMLButtonElement;
+    expect(help.getAttribute("aria-expanded")).toBe("false");
+    expect(page.container.textContent).not.toContain("Only the organizations you check are shared");
+    flushSync(() => help.click());
+    expect(help.getAttribute("aria-expanded")).toBe("true");
+    expect(page.container.textContent).toContain("Only the organizations you check are shared");
+  } finally { page.cleanup(); }
+});
+
+it("renders the consent copy in Brazilian Portuguese", async () => {
+  await i18n.changeLanguage("pt-BR");
+  const page = setup();
+  try {
+    await vi.waitFor(() => expect(page.company("company-one")).not.toBeNull());
+    expect(page.count()).toBe("0 de 2");
+    expect(page.connect().textContent).toBe("Conectar organizações");
+    expect(page.container.textContent).toContain("Marque pelo menos uma organização");
+    expect(page.container.textContent).toContain("Editar os dados das organizações marcadas");
+    flushSync(() => page.button("Selecionar todas")!.click());
+    expect(page.connect().textContent).toBe("Conectar 2 organizações");
+    flushSync(() => page.company("company-one")!.click());
+    expect(page.connect().textContent).toBe("Conectar 1 organização");
+  } finally { page.cleanup(); await i18n.changeLanguage("en"); }
+});
+
+it("defaults eligible writes on and preserves opt-out across selection changes and refetch", async () => {
+  const page = setup();
+  try {
+    await vi.waitFor(() => expect(page.company("company-one")).not.toBeNull());
+    expect(page.checkbox().getAttribute("aria-checked")).toBe("false");
+    flushSync(() => page.company("company-one")!.click());
     expect(page.checkbox().getAttribute("aria-checked")).toBe("true");
     expect(api.post).not.toHaveBeenCalled();
     expect(page.container.querySelector("h1")?.textContent).toBe("Connect your assistant to Paperclip");
     flushSync(() => page.checkbox().click());
-    flushSync(() => (page.container.querySelector('input[value="company-two"]') as HTMLInputElement).click());
+    flushSync(() => page.company("company-two")!.click());
     expect(page.checkbox().getAttribute("aria-checked")).toBe("false");
-    flushSync(() => (page.container.querySelector('input[value="company-one"]') as HTMLInputElement).click());
+    flushSync(() => page.company("company-two")!.click());
     expect(page.checkbox().getAttribute("aria-checked")).toBe("false");
     await page.client.invalidateQueries({ queryKey: ["mcp-request", route.id] });
     expect(page.checkbox().getAttribute("aria-checked")).toBe("false");
+    expect(page.company("company-one")!.getAttribute("aria-checked")).toBe("true");
     flushSync(() => page.connect().click());
-    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith("/mcp/requests/request-one/consent", { decision: "approve", companyId: "company-one", allowWrites: false, allowConfiguration: false }));
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith("/mcp/requests/request-one/consent", { decision: "approve", companyIds: ["company-one"], allowWrites: false, allowConfiguration: false }));
     route.id = "request-two";
     page.render();
-    await vi.waitFor(() => expect(page.container.querySelector('input[type="radio"]')).not.toBeNull());
-    expect((page.container.querySelector('input[type="radio"]') as HTMLInputElement).checked).toBe(true);
-    expect(page.connect().disabled).toBe(false);
+    await vi.waitFor(() => expect(page.company("company-one")).not.toBeNull());
+    expect(page.company("company-one")!.getAttribute("aria-checked")).toBe("false");
+    flushSync(() => page.company("company-one")!.click());
     expect(page.checkbox().getAttribute("aria-checked")).toBe("true");
   } finally { page.cleanup(); }
 });
@@ -215,6 +308,7 @@ it("keeps hosted organization identity fixed and defaults each new request to el
     await page.client.invalidateQueries({ queryKey: ["mcp-request", route.id] });
     await vi.waitFor(() => expect(page.container.textContent).toContain("selected organization is no longer available"));
     expect(page.container.querySelector('input[type="radio"]')).toBeNull();
+    expect(page.container.querySelector("[data-company-id]")).toBeNull();
     expect(page.connect().disabled).toBe(true);
     expect(Array.from(page.container.querySelectorAll("button")).find(item => item.textContent === "Cancel")!.disabled).toBe(false);
   } finally { page.cleanup(); }
@@ -234,22 +328,24 @@ it.each([
       expect(page.checkbox().disabled).toBe(!canWrite);
     } else expect(page.checkbox()).toBeNull();
     flushSync(() => page.connect().click());
-    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith("/mcp/requests/request-one/consent", { decision: "approve", companyId: "company-one", allowWrites, allowConfiguration: false }));
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith("/mcp/requests/request-one/consent", { decision: "approve", companyIds: ["company-one"], allowWrites, allowConfiguration: false }));
   } finally { page.cleanup(); }
 });
 
-it("pins the default organization across refetches and never falls back after it disappears", async () => {
+it("pins the checked organizations across refetches and never falls back after one disappears", async () => {
   const page = setup();
   try {
-    await vi.waitFor(() => expect(page.container.querySelector<HTMLInputElement>('input[value="company-one"]')?.checked).toBe(true));
+    await vi.waitFor(() => expect(page.company("company-one")).not.toBeNull());
+    flushSync(() => page.company("company-one")!.click());
     route.reverseCompanies = true;
     await page.client.invalidateQueries({ queryKey: ["mcp-request", route.id] });
-    await vi.waitFor(() => expect(page.container.querySelector('input[type="radio"]')?.getAttribute("value")).toBe("company-two"));
-    expect(page.container.querySelector<HTMLInputElement>('input[value="company-one"]')?.checked).toBe(true);
+    await vi.waitFor(() => expect(page.container.querySelector("[data-company-id]")?.getAttribute("data-company-id")).toBe("company-two"));
+    expect(page.company("company-one")!.getAttribute("aria-checked")).toBe("true");
+    expect(page.company("company-two")!.getAttribute("aria-checked")).toBe("false");
     route.hideFirst = true;
     await page.client.invalidateQueries({ queryKey: ["mcp-request", route.id] });
     await vi.waitFor(() => expect(page.connect().disabled).toBe(true));
-    expect(page.container.querySelector<HTMLInputElement>('input[value="company-two"]')?.checked).toBe(false);
+    expect(page.company("company-two")!.getAttribute("aria-checked")).toBe("false");
     expect(page.checkbox().getAttribute("aria-checked")).toBe("false");
     expect(page.container.textContent).not.toContain("Create a hosted organization");
     expect(api.post).not.toHaveBeenCalled();
@@ -260,9 +356,11 @@ it("denies without granting default work or configuration access", async () => {
   route.requestedConfigure = true;
   const page = setup();
   try {
-    await vi.waitFor(() => expect(page.checkbox()?.getAttribute("aria-checked")).toBe("true"));
+    await vi.waitFor(() => expect(page.company("company-one")).not.toBeNull());
+    flushSync(() => page.company("company-one")!.click());
+    expect(page.checkbox().getAttribute("aria-checked")).toBe("true");
     flushSync(() => Array.from(page.container.querySelectorAll("button")).find(button => button.textContent === "Cancel")!.click());
-    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith("/mcp/requests/request-one/consent", { decision: "deny", companyId: "company-one", allowWrites: false, allowConfiguration: false }));
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith("/mcp/requests/request-one/consent", { decision: "deny", allowWrites: false, allowConfiguration: false }));
   } finally { page.cleanup(); }
 });
 
@@ -309,15 +407,17 @@ it.each([
   route.requestedConfigure = true;
   const page = setup(device);
   try {
-    await vi.waitFor(() => expect(page.checkbox()?.getAttribute("aria-checked")).toBe("true"));
-    expect(page.container.querySelectorAll('[role="checkbox"]:not(#mcp-all-companies)')).toHaveLength(1);
-    expect(page.container.textContent).toContain("Write all of your Paperclip data");
+    await vi.waitFor(() => expect(page.company("company-one")).not.toBeNull());
+    flushSync(() => page.company("company-one")!.click());
+    expect(page.checkbox().getAttribute("aria-checked")).toBe("true");
+    expect(page.container.querySelectorAll('[role="checkbox"]:not([data-company-id])')).toHaveLength(1);
+    expect(page.container.textContent).toContain("Edit the data of the checked organizations");
     expect(page.container.textContent).not.toContain("Allow configuring");
     if (optOut) flushSync(() => page.checkbox().click());
     flushSync(() => page.connect().click());
     await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith(
       device ? "/mcp/device/consent" : "/mcp/requests/request-one/consent",
-      { decision: "approve", companyId: "company-one", allowWrites: !optOut, allowConfiguration: !optOut, ...(device ? { userCode: "MIST-YPED" } : {}) },
+      { decision: "approve", companyIds: ["company-one"], allowWrites: !optOut, allowConfiguration: !optOut, ...(device ? { userCode: "MIST-YPED" } : {}) },
     ));
   } finally { page.cleanup(); }
 });
@@ -329,8 +429,10 @@ it.each([
   Object.assign(route, { requestedWrite, requestedConfigure: true, canWrite });
   const page = setup();
   try {
-    await vi.waitFor(() => expect(page.checkbox()?.getAttribute("aria-checked")).toBe(String(enabled)));
-    expect(page.container.querySelectorAll('[role="checkbox"]:not(#mcp-all-companies)')).toHaveLength(1);
+    await vi.waitFor(() => expect(page.company("company-one")).not.toBeNull());
+    flushSync(() => page.company("company-one")!.click());
+    expect(page.checkbox().getAttribute("aria-checked")).toBe(String(enabled));
+    expect(page.container.querySelectorAll('[role="checkbox"]:not([data-company-id])')).toHaveLength(1);
     expect(page.checkbox().disabled).toBe(!canWrite);
     flushSync(() => page.connect().click());
     await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ allowWrites: false, allowConfiguration: enabled })));
@@ -389,12 +491,13 @@ it("shows readable copy without Retry when the request is gone, and keeps the de
 it("keeps the loaded request on screen when a refetch fails transiently", async () => {
   const page = setup();
   try {
-    await vi.waitFor(() => expect(page.container.querySelector('input[type="radio"]')).not.toBeNull());
+    await vi.waitFor(() => expect(page.company("company-one")).not.toBeNull());
+    flushSync(() => page.company("company-one")!.click());
     vi.mocked(api.get).mockRejectedValueOnce(unavailable());
     await page.client.refetchQueries({ queryKey: ["mcp-request", route.id] });
     await vi.waitFor(() => expect(page.client.getQueryState(["mcp-request", route.id])?.status).toBe("error"));
     page.render();
-    expect(page.container.querySelector('input[type="radio"]')).not.toBeNull();
+    expect(page.company("company-one")?.getAttribute("aria-checked")).toBe("true");
     expect(page.container.querySelector('[data-query-view="error"]')).toBeNull();
     expect(page.container.textContent).not.toContain("tenant_app_unavailable");
     expect(page.connect().disabled).toBe(false);
@@ -423,4 +526,48 @@ it("explains a rejected pairing code in readable copy and clears it when the cod
     await vi.waitFor(() => expect(page.container.textContent).toContain("Dot Test Drive"));
     expect(connect.disabled).toBe(false);
   } finally { page.cleanup(); }
+});
+
+// --- Assistant connections -------------------------------------------------------
+
+it("removes one authorized organization after confirmation and warns before revoking with the last", async () => {
+  const connection = { id: "connection-one", companyId: "company-one", clientName: "Claude", companyName: "Acme Research", companyPrefix: "ACM",
+    user: { name: "Dotta", image: null }, scopes: ["paperclip:read"], createdAt: new Date(0).toISOString(), revokedAt: null,
+    companies: [{ id: "company-one", name: "Acme Research", issuePrefix: "ACM" }, { id: "company-two", name: "Design Partners", issuePrefix: "DSG" }] };
+  route.connections = [connection];
+  vi.mocked(api.delete).mockImplementation(async (path: string) => {
+    const companyId = path.split("/").at(-1)!;
+    connection.companies = connection.companies.filter(item => item.id !== companyId);
+    if (!connection.companies.length) route.connections = [];
+    return { revoked: !connection.companies.length, companyIds: connection.companies.map(item => item.id) } as never;
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  flushSync(() => root.render(<QueryClientProvider client={client}><AssistantConnectionsPage /></QueryClientProvider>));
+  const removeButton = (name: string) => container.querySelector(`button[aria-label="Remove ${name} from this connection"]`) as HTMLButtonElement | null;
+  const dialogButton = (text: string) => Array.from(document.querySelectorAll('[role="alertdialog"] button')).find(item => item.textContent === text) as HTMLButtonElement | undefined;
+  try {
+    await vi.waitFor(() => expect(removeButton("Design Partners")).not.toBeNull());
+    expect(container.textContent).toContain("Authorized organizations");
+    flushSync(() => removeButton("Acme Research")!.click());
+    await vi.waitFor(() => expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("The other organizations keep working"));
+    // Cancelling keeps the organization.
+    flushSync(() => dialogButton("Cancel")!.click());
+    await vi.waitFor(() => expect(document.querySelector('[role="alertdialog"]')).toBeNull());
+    expect(api.delete).not.toHaveBeenCalled();
+    flushSync(() => removeButton("Acme Research")!.click());
+    await vi.waitFor(() => expect(dialogButton("Remove")).toBeDefined());
+    flushSync(() => dialogButton("Remove")!.click());
+    await vi.waitFor(() => expect(api.delete).toHaveBeenCalledWith("/mcp/connections/connection-one/companies/company-one"));
+    await vi.waitFor(() => expect(removeButton("Acme Research")).toBeNull());
+    expect(removeButton("Design Partners")).not.toBeNull();
+    // The last organization warns that removing it revokes the connection.
+    flushSync(() => removeButton("Design Partners")!.click());
+    await vi.waitFor(() => expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("Removing it revokes the whole connection"));
+    flushSync(() => dialogButton("Remove and revoke")!.click());
+    await vi.waitFor(() => expect(api.delete).toHaveBeenCalledWith("/mcp/connections/connection-one/companies/company-two"));
+    await vi.waitFor(() => expect(container.textContent).toContain("No assistant connections."));
+  } finally { flushSync(() => root.unmount()); container.remove(); client.clear(); }
 });

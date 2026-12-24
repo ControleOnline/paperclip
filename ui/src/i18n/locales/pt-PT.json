@@ -23,5 +23,47 @@
         "alreadyPromoted": "Já libertadas: {{count}}"
       }
     }
+  },
+  "mcpConnect": {
+    "organizations": "Organizações",
+    "selectedCount": "{{selected}} de {{total}}",
+    "selectAll": "Selecionar todas",
+    "help": "Ajuda",
+    "helpText": "Apenas as organizações assinaladas são partilhadas com o seu assistente. Ele escolhe uma delas em cada pedido, e a sua função em cada uma continua a aplicar-se. Pode remover uma organização mais tarde em Ligações de assistentes.",
+    "readOnly": "Apenas leitura",
+    "noCompanies": "Esta conta não tem organizações disponíveis. Peça a um responsável da organização para o adicionar e volte a ligar a partir do seu assistente.",
+    "requestedUnavailable": "A organização selecionada já não está disponível para esta conta. Cancele e volte a ligar a partir do seu assistente para escolher uma organização a que tenha acesso.",
+    "readChecked": "Ler os dados das organizações assinaladas",
+    "writeChecked": "Editar os dados das organizações assinaladas",
+    "writeUnavailable": "A sua função nas organizações assinaladas é apenas de leitura.",
+    "selectAtLeastOne": "Assinale pelo menos uma organização",
+    "connectOne": "Ligar 1 organização",
+    "connectMany": "Ligar {{count}} organizações",
+    "connectNone": "Ligar organizações",
+    "connecting": "A ligar…",
+    "cancel": "Cancelar"
+  },
+  "assistantConnections": {
+    "title": "Ligações de assistentes",
+    "description": "Revogar uma ligação impede as suas próximas chamadas de ferramentas. O trabalho já delegado continua sob os controlos normais da sua organização.",
+    "loading": "A carregar ligações…",
+    "empty": "Sem ligações de assistentes.",
+    "organizations": "Organizações autorizadas",
+    "remove": "Remover",
+    "removeLabel": "Remover {{company}} desta ligação",
+    "removeTitle": "Remover organização?",
+    "removeDescription": "O seu assistente deixará de poder aceder a {{company}} através desta ligação. As outras organizações continuam a funcionar.",
+    "removeLastDescription": "{{company}} é a última organização desta ligação. Removê-la revoga a ligação inteira.",
+    "removeConfirm": "Remover",
+    "removeLastConfirm": "Remover e revogar",
+    "cancel": "Cancelar",
+    "worksAs": "Trabalha como",
+    "authorizedBy": "Autorizado por {{name}}",
+    "agentConnection": "Ligação de agente",
+    "readWrite": "Ler e editar o trabalho",
+    "readOnly": "Apenas leitura",
+    "configure": "Configurar agentes, projetos e skills",
+    "revoke": "Revogar ligação",
+    "back": "Voltar ao Paperclip"
   }
 }

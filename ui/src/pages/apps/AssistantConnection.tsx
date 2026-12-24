@@ -42,7 +42,9 @@ export function useAssistantConnections(poll = false) {
     view,
     /** Loaded rows are shown through a transient refetch failure (`stale`) as well as `ready`. */
     loaded: view.kind === "ready" || view.kind === "stale",
-    rows: (query.data ?? []).filter(row => row.companyId === selectedCompanyId && !row.revokedAt && !row.scopes.includes("paperclip:agent")),
+    // A connection belongs to every organization the person selected for it (#167);
+    // older servers report only the connection's one organization.
+    rows: (query.data ?? []).filter(row => (row.companies ? row.companies.some(item => item.id === selectedCompanyId) : row.companyId === selectedCompanyId) && !row.revokedAt && !row.scopes.includes("paperclip:agent")),
   };
 }
 
@@ -137,7 +139,7 @@ export function AssistantConnection({ initialAssistant = "codex" }: { initialAss
         <section className="space-y-4" aria-label={`Set up ${assistants[assistant]}`}>
           {mcpSetupSteps(serverUrl, assistant).map((step, index) => <div key={`${assistant}-${index}`} className="space-y-2"><p className="text-sm text-muted-foreground">{step.text}</p>{step.code && <CopyValue value={step.code} label={`${assistants[assistant]} setup step ${index + 1}`} />}</div>)}
           {assistant !== "browser" && <p className="text-sm text-muted-foreground">{mcpAuthorizationHandoffInstructions}</p>}
-          <p className="text-sm">Choose <strong>{selectedCompany.name}</strong>, review access, then click <strong>Connect organization</strong>.</p>
+          <p className="text-sm">Check <strong>{selectedCompany.name}</strong> (and any other organization you want to share), review access, then click <strong>Connect</strong>.</p>
           <p className="text-xs text-muted-foreground">Creating tasks and adding comments may start agent work using the organization’s configured execution budget.</p>
         </section>
         <CopyValue value={serverUrl} label="MCP server URL" />

@@ -23,5 +23,47 @@
         "alreadyPromoted": "Já liberadas: {{count}}"
       }
     }
+  },
+  "mcpConnect": {
+    "organizations": "Organizações",
+    "selectedCount": "{{selected}} de {{total}}",
+    "selectAll": "Selecionar todas",
+    "help": "Ajuda",
+    "helpText": "Somente as organizações marcadas são compartilhadas com o seu assistente. Ele escolhe uma delas em cada solicitação, e o seu papel em cada uma continua valendo. Você pode remover uma organização depois em Conexões de assistentes.",
+    "readOnly": "Somente leitura",
+    "noCompanies": "Esta conta não tem organizações disponíveis. Peça a um responsável pela organização para adicionar você e reconecte pelo seu assistente.",
+    "requestedUnavailable": "A organização selecionada não está mais disponível para esta conta. Cancele e reconecte pelo seu assistente para escolher uma organização que você possa acessar.",
+    "readChecked": "Ler os dados das organizações marcadas",
+    "writeChecked": "Editar os dados das organizações marcadas",
+    "writeUnavailable": "O seu papel nas organizações marcadas é somente leitura.",
+    "selectAtLeastOne": "Marque pelo menos uma organização",
+    "connectOne": "Conectar 1 organização",
+    "connectMany": "Conectar {{count}} organizações",
+    "connectNone": "Conectar organizações",
+    "connecting": "Conectando…",
+    "cancel": "Cancelar"
+  },
+  "assistantConnections": {
+    "title": "Conexões de assistentes",
+    "description": "Revogar uma conexão impede as próximas chamadas de ferramentas dela. O trabalho já delegado continua sob os controles normais da sua organização.",
+    "loading": "Carregando conexões…",
+    "empty": "Nenhuma conexão de assistente.",
+    "organizations": "Organizações autorizadas",
+    "remove": "Remover",
+    "removeLabel": "Remover {{company}} desta conexão",
+    "removeTitle": "Remover organização?",
+    "removeDescription": "O seu assistente não poderá mais acessar {{company}} por esta conexão. As outras organizações continuam funcionando.",
+    "removeLastDescription": "{{company}} é a última organização desta conexão. Removê-la revoga a conexão inteira.",
+    "removeConfirm": "Remover",
+    "removeLastConfirm": "Remover e revogar",
+    "cancel": "Cancelar",
+    "worksAs": "Trabalha como",
+    "authorizedBy": "Autorizado por {{name}}",
+    "agentConnection": "Conexão de agente",
+    "readWrite": "Ler e editar o trabalho",
+    "readOnly": "Somente leitura",
+    "configure": "Configurar agentes, projetos e skills",
+    "revoke": "Revogar conexão",
+    "back": "Voltar ao Paperclip"
   }
 }

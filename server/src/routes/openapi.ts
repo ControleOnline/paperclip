@@ -13916,6 +13916,12 @@ registerCurrentRoute({
   description: ASSISTANT_CONNECTIONS_PERSON_ONLY,
   responses: { 204: { description: "Connection revoked" }, 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
+registerCurrentRoute({
+  method: "delete", path: "/api/mcp/connections/{id}/companies/{companyId}", tags: ["tool-gateway"],
+  summary: "Remove one organization from an assistant connection using a same-origin browser session; removing the last one revokes the connection",
+  description: ASSISTANT_CONNECTIONS_PERSON_ONLY,
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
 
 registerCurrentRoute({
   method: "get",

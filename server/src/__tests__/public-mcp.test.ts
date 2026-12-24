@@ -1,6 +1,6 @@
 import { applyPendingMigrations } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createPublicMcpTransfers } from "../services/public-mcp/file-transfers.js";
@@ -16,7 +16,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { activityLog, mcpEventAdmissions, mcpEventDeliveries, mcpEventSubscriptions, createDb, authUsers, companies, companyLogos, assets, companyMemberships, mcpOauthTokens, mcpOauthRequests, mcpOauthGrants, mcpOauthClients, mcpOauthDeviceRequests, mcpOauthMetadataAdmissions, mcpMutationReceipts, agents, issues, issueComments, instanceUserRoles } from "@paperclipai/db";
 import { instanceSettingsService } from "../services/instance-settings.js";
-import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT, McpOAuthError } from "../services/public-mcp/oauth.js";
+import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT, McpOAuthError, mcpGrantCompanyIds } from "../services/public-mcp/oauth.js";
 import { McpApiError, createMcpApiDispatch, createPublicMcpExecutor, publicMcpCapabilities } from "../services/public-mcp/capabilities.js";
 import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "../routes/public-mcp.js";
 import { authorizationService } from "../services/authorization.js";
@@ -112,7 +112,7 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     }
   });
 
-  async function fixture(role = "member", write = true, configure = false, companyScope: "single" | "memberships" = "single") {
+  async function fixture(role = "member", write = true, configure = false) {
     const userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Human", email: userId + "@example.com", createdAt: new Date(), updatedAt: new Date() });
     const [company] = await db.insert(companies).values({ name: "Team", issuePrefix: "M" + randomBytes(4).toString("hex") }).returning();
@@ -121,11 +121,26 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     const client = await oauth.register({ client_name: "Test client", redirect_uris: [redirectUri] }, randomUUID());
     const url = await oauth.authorize({ client_id: client.client_id, redirect_uri: redirectUri, resource: config.resource, scope: "paperclip:read paperclip:write paperclip:configure offline_access", state: "state", response_type: "code", code_challenge: challenge, code_challenge_method: "S256" });
     const id = url.split("/").at(-1)!;
-    const consent = await oauth.consent(id, actor, { decision: "approve", companyId: company!.id, allowWrites: write, allowConfiguration: configure, companyScope });
+    const consent = await oauth.consent(id, actor, { decision: "approve", companyIds: [company!.id], allowWrites: write, allowConfiguration: configure });
     const code = new URL(consent.redirectUrl).searchParams.get("code")!;
     const exchange = { grant_type: "authorization_code", client_id: client.client_id, redirect_uri: redirectUri, resource: config.resource, code, code_verifier: verifier };
     const tokens = await oauth.token(exchange);
     return { actor, company: company!, membership: membership!, client, tokens, exchange };
+  }
+
+  /** Another company the fixture's person is a member of. */
+  async function addMemberCompany(userId: string, name: string, role = "member") {
+    const [company] = await db.insert(companies).values({ name, issuePrefix: "S" + randomBytes(4).toString("hex") }).returning();
+    const [membership] = await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: userId, membershipRole: role, status: "active" }).returning();
+    return { company: company!, membership: membership! };
+  }
+
+  /** A new connection for the fixture's person with exactly `companyIds` selected at consent. */
+  async function connectSelecting(f: Awaited<ReturnType<typeof fixture>>, companyIds: string[], allowWrites = true) {
+    const url = await oauth.authorize({ client_id: f.client.client_id, redirect_uri: redirectUri, resource: config.resource, scope: "paperclip:read paperclip:write offline_access", state: "state", response_type: "code", code_challenge: challenge, code_challenge_method: "S256" });
+    const consent = await oauth.consent(url.split("/").at(-1)!, f.actor, { decision: "approve", companyIds, allowWrites });
+    const tokens = await oauth.token({ ...f.exchange, code: new URL(consent.redirectUrl).searchParams.get("code")! });
+    return { tokens, grant: (await oauth.authenticate(tokens.access_token)).grant };
   }
 
   it("returns only the authorizing person’s profile with their connection list", async () => {
@@ -502,59 +517,180 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     expect(dispatch).not.toHaveBeenCalled();
   });
 
-  it("lets one opted-in connection act in each member company with live per-call checks", async () => {
-    const f = await fixture("member", true, false, "memberships");
+  it("limits a connection to exactly the companies selected at consent (#167)", async () => {
+    const f = await fixture();
+    const a = f.company;
+    const { company: b } = await addMemberCompany(f.actor.userId!, "Beta");
+    const dispatch = vi.fn(async () => []);
+    const execute = createPublicMcpExecutor(db, oauth, dispatch);
+    const listed = async (token: string) => ((await execute(token, "paperclip_list_companies", {})) as { companies: Array<{ id: string }> }).companies.map(c => c.id).sort();
+    const connected = async (token: string) => ((await execute(token, "paperclip_connection", {})) as { companies: Array<{ id: string }> }).companies.map(c => c.id).sort();
+
+    // Only A selected: B is refused even though the person is a member of B.
+    const onlyA = await connectSelecting(f, [a.id]);
+    expect(await listed(onlyA.tokens.access_token)).toEqual([a.id]);
+    expect(await connected(onlyA.tokens.access_token)).toEqual([a.id]);
+    await expect(execute(onlyA.tokens.access_token, "paperclip_list_agents", { companyId: b.id })).rejects.toThrow("Company does not match");
+    await execute(onlyA.tokens.access_token, "paperclip_list_agents", { companyId: a.id });
+
+    // Only B selected: the mirror image.
+    const onlyB = await connectSelecting(f, [b.id]);
+    expect(onlyB.grant.companyId).toBe(b.id);
+    expect(await listed(onlyB.tokens.access_token)).toEqual([b.id]);
+    expect(await connected(onlyB.tokens.access_token)).toEqual([b.id]);
+    await expect(execute(onlyB.tokens.access_token, "paperclip_list_agents", { companyId: a.id })).rejects.toThrow("Company does not match");
+    await execute(onlyB.tokens.access_token, "paperclip_list_agents", { companyId: b.id });
+
+    // A and B selected: both are allowed, each call scoped to its own company.
+    const both = await connectSelecting(f, [a.id, b.id]);
+    expect(await listed(both.tokens.access_token)).toEqual([a.id, b.id].sort());
+    expect(await connected(both.tokens.access_token)).toEqual([a.id, b.id].sort());
+    await execute(both.tokens.access_token, "paperclip_list_agents", { companyId: a.id });
+    await execute(both.tokens.access_token, "paperclip_list_agents", { companyId: b.id });
+    expect(dispatch.mock.calls.map(call => (call as unknown as unknown[])[2])).toEqual([
+      `/companies/${a.id}/agents`, `/companies/${b.id}/agents`, `/companies/${a.id}/agents`, `/companies/${b.id}/agents`]);
+    const [stored] = await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.id, both.grant.id));
+    // The list is the source of truth; the deprecated scope column always stays `single`.
+    expect(stored).toMatchObject({ companyId: a.id, companyIds: [a.id, b.id], companyScope: "single" });
+    expect((await oauth.listConnections(f.actor.userId!)).find(row => row.id === both.grant.id)?.companies?.map(c => c.id)).toEqual([a.id, b.id]);
+  });
+
+  it("rechecks selection, live membership and per-company role on every call (#167)", async () => {
+    const f = await fixture();
     const userId = f.actor.userId!;
-    const [second] = await db.insert(companies).values({ name: "Second", issuePrefix: "S" + randomBytes(4).toString("hex") }).returning();
-    const [secondMembership] = await db.insert(companyMemberships).values({ companyId: second!.id, principalType: "user", principalId: userId, membershipRole: "viewer", status: "active" }).returning();
+    const { company: second, membership: secondMembership } = await addMemberCompany(userId, "Second", "viewer");
+    const { company: unselected } = await addMemberCompany(userId, "Unselected", "owner");
     const [foreign] = await db.insert(companies).values({ name: "Foreign", issuePrefix: "F" + randomBytes(4).toString("hex") }).returning();
+    const { tokens } = await connectSelecting(f, [f.company.id, second.id]);
     const dispatch = vi.fn(async () => []);
     const execute = createPublicMcpExecutor(db, oauth, dispatch);
 
-    // One authorization lists every active membership, with the role in each.
-    const listed = await execute(f.tokens.access_token, "paperclip_list_companies", {}) as { companyScope: string; companies: Array<{ id: string; role: string | null }> };
-    expect(listed.companyScope).toBe("memberships");
-    expect(listed.companies.map(c => c.id).sort()).toEqual([f.company.id, second!.id].sort());
-    expect(listed.companies.find(c => c.id === second!.id)?.role).toBe("viewer");
-    expect((await execute(f.tokens.access_token, "paperclip_connection", {}) as { companyScope: string }).companyScope).toBe("memberships");
+    const listed = await execute(tokens.access_token, "paperclip_list_companies", {}) as { companies: Array<{ id: string; role: string | null }> };
+    expect(listed.companies.map(c => c.id).sort()).toEqual([f.company.id, second.id].sort());
+    expect(listed.companies.find(c => c.id === second.id)?.role).toBe("viewer");
 
-    // Reads reach each member company as an actor scoped to that company only.
-    await execute(f.tokens.access_token, "paperclip_list_agents", { companyId: f.company.id });
-    await execute(f.tokens.access_token, "paperclip_list_agents", { companyId: second!.id });
-    await execute(f.tokens.access_token, "paperclip_call_api", { companyId: second!.id, operationId: "paperclip_list_projects", arguments: { companyId: second!.id } });
+    // Reads reach each selected company as an actor scoped to that company only.
+    await execute(tokens.access_token, "paperclip_list_agents", { companyId: f.company.id });
+    await execute(tokens.access_token, "paperclip_list_agents", { companyId: second.id });
+    await execute(tokens.access_token, "paperclip_call_api", { companyId: second.id, operationId: "paperclip_list_projects", arguments: { companyId: second.id } });
     const actors = dispatch.mock.calls.map(call => (call as unknown as [{ actor: Request["actor"]; grant: { companyId: string } }])[0]);
-    expect(actors.map(p => p.actor.companyIds)).toEqual([[f.company.id], [second!.id], [second!.id]]);
-    expect(actors.map(p => p.grant.companyId)).toEqual([f.company.id, second!.id, second!.id]);
-    expect(dispatch.mock.calls.map(call => (call as unknown as unknown[])[2])).toEqual([
-      `/companies/${f.company.id}/agents`, `/companies/${second!.id}/agents`, `/companies/${second!.id}/projects`]);
+    expect(actors.map(p => p.actor.companyIds)).toEqual([[f.company.id], [second.id], [second.id]]);
+    expect(actors.map(p => p.grant.companyId)).toEqual([f.company.id, second.id, second.id]);
     dispatch.mockClear();
 
-    // Fail closed: missing, non-member, mismatched envelope, and the per-company role all refuse before dispatch.
-    await expect(execute(f.tokens.access_token, "paperclip_list_agents", {})).rejects.toThrow();
-    await expect(execute(f.tokens.access_token, "paperclip_list_agents", { companyId: foreign!.id })).rejects.toThrow("Company does not match");
-    await expect(execute(f.tokens.access_token, "paperclip_call_api", { companyId: f.company.id, operationId: "paperclip_list_agents", arguments: { companyId: second!.id } })).rejects.toThrow("Company does not match");
-    await expect(execute(f.tokens.access_token, "paperclip_add_comment", { companyId: second!.id, taskId: randomUUID(), requestId: randomUUID(), body: "x" })).rejects.toThrow("paperclip:write");
-    // Losing a membership or archival removes that company on the next call.
-    await db.update(companyMemberships).set({ status: "inactive" }).where(eq(companyMemberships.id, secondMembership!.id));
-    await expect(execute(f.tokens.access_token, "paperclip_list_agents", { companyId: second!.id })).rejects.toThrow("Company does not match");
-    expect((await execute(f.tokens.access_token, "paperclip_list_companies", {}) as { companies: Array<{ id: string }> }).companies.map(c => c.id)).toEqual([f.company.id]);
+    // Fail closed: missing, unselected (even as owner), non-member, mismatched envelope, and the per-company viewer role.
+    await expect(execute(tokens.access_token, "paperclip_list_agents", {})).rejects.toThrow();
+    await expect(execute(tokens.access_token, "paperclip_list_agents", { companyId: unselected.id })).rejects.toThrow("Company does not match");
+    await expect(execute(tokens.access_token, "paperclip_list_agents", { companyId: foreign!.id })).rejects.toThrow("Company does not match");
+    await expect(execute(tokens.access_token, "paperclip_call_api", { companyId: f.company.id, operationId: "paperclip_list_agents", arguments: { companyId: second.id } })).rejects.toThrow("Company does not match");
+    await expect(execute(tokens.access_token, "paperclip_add_comment", { companyId: second.id, taskId: randomUUID(), requestId: randomUUID(), body: "x" })).rejects.toThrow("paperclip:write");
+    // Losing a selected membership removes that company on the next call.
+    await db.update(companyMemberships).set({ status: "inactive" }).where(eq(companyMemberships.id, secondMembership.id));
+    await expect(execute(tokens.access_token, "paperclip_list_agents", { companyId: second.id })).rejects.toThrow("Company does not match");
+    expect((await execute(tokens.access_token, "paperclip_list_companies", {}) as { companies: Array<{ id: string }> }).companies.map(c => c.id)).toEqual([f.company.id]);
     expect(dispatch).not.toHaveBeenCalled();
   });
 
-  it("keeps single-company connections bound to their consented company", async () => {
+  it("removes one company from a connection without revoking the others, and revokes on the last (#167)", async () => {
     const f = await fixture();
-    const userId = f.actor.userId!;
-    const [second] = await db.insert(companies).values({ name: "Second", issuePrefix: "S" + randomBytes(4).toString("hex") }).returning();
-    await db.insert(companyMemberships).values({ companyId: second!.id, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
+    const a = f.company;
+    const { company: b } = await addMemberCompany(f.actor.userId!, "Beta");
+    const { tokens, grant } = await connectSelecting(f, [a.id, b.id]);
     const dispatch = vi.fn(async () => []);
     const execute = createPublicMcpExecutor(db, oauth, dispatch);
-    const listed = await execute(f.tokens.access_token, "paperclip_list_companies", {}) as { companyScope: string; companies: Array<{ id: string }> };
-    expect(listed).toMatchObject({ companyScope: "single", companies: [{ id: f.company.id }] });
-    await expect(execute(f.tokens.access_token, "paperclip_list_agents", { companyId: second!.id })).rejects.toThrow("Company does not match");
-    await execute(f.tokens.access_token, "paperclip_list_agents", { companyId: f.company.id });
+    const appFor = (actor: Request["actor"]) => {
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = actor; next(); });
+      app.use("/api", publicMcpManagementRoutes(oauth));
+      return app;
+    };
+    const app = appFor(f.actor);
+    const remove = (companyId: string, target = app) => request(target).delete(`/api/mcp/connections/${grant.id}/companies/${companyId}`).set("Origin", config.origin);
+
+    // Only the owning person, from the browser origin, may change the connection.
+    expect((await request(app).delete(`/api/mcp/connections/${grant.id}/companies/${a.id}`)).status).toBe(403);
+    const stranger = await fixture();
+    expect((await remove(a.id, appFor(stranger.actor))).status).toBe(404);
+
+    const removed = await remove(a.id);
+    expect(removed.status).toBe(200);
+    expect(removed.body).toEqual({ revoked: false, companyIds: [b.id] });
+    // A is denied from the next call on; B keeps working on the same token.
+    await expect(execute(tokens.access_token, "paperclip_list_agents", { companyId: a.id })).rejects.toThrow("Company does not match");
+    await execute(tokens.access_token, "paperclip_list_agents", { companyId: b.id });
     expect(dispatch).toHaveBeenCalledTimes(1);
-    const [grant] = await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.userId, userId));
-    expect(grant!.companyScope).toBe("single");
+    expect((await execute(tokens.access_token, "paperclip_list_companies", {}) as { companies: Array<{ id: string }> }).companies.map(c => c.id)).toEqual([b.id]);
+    const connection = await execute(tokens.access_token, "paperclip_connection", {}) as { companyId: string | null; companies: Array<{ id: string }> };
+    expect(connection.companyId).toBeNull();
+    expect(connection.companies.map(c => c.id)).toEqual([b.id]);
+    // The lifecycle anchor is never rewritten.
+    const [stored] = await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.id, grant.id));
+    expect(stored).toMatchObject({ companyId: a.id, companyIds: [b.id], revokedAt: null });
+    expect((await oauth.listConnections(f.actor.userId!)).find(row => row.id === grant.id)?.companies?.map(c => c.id)).toEqual([b.id]);
+    expect((await db.select().from(activityLog).where(and(eq(activityLog.entityId, grant.id), eq(activityLog.action, "mcp.connection_company_removed")))).map(row => row.companyId)).toEqual([a.id]);
+    // A company that is no longer part of the connection cannot be removed twice.
+    expect((await remove(a.id)).status).toBe(404);
+
+    // Removing the last company revokes the connection.
+    const last = await remove(b.id);
+    expect(last.status).toBe(200);
+    expect(last.body).toEqual({ revoked: true, companyIds: [] });
+    await expect(execute(tokens.access_token, "paperclip_list_agents", { companyId: b.id })).rejects.toThrow();
+    expect((await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.id, grant.id)))[0]?.revokedAt).not.toBeNull();
+  });
+
+  it("rejects consent without a company or with a company the person does not belong to (#167)", async () => {
+    const f = await fixture();
+    const userId = f.actor.userId!;
+    const { company: b } = await addMemberCompany(userId, "Beta");
+    const { company: viewerOnly } = await addMemberCompany(userId, "Read only", "viewer");
+    const [foreign] = await db.insert(companies).values({ name: "Foreign", issuePrefix: "F" + randomBytes(4).toString("hex") }).returning();
+    const id = (await oauth.authorize({ client_id: f.client.client_id, redirect_uri: redirectUri, resource: config.resource, scope: "paperclip:read paperclip:write", response_type: "code", code_challenge: challenge, code_challenge_method: "S256" })).split("/").at(-1)!;
+    const grantsBefore = (await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.userId, userId))).length;
+    await expect(oauth.consent(id, f.actor, { decision: "approve", companyIds: [], allowWrites: false })).rejects.toMatchObject({ status: 403 });
+    await expect(oauth.consent(id, f.actor, { decision: "approve", allowWrites: false })).rejects.toMatchObject({ status: 403 });
+    await expect(oauth.consent(id, f.actor, { decision: "approve", companyIds: [f.company.id, foreign!.id], allowWrites: false })).rejects.toMatchObject({ status: 403 });
+    await expect(oauth.consent(id, f.actor, { decision: "approve", companyIds: [randomUUID()], allowWrites: false })).rejects.toMatchObject({ status: 403 });
+    // Writes need at least one selected company whose role permits them.
+    await expect(oauth.consent(id, f.actor, { decision: "approve", companyIds: [viewerOnly.id], allowWrites: true })).rejects.toMatchObject({ status: 403 });
+    // The route schema refuses a malformed selection before the service runs.
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.actor = f.actor; next(); });
+    app.use("/api", publicMcpManagementRoutes(oauth));
+    expect((await request(app).post(`/api/mcp/requests/${id}/consent`).set("Origin", config.origin).send({ decision: "approve", companyIds: ["not-a-uuid"] })).status).toBe(400);
+    expect((await request(app).post(`/api/mcp/requests/${id}/consent`).set("Origin", config.origin).send({ decision: "approve", companyIds: [] })).status).toBe(403);
+    expect((await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.userId, userId))).length).toBe(grantsBefore);
+    // Rejections did not consume the request; a valid selection still connects.
+    const approved = await request(app).post(`/api/mcp/requests/${id}/consent`).set("Origin", config.origin).send({ decision: "approve", companyIds: [viewerOnly.id, b.id], allowWrites: true });
+    expect(approved.status).toBe(200);
+    const [created] = await db.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.userId, userId), eq(mcpOauthGrants.companyId, viewerOnly.id)));
+    expect(created).toMatchObject({ companyIds: [viewerOnly.id, b.id] });
+    expect(created!.scopes).toContain("paperclip:write");
+  });
+
+  it("migrates single and memberships grants to explicit company lists (#167)", async () => {
+    const f = await fixture();
+    const userId = f.actor.userId!;
+    const a = f.company;
+    const { company: b } = await addMemberCompany(userId, "Beta");
+    const { membership: leftMembership } = await addMemberCompany(userId, "Left");
+    await db.update(companyMemberships).set({ status: "inactive" }).where(eq(companyMemberships.id, leftMembership.id));
+    const { company: archived } = await addMemberCompany(userId, "Archived");
+    await db.update(companies).set({ status: "archived" }).where(eq(companies.id, archived.id));
+    const legacy = (companyScope: "single" | "memberships", companyIds?: string[]) => db.insert(mcpOauthGrants).values({ companyId: a.id, userId, clientId: f.client.client_id, resource: config.resource,
+      scopes: ["paperclip:read"], purpose: "personal", companyScope, ...(companyIds ? { companyIds } : {}) }).returning().then(rows => rows[0]!);
+    const single = await legacy("single");
+    const memberships = await legacy("memberships");
+    const explicit = await legacy("single", [b.id]);
+    // Before the backfill an empty list never widens beyond the grant's own company.
+    expect(mcpGrantCompanyIds(memberships)).toEqual([a.id]);
+    const migration = await readFile(new URL("../../../packages/db/src/migrations/0504_mcp_grant_company_ids.sql", import.meta.url), "utf8");
+    for (const statement of migration.split("--> statement-breakpoint")) await db.execute(sql.raw(statement));
+    const after = async (id: string) => (await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.id, id)))[0]!;
+    expect((await after(single.id)).companyIds).toEqual([a.id]);
+    expect([...(await after(memberships.id)).companyIds].sort()).toEqual([a.id, b.id].sort());
+    expect((await after(memberships.id)).companyScope).toBe("single");
+    expect((await after(explicit.id)).companyIds).toEqual([b.id]);
   });
 
   it("does not accept MCP bearer tokens as ordinary board or agent API credentials", async () => {

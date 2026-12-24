@@ -62,6 +62,19 @@ export type McpPrincipal = {
   company: { id: string; name: string; issuePrefix: string; status: string };
 };
 
+/**
+ * The companies a grant may act in (ControleOnline #167). Personal grants carry the
+ * explicit list the person selected at consent; agent grants are always bound to
+ * their one company. An empty list only exists on rows written by an older release
+ * and means exactly `company_id` - it never widens to other memberships.
+ * Callers must still recheck live membership for the company of each call.
+ */
+export function mcpGrantCompanyIds(grant: Pick<typeof mcpOauthGrants.$inferSelect, "companyId" | "companyIds" | "purpose">): string[] {
+  if (grant.purpose !== "personal") return [grant.companyId];
+  const ids = Array.isArray(grant.companyIds) ? grant.companyIds.filter((id): id is string => typeof id === "string") : [];
+  return ids.length ? [...new Set(ids)] : [grant.companyId];
+}
+
 export const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 const registrationSchema = z.object({
   client_name: z.string().trim().min(1).max(100),
@@ -263,27 +276,43 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     }) };
   }
 
-  async function approveGrant(tx: Db, actor: Request["actor"], request: { requestedCompanyId: string | null; clientId: string; resource: string; scopes: string[] }, input: { companyId?: string; allowWrites: boolean; allowConfiguration?: boolean; companyScope?: "single" | "memberships" }) {
+  /**
+   * The explicit company selection of one consent: `companyIds` from the personal
+   * consent screen, or the single `companyId` of agent and older clients. Order is
+   * kept (the first entry becomes the grant's lifecycle anchor); duplicates dropped.
+   */
+  function consentCompanyIds(input: ConsentInput) {
+    return [...new Set(input.companyIds ?? (input.companyId ? [input.companyId] : []))];
+  }
+
+  async function approveGrant(tx: Db, actor: Request["actor"], request: { requestedCompanyId: string | null; clientId: string; resource: string; scopes: string[] }, input: ConsentInput) {
     if (actor.type !== "board" || !actor.userId || !["session", "cloud_tenant"].includes(actor.source ?? "")) throw new McpOAuthError("access_denied", "Sign in to approve an assistant connection.", 401);
+    const selected = consentCompanyIds(input);
+    // Fail closed on the selection itself: at least one company, agent connections
+    // exactly one, and a request pinned to one company accepts only that company.
+    if (!selected.length) throw new McpOAuthError("access_denied", "Choose at least one organization for this connection.", 403);
+    if (agentConnection && selected.length !== 1) throw new McpOAuthError("access_denied", "Agent connections are limited to one organization.", 403);
+    if (request.requestedCompanyId && (selected.length !== 1 || selected[0] !== request.requestedCompanyId)) throw new McpOAuthError("access_denied", "Choose an available organization for this request.", 403);
     const access = await boardAuthService(tx).resolveBoardAccess(actor.userId);
-    const membership = access.memberships.find(m => m.companyId === input.companyId && m.status === "active");
-    if (!access.user || !membership || (request.requestedCompanyId && request.requestedCompanyId !== input.companyId)) throw new McpOAuthError("access_denied", "Choose an available organization for this request.", 403);
-    const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, input.companyId!));
-    if (!company || company.status === "archived") throw new McpOAuthError("access_denied", "This organization is no longer available.", 403);
+    // Every selected company must be a live, active membership of this person.
+    const memberships = selected.map(companyId => access.memberships.find(m => m.companyId === companyId && m.status === "active"));
+    if (!access.user || memberships.some(m => !m)) throw new McpOAuthError("access_denied", "Choose an available organization for this request.", 403);
+    const rows = await tx.select({ id: companies.id, status: companies.status }).from(companies).where(inArray(companies.id, selected));
+    if (selected.some(companyId => { const company = rows.find(row => row.id === companyId); return !company || company.status === "archived"; })) throw new McpOAuthError("access_denied", "This organization is no longer available.", 403);
     if (request.resource !== config.resource) throw invalidGrant();
-    if (agentConnection && membership.membershipRole === "viewer") throw new McpOAuthError("access_denied", "Dot agent connections require an operator role.", 403);
-    if ((input.allowWrites || input.allowConfiguration) && membership.membershipRole === "viewer") throw new McpOAuthError("access_denied", "Viewer access is read-only.", 403);
+    const roles = memberships.map(m => m!.membershipRole);
+    if (agentConnection && roles[0] === "viewer") throw new McpOAuthError("access_denied", "Dot agent connections require an operator role.", 403);
+    // Write/configure scopes need at least one selected company that permits them;
+    // per-company viewer roles are still enforced on every tool call.
+    if ((input.allowWrites || input.allowConfiguration) && roles.every(role => role === "viewer")) throw new McpOAuthError("access_denied", "Viewer access is read-only.", 403);
     const scopes = request.scopes.filter(s => (s !== "paperclip:write" || input.allowWrites)
       && (s !== "paperclip:configure" || input.allowConfiguration === true));
-    // Multi-company authority is personal-only; agent connections stay bound to one company.
-    const companyScope = input.companyScope === "memberships" ? "memberships" as const : "single" as const;
-    if (companyScope === "memberships" && agentConnection) throw new McpOAuthError("access_denied", "Agent connections are limited to one organization.", 403);
     const grantId=randomUUID();
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpIngressHandoffs);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpRevocationIndex, grantId);
-    const [grant] = await tx.insert(mcpOauthGrants).values({ id:grantId, companyId: input.companyId!, userId: actor.userId, clientId: request.clientId, resource: request.resource, scopes, purpose: agentConnection ? "agent" : "personal", companyScope }).returning();
+    const [grant] = await tx.insert(mcpOauthGrants).values({ id:grantId, companyId: selected[0]!, companyIds: selected, userId: actor.userId, clientId: request.clientId, resource: request.resource, scopes, purpose: agentConnection ? "agent" : "personal" }).returning();
     await tx.insert(activityLog).values({ companyId: grant!.companyId, actorType: "user", actorId: actor.userId,
-      action: "mcp.connection_authorized", entityType: "mcp_connection", entityId: grant!.id, details: { clientId: grant!.clientId, scopes, companyScope } });
+      action: "mcp.connection_authorized", entityType: "mcp_connection", entityId: grant!.id, details: { clientId: grant!.clientId, scopes, companyIds: selected } });
     return grant!;
   }
 
@@ -424,6 +453,16 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
 
   const authenticateAccess=(token:string)=>authenticateToken(token);
 
+  async function revokeConnection(id: string, userId: string) {
+    const [candidate]=await db.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id,id),eq(mcpOauthGrants.userId,userId)));
+    if(!candidate)return;
+    const grant=await revokeGrantTransaction(candidate,async tx=>{
+      const [revoked]=await tx.update(mcpOauthGrants).set({revokedAt:new Date()}).where(and(eq(mcpOauthGrants.id,id),eq(mcpOauthGrants.userId,userId),isNull(mcpOauthGrants.revokedAt))).returning();return revoked;
+    });
+    await fenceAgentGrant(grant);
+    if(grant)await logActivity(db,{companyId:grant.companyId,actorType:"user",actorId:userId,action:"mcp.connection_revoked",entityType:"mcp_connection",entityId:grant.id,details:{clientId:grant.clientId}});
+  }
+
   return {
     config, mode, issuer, isEnabled, assertEnabled,
     async ownsRequest(id: string) {
@@ -475,7 +514,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         requestedConfigure: row.request.scopes.includes("paperclip:configure"), requestedWrite: row.request.scopes.includes("paperclip:write"), offlineAccess: row.request.scopes.includes("offline_access"), requestedCompanyId: row.request.requestedCompanyId,
         setupUrl: null, ...await consentContext(actor, row.request.requestedCompanyId) };
     },
-    async consentDevice(userCode: string, actor: Request["actor"], input: { decision: "approve" | "deny"; companyId?: string; allowWrites: boolean; allowConfiguration?: boolean; companyScope?: "single" | "memberships" }) {
+    async consentDevice(userCode: string, actor: Request["actor"], input: ConsentInput & { decision: "approve" | "deny" }) {
       await assertEnabled();
       if (actor.type !== "board" || !actor.userId || !["session", "cloud_tenant"].includes(actor.source ?? "")) throw new McpOAuthError("access_denied", "Sign in to approve a connection.", 401);
       return db.transaction(async tx => {
@@ -582,15 +621,17 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         ...await consentContext(actor, row.request.requestedCompanyId), setupUrl,
       };
     },
-    async consent(id: string, actor: Request["actor"], input: { decision: "approve" | "deny"; companyId?: string; allowWrites: boolean; allowConfiguration?: boolean; companyScope?: "single" | "memberships" }) {
+    async consent(id: string, actor: Request["actor"], input: ConsentInput & { decision: "approve" | "deny" }) {
       if (museAgentConnection) throw new McpOAuthError("access_denied", "Muse uses an operator-authorized pairing ticket, not personal MCP consent.");
       await assertEnabled();
       if (actor.type !== "board" || !actor.userId || !["session", "cloud_tenant"].includes(actor.source ?? "")) {
         throw new McpOAuthError("access_denied", "Sign in to approve an assistant connection.", 401);
       }
       const access = await boardAuth.resolveBoardAccess(actor.userId);
-      const membership = access.memberships.find((m) => m.companyId === input.companyId && m.status === "active");
-      if (!access.user || (input.decision === "approve" && !membership)) {
+      const selected = consentCompanyIds(input);
+      // Early, pre-transaction refusal; approveGrant re-validates inside the transaction.
+      if (!access.user || (input.decision === "approve" && (!selected.length
+        || selected.some(companyId => !access.memberships.some((m) => m.companyId === companyId && m.status === "active"))))) {
         throw new McpOAuthError("access_denied", "Choose a company you belong to.", 403);
       }
       const result = await db.transaction(async (tx) => {
@@ -604,7 +645,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
           redirect.searchParams.set("error", "access_denied");
           return { redirectUrl: redirect.toString(), grant: null };
         }
-        if (row.requestedCompanyId && input.companyId !== row.requestedCompanyId) {
+        if (row.requestedCompanyId && (selected.length !== 1 || selected[0] !== row.requestedCompanyId)) {
           throw new McpOAuthError("access_denied", "This request is for a different organization. Start a new connection to change organizations.", 403);
         }
         const grant = await approveGrant(tx as unknown as Db, actor, row, input);
@@ -741,9 +782,13 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
      */
     async scopePrincipal(principal: McpPrincipal, companyId: string, queryDb: Db = db): Promise<McpPrincipal> {
       const { grant, actor } = principal;
-      if (companyId === grant.companyId) return principal;
       const denied = () => new McpOAuthError("access_denied", "Company is not available through this connection.", 403);
-      if (agentConnection || grant.purpose !== "personal" || grant.companyScope !== "memberships" || actor.type !== "board") throw denied();
+      // Security rule (#167): a company the person did not select (or later removed)
+      // is refused even when the person is a member of it.
+      if (!mcpGrantCompanyIds(grant).includes(companyId)) throw denied();
+      // The anchor company was already membership-checked by authentication.
+      if (companyId === grant.companyId) return principal;
+      if (agentConnection || grant.purpose !== "personal" || actor.type !== "board") throw denied();
       const access = await boardAuthService(queryDb).resolveBoardAccess(grant.userId);
       const membership = access.memberships.find((m) => m.companyId === companyId && m.status === "active");
       const [company] = await queryDb.select({ id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status })
@@ -754,15 +799,21 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       return { grant: { ...grant, companyId }, company,
         actor: { ...actor, companyIds: [companyId], memberships: [membership], isInstanceAdmin: false } };
     },
-    /** Companies this principal's connection can act in right now. */
+    /**
+     * Companies this principal's connection can act in right now: only the ones
+     * selected at consent (and not removed since) where the person is still an
+     * active member and the company is not archived.
+     */
     async authorizedCompanies(principal: McpPrincipal, queryDb: Db = db) {
       const { grant } = principal;
-      const home = { id: principal.company.id, name: principal.company.name, issuePrefix: principal.company.issuePrefix,
-        role: principal.actor.memberships?.[0]?.membershipRole ?? null };
-      if (agentConnection || grant.purpose !== "personal" || grant.companyScope !== "memberships") return [home];
+      const selected = mcpGrantCompanyIds(grant);
+      if (agentConnection || grant.purpose !== "personal") {
+        return selected.includes(principal.company.id) ? [{ id: principal.company.id, name: principal.company.name, issuePrefix: principal.company.issuePrefix,
+          role: principal.actor.memberships?.[0]?.membershipRole ?? null }] : [];
+      }
       const access = await boardAuthService(queryDb).resolveBoardAccess(grant.userId);
-      const active = access.memberships.filter((m) => m.status === "active");
-      if (!active.length) return [];
+      const active = access.memberships.filter((m) => m.status === "active" && selected.includes(m.companyId));
+      if (!access.user || !active.length) return [];
       const rows = await queryDb.select({ id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status })
         .from(companies).where(inArray(companies.id, active.map((m) => m.companyId)));
       return rows.filter((c) => c.status !== "archived")
@@ -794,23 +845,48 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         .leftJoin(authUsers, eq(authUsers.id, mcpOauthGrants.userId))
         .leftJoin(agents, and(eq(agents.id, mcpOauthGrants.agentId), eq(agents.companyId, mcpOauthGrants.companyId)))
         .where(eq(mcpOauthGrants.userId, userId));
+      const selectedIds = [...new Set(rows.flatMap(({ grant }) => mcpGrantCompanyIds(grant)))];
+      const names = selectedIds.length ? await db.select({ id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix })
+        .from(companies).where(inArray(companies.id, selectedIds)) : [];
       return rows.map(({ grant, clientName, companyName, companyPrefix, userName, userImage, agent }) => ({
         id: grant.id, companyId: grant.companyId, clientName, companyName, companyPrefix,
         agent: agent ? { id: agent.id, name: agent.name, provider: String(agent.config.provider ?? "") } : null,
         user: userName === null ? null : { name: userName, image: userImage }, scopes: grant.scopes,
-        companyScope: grant.companyScope === "memberships" ? "memberships" as const : "single" as const,
+        // The organizations this connection was authorized for, in consent order.
+        companies: mcpGrantCompanyIds(grant).flatMap(id => names.filter(company => company.id === id)),
         createdAt: grant.createdAt.toISOString(), revokedAt: grant.revokedAt?.toISOString() ?? null,
       }));
     },
-    async revokeConnection(id: string, userId: string) {
-      const [candidate]=await db.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id,id),eq(mcpOauthGrants.userId,userId)));
-      if(!candidate)return;
-      const grant=await revokeGrantTransaction(candidate,async tx=>{
-        const [revoked]=await tx.update(mcpOauthGrants).set({revokedAt:new Date()}).where(and(eq(mcpOauthGrants.id,id),eq(mcpOauthGrants.userId,userId),isNull(mcpOauthGrants.revokedAt))).returning();return revoked;
+    /**
+     * Remove one company from the signed-in person's own connection. Calls for that
+     * company are refused from the next request on; the other companies keep
+     * working. Removing the last company revokes the whole connection.
+     */
+    async removeConnectionCompany(id: string, userId: string, companyId: string): Promise<{ revoked: boolean; companyIds: string[] }> {
+      const [candidate] = await db.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id, id), eq(mcpOauthGrants.userId, userId), isNull(mcpOauthGrants.revokedAt)));
+      const missing = () => new McpOAuthError("invalid_request", "This organization is not part of the connection.", 404);
+      if (!candidate || !mcpGrantCompanyIds(candidate).includes(companyId)) throw missing();
+      if (mcpGrantCompanyIds(candidate).length === 1) {
+        await revokeConnection(id, userId);
+        return { revoked: true, companyIds: [] };
+      }
+      const remaining = await db.transaction(async tx => {
+        const [grant] = await tx.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id, id), eq(mcpOauthGrants.userId, userId), isNull(mcpOauthGrants.revokedAt))).for("update");
+        if (!grant || !mcpGrantCompanyIds(grant).includes(companyId)) throw missing();
+        const next = mcpGrantCompanyIds(grant).filter(value => value !== companyId);
+        if (!next.length) return null;
+        // `company_id` is never rewritten: it anchors revocation and audit records.
+        await tx.update(mcpOauthGrants).set({ companyIds: next }).where(eq(mcpOauthGrants.id, grant.id));
+        await tx.insert(activityLog).values({ companyId, actorType: "user", actorId: userId, action: "mcp.connection_company_removed",
+          entityType: "mcp_connection", entityId: grant.id, details: { clientId: grant.clientId, companyId, remainingCompanyIds: next } });
+        return next;
       });
-      await fenceAgentGrant(grant);
-      if(grant)await logActivity(db,{companyId:grant.companyId,actorType:"user",actorId:userId,action:"mcp.connection_revoked",entityType:"mcp_connection",entityId:grant.id,details:{clientId:grant.clientId}});
+      // A concurrent removal emptied the list between the read and the lock.
+      if (!remaining) { await revokeConnection(id, userId); return { revoked: true, companyIds: [] }; }
+      return { revoked: false, companyIds: remaining };
     },
+    revokeConnection,
   };
 }
 export type PublicMcpOAuth = ReturnType<typeof createPublicMcpOAuth>;
+type ConsentInput = { companyId?: string; companyIds?: string[]; allowWrites: boolean; allowConfiguration?: boolean };
