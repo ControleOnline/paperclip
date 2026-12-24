@@ -366,7 +366,7 @@ export class GitHubClient {
     const out = new Map<string, ProjectItemState>();
     const root = project.ownerType === "user" ? "user" : "organization";
     let after: string | null = null;
-    for (let page = 0; page < 20; page++) {
+    for (let page = 0; page < 100; page++) {
       const data: Record<string, { projectV2?: { items?: { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }; nodes?: Array<{ id: string; fieldValueByName?: { name?: string } | null; content?: { id?: string } | null }> } } | null } | null> =
         await this.graphql(
           `query($login: String!, $number: Int!, $field: String!, $after: String) { ${root}(login: $login) { projectV2(number: $number) { items(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } content { ... on Issue { id } } } } } } }`,

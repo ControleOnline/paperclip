@@ -141,20 +141,19 @@ describe("inbound import", () => {
     expect((await env.issues())[0]!.description).toContain("changed in GitHub");
   });
 
-  it("routes agent:<role> labels and asks for a handoff while in progress", async () => {
+  it("routes agent:<role> labels and keeps an issue whose run is alive", async () => {
     const env = await createEnv();
     env.fake.addIssue({ number: 1, title: "first", labels: ["paperclip"] });
     env.fake.addIssue({ number: 2, title: "second", labels: ["paperclip", "bug"] });
     await env.sync();
     const [first, second] = await env.issues();
-    await env.harness.ctx.issues.update(second!.id, { status: "in_progress" }, COMPANY);
+    await env.harness.ctx.issues.update(second!.id, { status: "in_progress", executionRunId: "run-live" } as never, COMPANY);
     env.fake.touch(1, { labels: ["paperclip", "agent:qa"] });
     env.fake.touch(2, { labels: ["paperclip", "agent:qa"] });
     await env.sync();
     const after = await env.issues();
     expect(after.find((i) => i.id === first!.id)!.assigneeAgentId).toBe("agent-qa");
     expect(after.find((i) => i.id === second!.id)!.assigneeAgentId).toBe("agent-dev");
-    expect((await env.comments(second!.id)).some((c) => c.body.includes("should hand off"))).toBe(true);
   });
 
   it("filters and routes by GitHub Project column (full body)", async () => {

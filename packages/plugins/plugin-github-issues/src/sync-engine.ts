@@ -258,7 +258,10 @@ export class SyncEngine {
   private async autoAddLabelledToProject(entries: RawEntry[]): Promise<number> {
     const project = this.deps.config.project;
     if (!project?.autoAddLabelled || !outboundAllowed(this.deps.config)) return 0;
-    const targetStatus = this.deps.config.openStatuses.find((s) => s !== "open");
+    // 2026-12-24 (Luiz): a new labelled issue is born in Backlog; the
+    // governance promotes Backlog to Ready by group/block. Entering Ready
+    // directly put cards outside the current block.
+    const targetStatus = "backlog";
     if (!targetStatus) return 0;
     let added = 0;
     for (const entry of entries) {
@@ -275,6 +278,14 @@ export class SyncEngine {
         if (!option) {
           this.health.warnings.push(`project auto-add: status "${targetStatus}" does not exist in project ${project.owner}#${project.number}`);
           break;
+        }
+        // 2026-12-24: the board read stops at its page cap, so an issue
+        // missing from the cache may already be on the board (In Review,
+        // Working). Re-adding it set the column to Ready. Ask for it first.
+        const existing = (await this.deps.client.projectStates([nodeId], project)).get(nodeId);
+        if (existing) {
+          this.projectCache.set(nodeId, existing);
+          continue;
         }
         const itemId = await this.deps.client.addProjectItem(this.projectMetaCache.projectId, nodeId);
         await this.deps.client.setProjectColumn(this.projectMetaCache, itemId, option.id);
@@ -611,7 +622,18 @@ export class SyncEngine {
    */
   private async liveOpen(agentId: string, limit: number): Promise<Issue[]> {
     const companyId = this.deps.companyId;
-    const todo = await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "todo", limit });
+    // paperclip#337: a todo parked on a future monitor, with no run, is not
+    // live work; it must not hold the stage (DevOps waiting for 25/12 froze
+    // the Developer stage on 2026-12-24).
+    const parked = (i: Issue) => {
+      const x = i as Issue & { monitorNextCheckAt?: string | Date | null; executionState?: { monitor?: { status?: string; nextCheckAt?: string | null } | null } | null };
+      const next = x.monitorNextCheckAt ?? x.executionState?.monitor?.nextCheckAt;
+      const scheduled = (x.executionState?.monitor?.status ?? "scheduled") === "scheduled";
+      return !!next && scheduled && new Date(next).getTime() > Date.now() && !i.executionRunId && !i.checkoutRunId;
+    };
+    const todo = (await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "todo", limit: limit + 20 }))
+      .filter((i) => !parked(i))
+      .slice(0, limit);
     if (todo.length >= limit) return todo;
     const running = (await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "in_progress", limit }))
       .filter((i) => i.executionRunId || i.checkoutRunId);
@@ -1190,6 +1212,9 @@ export class SyncEngine {
     // agents-brain-community#571: labels on a closed issue are the final
     // delivery tags, not a hand-off. They never reassign, reopen or wake.
     if (task.state.category === "terminal") return issue;
+    // 2026-12-24: In Review is a human column. A card there is never rerouted
+    // (ui-common#280 went to the Developer when DevOps removed agent:devops).
+    if (normalizeName(task.envelope.projectColumn ?? "") === "in review") return issue;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (!route.agentId) return issue;
     // #236: the fingerprint covers labels/column/assignee only, so it does not
@@ -1205,7 +1230,12 @@ export class SyncEngine {
     // hand-off comment below fires on the fingerprint-changing event.
     const sameDecision = route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind;
     const stageOverRepository = route.ruleKind === "agent_label" && link.routing.ruleKind === "repository";
-    if (route.fingerprint === link.routing.fingerprint && (sameDecision || !stageOverRepository || issue.status === "in_progress")) return issue;
+    // 2026-12-24: gates complete but the task sits with another agent
+    // (parked in_review/blocked) never reached DevOps, because the stored
+    // decision already said DevOps. Delivery gates follow the real assignee.
+    const gatesStray = route.ruleKind === "delivery_gates" && issue.assigneeAgentId !== route.agentId && issue.status !== "done" && issue.status !== "cancelled";
+    if (!gatesStray && route.fingerprint === link.routing.fingerprint && (sameDecision || !stageOverRepository || issue.status === "in_progress")) return issue;
+    const previousFingerprint = link.routing.fingerprint;
     link.routing.fingerprint = route.fingerprint;
     for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
     // #131: a label added, removed, or switched routes like a column move.
@@ -1214,8 +1244,8 @@ export class SyncEngine {
     // #92: the same decision as before is not a new routing. A change that
     // leaves the rule's agent as it was (another label, an assignee, a field)
     // keeps whoever Paperclip assigned since (verdict, escalation, hand-off).
-    if (sameDecision) return issue;
-    if (labelDriven) return this.applyLabelRoute(link, issue, task, route);
+    if (sameDecision && !gatesStray) return issue;
+    if (labelDriven) return this.applyLabelRoute(link, issue, task, route, previousFingerprint);
     return this.applyAssignment(link, issue, route);
   }
 
@@ -1225,14 +1255,19 @@ export class SyncEngine {
    * A route that replaces a removed label only reassigns, and wakes the new
    * agent when the task is already open. A task in progress keeps its agent.
    */
-  private async applyLabelRoute(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): Promise<Issue> {
+  private async applyLabelRoute(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision, previousFingerprint: string | null = null): Promise<Issue> {
     const agentId = route.agentId!;
     const symphony = this.deps.config.runMode === "symphony_compatible";
     const activate = symphony && LABEL_ROUTES.has(route.ruleKind);
     const target = (await this.agentList()).find((a) => a.id === agentId);
     const name = target?.name ?? agentId;
-    if (issue.status === "in_progress" && issue.assigneeAgentId !== agentId && route.ruleKind !== "delivery_gates") {
-      await this.comment(issue.id, `GitHub routing (${route.ruleKind}) now points to ${name}. The current owner should hand off this issue.`);
+    // Board stall 2026-12-24: only a run that is actually alive keeps the
+    // issue with its agent. The fingerprint is not consumed while we wait, so
+    // the next poll after the run ends performs the hand-off; before, the
+    // fingerprint was stored here and the hand-off never happened (the agent
+    // waits for the labels, the plugin waited for the agent).
+    if (issue.status === "in_progress" && issue.assigneeAgentId !== agentId && route.ruleKind !== "delivery_gates" && (issue.executionRunId || issue.checkoutRunId)) {
+      link.routing.fingerprint = previousFingerprint ?? link.routing.fingerprint;
       return issue;
     }
     // #276: delivery_gates means every validator already accepted, so the

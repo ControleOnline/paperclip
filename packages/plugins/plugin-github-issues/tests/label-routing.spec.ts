@@ -86,7 +86,22 @@ describe("label routing wakes agents (#131)", () => {
     expect(wakesOf(env, issue.id)).toHaveLength(1);
   });
 
-  it("does not take an issue in progress from its agent", async () => {
+  it("does not take an issue from an agent whose run is alive, and hands off once it ends", async () => {
+    const env = await createEnv(symphony);
+    env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "dev"] });
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.updateIssue(issue.id, { status: "in_progress", executionRunId: "run-live" } as never);
+    env.fake.touch(1, { labels: ["paperclip", "qa"] });
+    await env.sync();
+    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-dev");
+    await env.updateIssue(issue.id, { executionRunId: null } as never);
+    env.fake.touch(1, { labels: ["paperclip", "qa"] });
+    await env.sync();
+    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-qa");
+  });
+
+  it("hands off an in-progress issue nobody is running (board stall 2026-12-24)", async () => {
     const env = await createEnv(symphony);
     env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "dev"] });
     await env.sync();
@@ -94,8 +109,7 @@ describe("label routing wakes agents (#131)", () => {
     await env.updateIssue(issue.id, { status: "in_progress" });
     env.fake.touch(1, { labels: ["paperclip", "qa"] });
     await env.sync();
-    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-dev");
-    expect((await env.comments(issue.id)).some((c) => c.body.includes("should hand off"))).toBe(true);
+    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-qa");
   });
 
   it("keeps the old behavior when labels do not wake agents", async () => {
