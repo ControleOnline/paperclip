@@ -276,6 +276,14 @@ export class SyncEngine {
           this.health.warnings.push(`project auto-add: status "${targetStatus}" does not exist in project ${project.owner}#${project.number}`);
           break;
         }
+        // 2026-12-24: the board read stops at its page cap, so an issue
+        // missing from the cache may already be on the board (In Review,
+        // Working). Re-adding it set the column to Ready. Ask for it first.
+        const existing = (await this.deps.client.projectStates([nodeId], project)).get(nodeId);
+        if (existing) {
+          this.projectCache.set(nodeId, existing);
+          continue;
+        }
         const itemId = await this.deps.client.addProjectItem(this.projectMetaCache.projectId, nodeId);
         await this.deps.client.setProjectColumn(this.projectMetaCache, itemId, option.id);
         this.projectCache.set(nodeId, { itemId, column: option.name });
