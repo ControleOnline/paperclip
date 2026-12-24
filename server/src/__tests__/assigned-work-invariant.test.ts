@@ -436,6 +436,14 @@ describePostgres("assigned-work invariant sweep", () => {
       createdByRunId: ownRun.id, body: "I took no action." } as never);
     await db.insert(activityLog).values({ companyId: f.companyId, actorType: "system", actorId: "system", action: "issue.updated",
       entityType: "issue", entityId: own, details: {} });
+    // A plugin's outbound projection of the task is not a change either (agents-brain-community#590).
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "plugin", actorId: "github-issues",
+      action: "Projected Paperclip status todo to ControleOnline/example#1", entityType: "issue", entityId: own, details: {} });
+    // An inbound plugin change (issue.* action) still continues the task.
+    const synced = await f.issue({ status: "todo" });
+    await f.run(synced, succeeded);
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "plugin", actorId: "github-issues",
+      action: "issue.updated", entityType: "issue", entityId: synced, details: { labels: ["agent:qa"] } });
     const touched = await f.issue({ status: "todo" });
     await f.run(touched, succeeded);
     await db.insert(issueComments).values({ companyId: f.companyId, issueId: touched, authorUserId: "local-board", body: "Please look again." } as never);
@@ -452,10 +460,10 @@ describePostgres("assigned-work invariant sweep", () => {
         .toMatchObject({ outcome: "waiting_no_change", retryAt: null, verdict: { kind: "violation", reason: "no_pending_path" } });
     }
     expect(queue.calls).toHaveLength(0);
-    for (const id of [touched, edited]) {
+    for (const id of [touched, edited, synced]) {
       expect(await sweep.checkIssue({ companyId: f.companyId, issueId: id })).toMatchObject({ outcome: "repaired" });
     }
-    expect(queue.calls.map(call => call.issueId).sort()).toEqual([touched, edited].sort());
+    expect(queue.calls.map(call => call.issueId).sort()).toEqual([touched, edited, synced].sort());
     // A failed run is never waited on, whatever else is quiet.
     const crashed = await f.issue({ status: "todo" });
     await f.run(crashed, { status: "failed", errorCode: "adapter_failed" });

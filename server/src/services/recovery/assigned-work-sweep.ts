@@ -621,7 +621,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       candidates.push({ id: issue.id, since: since.toISOString(), run_id: latest.id, agent_id: issue.assigneeAgentId });
     }
     if (!candidates.length) return new Set();
-    const changed = rowsOf<{ id: string }>(await database.execute(sql`
+    // A plugin's outbound sync records ("Projected Paperclip status ...", "Posted GitHub comment on ...")
+    // mirror the task to the outside and are not a change to it. Counting them kept the loop alive: the
+    // slot release moved the task to todo, the plugin projected that, and the sweep woke the agent again
+    // (agents-brain-community#590). Inbound plugin changes are logged as issue.* actions and still count.
+    const changed =rowsOf<{ id: string }>(await database.execute(sql`
       select c.id from jsonb_to_recordset(${JSON.stringify(candidates)}::jsonb) as c(id text, since timestamptz, run_id text, agent_id text)
       where exists (
           select 1 from issue_comments m
@@ -630,7 +634,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         or exists (
           select 1 from activity_log a
           where a.company_id = ${companyId} and a.entity_type = 'issue' and a.entity_id = c.id and a.created_at >= c.since
-            and a.actor_type <> 'system' and coalesce(a.agent_id::text, '') <> c.agent_id and coalesce(a.run_id::text, '') <> c.run_id)`));
+            and a.actor_type <> 'system' and coalesce(a.agent_id::text, '') <> c.agent_id and coalesce(a.run_id::text, '') <> c.run_id
+            and not (a.actor_type = 'plugin' and a.action not like 'issue.%'))`));
     const changedIds = new Set(changed.map(row => row.id));
     return new Set(candidates.filter(row => !changedIds.has(row.id)).map(row => row.id));
   }
