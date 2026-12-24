@@ -214,13 +214,10 @@ export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiD
     }
     if (name === "paperclip_list_companies") return { companies: await oauth.authorizedCompanies(principal) };
     if (name === "paperclip_connection") {
-      // Only the selected companies the person can still reach are reported. The
-      // anchor companyId stays for clients that identify the connection by it, but
-      // is cleared when the person removed it from this connection.
-      const companies = await oauth.authorizedCompanies(principal);
+      // Only the selected companies the person can still reach are reported.
+      // companyId/company is the principal's home company: the first of them.
       const result = await capability.run(principal, args, api, oauth.config.origin, transfers) as Record<string, unknown>;
-      const anchor = companies.find(item => item.id === principal.grant.companyId);
-      return { ...result, companyId: anchor ? anchor.id : null, company: anchor ? principal.company : null, companies };
+      return { ...result, companies: await oauth.authorizedCompanies(principal) };
     }
     if (!capability.write && !capability.configure) return capability.run(principal, args, api, oauth.config.origin, transfers);
     const scope = capability.configure ? "paperclip:configure" : "paperclip:write";

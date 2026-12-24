@@ -272,14 +272,18 @@ grant (`mcp_oauth_grants.company_ids`, migration
   same browser origin) removes one company: its calls are refused from the next
   request on while the others keep working. Removing the last one revokes the
   connection. It returns `{ revoked, companyIds }`.
-- The first selected company is the grant's immutable `company_id` anchor for
-  revocation indexing, audit of the authorization and event subscriptions. It
-  can be removed from the list (then `paperclip_connection` returns
-  `companyId: null` and events for it are refused), but losing membership in the
-  anchor company still ends the whole connection.
+- Every selected company stands on its own. The first selected company is kept
+  as the grant's immutable `company_id`, but only as a lifecycle record
+  (revocation indexing and audit of the authorization); it is not an authority
+  requirement. Each request is rooted at the connection's *home company*: the
+  first selected company the person can still reach (active membership, not
+  archived). Removing, leaving or archiving any one company, including the first,
+  never ends access to the others; the connection fails closed only when no
+  selected company is reachable. `paperclip_connection` reports the home company
+  as `companyId`, and event subscriptions stay on the home company.
 - Migration: `single` grants get `[company_id]`; former `memberships` grants get
   the companies the person was an active member of at migration time (plus the
-  anchor), and are pinned back to `company_scope = single`. The deprecated
+  first company), and are pinned back to `company_scope = single`. The deprecated
   `company_scope` column is no longer read; rows written with an empty list by an
   older release mean exactly `[company_id]`, never more.
 
@@ -292,7 +296,7 @@ OAuth credential bodies and redirect locations are redacted from HTTP logs.
 
 | Tool | Effect |
 | --- | --- |
-| `paperclip_connection` | Person, anchor company, selected companies, scopes, connection management link |
+| `paperclip_connection` | Person, home company, selected companies, scopes, connection management link |
 | `paperclip_list_companies` | Companies selected for this connection that you can still reach, with your role in each |
 | `paperclip_list_agents` | Safe agent summary and availability |
 | `paperclip_list_people` | Active human members: user ID, name and role (no email) |

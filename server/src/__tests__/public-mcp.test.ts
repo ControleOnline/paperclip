@@ -621,9 +621,10 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect((await execute(tokens.access_token, "paperclip_list_companies", {}) as { companies: Array<{ id: string }> }).companies.map(c => c.id)).toEqual([b.id]);
     const connection = await execute(tokens.access_token, "paperclip_connection", {}) as { companyId: string | null; companies: Array<{ id: string }> };
-    expect(connection.companyId).toBeNull();
+    // The principal's home company moves to the first remaining selected company.
+    expect(connection.companyId).toBe(b.id);
     expect(connection.companies.map(c => c.id)).toEqual([b.id]);
-    // The lifecycle anchor is never rewritten.
+    // The stored lifecycle record is never rewritten.
     const [stored] = await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.id, grant.id));
     expect(stored).toMatchObject({ companyId: a.id, companyIds: [b.id], revokedAt: null });
     expect((await oauth.listConnections(f.actor.userId!)).find(row => row.id === grant.id)?.companies?.map(c => c.id)).toEqual([b.id]);
@@ -637,6 +638,42 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     expect(last.body).toEqual({ revoked: true, companyIds: [] });
     await expect(execute(tokens.access_token, "paperclip_list_agents", { companyId: b.id })).rejects.toThrow();
     expect((await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.id, grant.id)))[0]?.revokedAt).not.toBeNull();
+  });
+
+  it("keeps the other selected companies working when the first one is removed, left or archived (#167)", async () => {
+    const f = await fixture();
+    const a = f.company;
+    const { company: b } = await addMemberCompany(f.actor.userId!, "Beta");
+    const dispatch = vi.fn(async () => []);
+    const execute = createPublicMcpExecutor(db, oauth, dispatch);
+    const listed = async (token: string) => ((await execute(token, "paperclip_list_companies", {})) as { companies: Array<{ id: string }> }).companies.map(c => c.id);
+
+    // QA scenario: select A then B, remove A, then leave A. B keeps working.
+    const removedThenLeft = await connectSelecting(f, [a.id, b.id]);
+    await oauth.removeConnectionCompany(removedThenLeft.grant.id, f.actor.userId!, a.id);
+    await db.update(companyMemberships).set({ status: "inactive" }).where(eq(companyMemberships.id, f.membership.id));
+    const home = await oauth.authenticate(removedThenLeft.tokens.access_token);
+    expect(home.company.id).toBe(b.id);
+    expect(home.actor.companyIds).toEqual([b.id]);
+    expect(await listed(removedThenLeft.tokens.access_token)).toEqual([b.id]);
+    await execute(removedThenLeft.tokens.access_token, "paperclip_list_agents", { companyId: b.id });
+    await expect(execute(removedThenLeft.tokens.access_token, "paperclip_list_agents", { companyId: a.id })).rejects.toThrow("Company does not match");
+    // A refresh is not tied to the first company either.
+    expect((await oauth.token({ grant_type: "refresh_token", client_id: f.client.client_id, refresh_token: removedThenLeft.tokens.refresh_token })).access_token).toBeTruthy();
+    await db.update(companyMemberships).set({ status: "active" }).where(eq(companyMemberships.id, f.membership.id));
+
+    // Without removing anything: archiving the first company leaves B available.
+    const archivedFirst = await connectSelecting(f, [a.id, b.id]);
+    await db.update(companies).set({ status: "archived" }).where(eq(companies.id, a.id));
+    expect((await oauth.authenticate(archivedFirst.tokens.access_token)).company.id).toBe(b.id);
+    expect(await listed(archivedFirst.tokens.access_token)).toEqual([b.id]);
+    await execute(archivedFirst.tokens.access_token, "paperclip_list_agents", { companyId: b.id });
+    await expect(execute(archivedFirst.tokens.access_token, "paperclip_list_agents", { companyId: a.id })).rejects.toThrow("Company does not match");
+    expect(dispatch.mock.calls.map(call => (call as unknown as unknown[])[2])).toEqual([`/companies/${b.id}/agents`, `/companies/${b.id}/agents`]);
+
+    // Fail closed only when no selected company is reachable any more.
+    await db.update(companyMemberships).set({ status: "inactive" }).where(and(eq(companyMemberships.principalId, f.actor.userId!), eq(companyMemberships.companyId, b.id)));
+    await expect(oauth.authenticate(archivedFirst.tokens.access_token)).rejects.toThrow();
   });
 
   it("rejects consent without a company or with a company the person does not belong to (#167)", async () => {

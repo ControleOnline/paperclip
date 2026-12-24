@@ -41,7 +41,9 @@
     "connectMany": "Conectar {{count}} organizaciones",
     "connectNone": "Conectar organizaciones",
     "connecting": "Conectando…",
-    "cancel": "Cancelar"
+    "cancel": "Cancelar",
+    "dotIntro": "Conecta Dot como un agente de Paperclip. Después de conectar, vincúlalo a un agente; el trabajo asignado usa los permisos de ese agente.",
+    "connectDot": "Conectar agente Dot"
   },
   "assistantConnections": {
     "title": "Conexiones de asistentes",
@@ -64,6 +66,7 @@
     "readOnly": "Solo lectura",
     "configure": "Configurar agentes, proyectos y skills",
     "revoke": "Revocar conexión",
-    "back": "Volver a Paperclip"
+    "back": "Volver a Paperclip",
+    "setupHint": "Marca {{company}} y las demás organizaciones que quieras compartir, revisa el acceso y confirma la conexión."
   }
 }

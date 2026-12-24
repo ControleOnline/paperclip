@@ -224,11 +224,11 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
             {!data.companies.length && <p className="text-sm text-muted-foreground">This account has no available organizations. Ask an organization owner to add you, then reconnect from your assistant.</p>}
           </fieldset>}
           {/* Agent (Dot) connections stay bound to exactly one organization. */}
-          <p className="text-sm">Connect Dot as a Paperclip agent. Pair it with an agent after connecting; assigned work uses that agent’s permissions.</p>
+          <p className="text-sm">{t("mcpConnect.dotIntro")}</p>
           {consent.error && <p role="alert" className="text-sm text-destructive">{describeError(consent.error).body}</p>}
           <div className="flex items-center justify-between gap-3">
-            <Button variant="outline" disabled={consent.isPending} onClick={() => consent.mutate("deny")}>Cancel</Button>
-            <Button className="h-auto min-h-10 min-w-0 shrink whitespace-normal" disabled={!company || !company.canWrite || consent.isPending} onClick={() => consent.mutate("approve")}>{consent.isPending ? "Connecting…" : "Connect Dot agent"}</Button>
+            <Button variant="outline" disabled={consent.isPending} onClick={() => consent.mutate("deny")}>{t("mcpConnect.cancel")}</Button>
+            <Button className="h-auto min-h-10 min-w-0 shrink whitespace-normal" disabled={!company || !company.canWrite || consent.isPending} onClick={() => consent.mutate("approve")}>{consent.isPending ? t("mcpConnect.connecting") : t("mcpConnect.connectDot")}</Button>
           </div>
         </>}
       </>}
