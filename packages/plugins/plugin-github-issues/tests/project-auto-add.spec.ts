@@ -14,7 +14,7 @@ const config = {
 };
 
 describe("project auto-add for labelled issues", () => {
-  it("adds an agent-labelled issue outside the project to Ready and imports it", async () => {
+  it("adds an agent-labelled issue outside the project to Backlog, without importing it (2026-12-24)", async () => {
     const env = await createEnv(config);
     env.fake.addIssue({ number: 1, title: "Labelled", labels: ["agent:developer"] });
     env.fake.addIssue({ number: 2, title: "Unlabelled", labels: [] });
@@ -22,11 +22,8 @@ describe("project auto-add for labelled issues", () => {
     env.fake.columns.set(backlog.node_id, "Backlog");
     await env.sync();
     expect(env.fake.projectAdds).toHaveLength(1);
-    const issues = await env.issues();
-    expect(issues).toHaveLength(1);
-    expect(issues[0]!.title).toContain("Labelled");
-    expect(issues[0]!.status).toBe("todo");
-    expect(issues[0]!.assigneeAgentId).toBe("agent-dev");
+    // Born in Backlog: the governance promotes it to Ready by block.
+    expect(await env.issues()).toHaveLength(0);
     // Backlog issue was not moved.
     expect(env.fake.columns.get(backlog.node_id)).toBe("Backlog");
   });

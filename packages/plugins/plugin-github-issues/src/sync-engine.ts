@@ -258,7 +258,10 @@ export class SyncEngine {
   private async autoAddLabelledToProject(entries: RawEntry[]): Promise<number> {
     const project = this.deps.config.project;
     if (!project?.autoAddLabelled || !outboundAllowed(this.deps.config)) return 0;
-    const targetStatus = this.deps.config.openStatuses.find((s) => s !== "open");
+    // 2026-12-24 (Luiz): a new labelled issue is born in Backlog; the
+    // governance promotes Backlog to Ready by group/block. Entering Ready
+    // directly put cards outside the current block.
+    const targetStatus = "backlog";
     if (!targetStatus) return 0;
     let added = 0;
     for (const entry of entries) {

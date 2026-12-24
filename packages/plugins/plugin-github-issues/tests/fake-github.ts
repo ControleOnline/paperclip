@@ -40,7 +40,7 @@ export class FakeGitHub {
   comments: FakeComment[] = [];
   requests: FakeRequest[] = [];
   columns = new Map<string, string>();
-  projectOptions = [{ id: "opt-ready", name: "Ready" }, { id: "opt-review", name: "In review" }, { id: "opt-done", name: "Done" }];
+  projectOptions = [{ id: "opt-backlog", name: "Backlog" }, { id: "opt-ready", name: "Ready" }, { id: "opt-review", name: "In review" }, { id: "opt-done", name: "Done" }];
   columnMoves: Array<{ itemId: string; optionId: string }> = [];
   projectAdds: string[] = [];
   pageSize = 100;
