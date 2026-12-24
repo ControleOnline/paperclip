@@ -1209,6 +1209,9 @@ export class SyncEngine {
     // agents-brain-community#571: labels on a closed issue are the final
     // delivery tags, not a hand-off. They never reassign, reopen or wake.
     if (task.state.category === "terminal") return issue;
+    // 2026-12-24: In Review is a human column. A card there is never rerouted
+    // (ui-common#280 went to the Developer when DevOps removed agent:devops).
+    if (normalizeName(task.envelope.projectColumn ?? "") === "in review") return issue;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (!route.agentId) return issue;
     // #236: the fingerprint covers labels/column/assignee only, so it does not
