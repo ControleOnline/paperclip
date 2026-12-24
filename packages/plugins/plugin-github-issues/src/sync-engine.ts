@@ -611,7 +611,18 @@ export class SyncEngine {
    */
   private async liveOpen(agentId: string, limit: number): Promise<Issue[]> {
     const companyId = this.deps.companyId;
-    const todo = await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "todo", limit });
+    // paperclip#337: a todo parked on a future monitor, with no run, is not
+    // live work; it must not hold the stage (DevOps waiting for 25/12 froze
+    // the Developer stage on 2026-12-24).
+    const parked = (i: Issue) => {
+      const x = i as Issue & { monitorNextCheckAt?: string | Date | null; executionState?: { monitor?: { status?: string; nextCheckAt?: string | null } | null } | null };
+      const next = x.monitorNextCheckAt ?? x.executionState?.monitor?.nextCheckAt;
+      const scheduled = (x.executionState?.monitor?.status ?? "scheduled") === "scheduled";
+      return !!next && scheduled && new Date(next).getTime() > Date.now() && !i.executionRunId && !i.checkoutRunId;
+    };
+    const todo = (await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "todo", limit: limit + 20 }))
+      .filter((i) => !parked(i))
+      .slice(0, limit);
     if (todo.length >= limit) return todo;
     const running = (await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "in_progress", limit }))
       .filter((i) => i.executionRunId || i.checkoutRunId);
