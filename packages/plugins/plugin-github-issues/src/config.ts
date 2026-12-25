@@ -22,6 +22,8 @@ export interface StateMappingEntry {
 export interface AdmissionConfig {
   /** Most open (todo + in_progress) imported tasks per agent; null = no limit. */
   maxOpenPerAgent: number | null;
+  /** Most live imported tasks across all agents; null = no global limit. Deploy and the exclusive agent bypass it. */
+  maxWorking: number | null;
   /** Labels or title words, highest priority first; a task takes the rank of its first match. */
   priority: string[];
   /** Agent (name or ID) whose active task stops every new admission to other agents. */
@@ -215,8 +217,10 @@ function optStr(value: unknown): string | null {
 function parseAdmission(value: unknown): AdmissionConfig {
   const raw = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
   const max = raw.maxOpenPerAgent;
+  const maxWorking = raw.maxWorking;
   return {
     maxOpenPerAgent: typeof max === "number" && Number.isInteger(max) && max > 0 ? max : null,
+    maxWorking: typeof maxWorking === "number" && Number.isInteger(maxWorking) && maxWorking > 0 ? maxWorking : null,
     priority: strings(raw.priority).map(normalizeName),
     exclusiveAgent: optStr(raw.exclusiveAgent),
     stages: strings(raw.stages),
