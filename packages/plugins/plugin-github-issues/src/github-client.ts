@@ -328,6 +328,16 @@ export class GitHubClient {
     }
   }
 
+  /** paperclip#285: whether the connector can still read the repository (404/403/410 = no). */
+  async repositoryReadable(repository: string): Promise<boolean> {
+    try {
+      return Boolean(await this.request<{ id: number }>("GET", repoPath(repository)));
+    } catch (error) {
+      if (error instanceof GitHubError && (error.status === 403 || error.status === 404 || error.status === 410)) return false;
+      throw error;
+    }
+  }
+
   async listComments(repository: string, number: number, limit = 500): Promise<GitHubRawComment[]> {
     return this.paginate<GitHubRawComment>(`${repoPath(repository)}/issues/${number}/comments?per_page=100`, limit);
   }

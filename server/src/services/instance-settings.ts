@@ -234,6 +234,10 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       autoUpdate: parsed.data.autoUpdate ?? DEFAULT_AUTO_UPDATE_SETTINGS,
       // Absent => unrestricted; only carry through an explicit policy.
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
+      // Absent => guard on; only carry through an explicit choice.
+      ...(typeof parsed.data.hostCommandGuard === "boolean"
+        ? { hostCommandGuard: parsed.data.hostCommandGuard }
+        : {}),
     };
   }
   return {

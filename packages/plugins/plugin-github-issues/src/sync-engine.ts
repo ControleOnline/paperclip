@@ -41,9 +41,20 @@ const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
 const LABEL_ROUTES = new Set(["label", "agent_label", "delivery_gates"]);
 // Statuses a label route activates to todo; a finished round is reopened.
 const LABEL_ACTIVATES = new Set(["backlog", "blocked"]);
+// paperclip#285: statuses a deleted GitHub issue cancels (no work running or in review).
+const CANCEL_ON_DELETE = new Set(["backlog", "todo", "blocked"]);
 // agents-brain-community#571: the last of the six delivery tags. A closed
 // issue that carries it is delivered, so its task is done.
 const PRODUCTION_LABEL = "agent:devops:production";
+// agents-brain-community#595 (temporary, until the owner orders back to Sundays):
+// a card in a release column routed by a project_column rule is human
+// authorization to publish now. It is exempt from admission, and dispatch,
+// re-route and reopen treat it as work for the rule's agent.
+const DEPLOY_COLUMNS = new Set(["deploy", "deploy hlg"]);
+/** A queued Deploy wake that has not started yet counts as in flight for this long. */
+const DEPLOY_WAKE_GRACE_MS = 5 * 60_000;
+/** Statuses a release hold parks in backlog (agents-brain-community#538). */
+const RELEASE_HOLD_PARKS = new Set(["todo", "in_progress", "blocked"]);
 
 function reviewerIds(issue: Issue): string[] {
   return (issue.executionPolicy?.stages ?? [])
@@ -81,6 +92,8 @@ export class SyncEngine {
   // Links inside an updateLinked pass, and those already woken in it (#131).
   private passLinks = new Set<string>();
   private wokenInPass = new Set<string>();
+  /** #595: agents that had a Deploy card routed in this pass; one batch wake each, after the pass. */
+  private deployPending = new Set<string>();
 
   private constructor(private readonly deps: EngineDeps) {
     this.instanceId = connectorInstanceId(deps.companyId, deps.config);
@@ -478,6 +491,7 @@ export class SyncEngine {
       this.deps.ctx.logger.info("admission deferred", { companyId: this.deps.companyId, deferred: Object.fromEntries([...this.deferred].map(([r, k]) => [r, k])) });
     }
     await this.catchUpStatus(seen);
+    await this.flushDeployBatches();
     await this.dispatchQueued();
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
@@ -641,7 +655,8 @@ export class SyncEngine {
     if (link) return this.updateLinked(link, task, force);
     // Only a status that opens a task creates one, or a label rule (#131).
     if (!fromCandidates || !this.isCandidate(task)) return "skipped";
-    if (task.state.category !== "active" && !(await this.labelOpens(task))) return "skipped";
+    if (task.state.category !== "active" && !(await this.labelOpens(task))
+      && !this.isDeployRoute(task, resolveRoute(task, this.deps.config, await this.agentList()))) return "skipped";
     if (this.deps.config.syncMode === "observer") return "skipped";
     // #268: a task without UI is classified on admission. Admission and routing
     // see the not-applicable label right away, so the task queues for its real
@@ -703,12 +718,26 @@ export class SyncEngine {
    * its own task in parallel (#280). A deferred task stays in GitHub and is
    * tried again on the next poll; running work is never cancelled.
    */
+  /** agents-brain-community#595: an open card in Deploy / Deploy HLG that a project_column rule routes. */
+  private isDeployRoute(task: ExternalTask, route: RoutingDecision): boolean {
+    return route.ruleKind === "project_column" && !!route.agentId && task.state.category !== "terminal"
+      && DEPLOY_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? ""));
+  }
+
+  /** The link sits in a release column the rule routes (stored state, for dispatch). */
+  private linkInDeploy(link: TaskLink): boolean {
+    return link.routing.ruleKind === "project_column" && link.baseSnapshot.stateCategory !== "terminal"
+      && DEPLOY_COLUMNS.has(normalizeName(link.baseSnapshot.stateName ?? ""));
+  }
+
   private async admissionDeferral(task: ExternalTask): Promise<"exclusive_agent_busy" | "agent_queue_full" | "earlier_stage_busy" | null> {
     const { maxOpenPerAgent, exclusiveAgent, stages, stageGate } = this.deps.config.admission;
     if (!maxOpenPerAgent && !exclusiveAgent && stages.length === 0) return null;
     const agents = await this.agentList();
     const route = resolveRoute(task, this.deps.config, agents);
     if (!route.agentId) return null;
+    // #595: the human authorized this publication; no limit, stage gate or exclusive agent holds it.
+    if (this.isDeployRoute(task, route)) return null;
     const companyId = this.deps.companyId;
     const stage = stages.length > 0 ? this.stageRank(route.agentId, agents) : Number.POSITIVE_INFINITY;
     if (stageGate === "pipeline" && Number.isFinite(stage)) {
@@ -751,6 +780,21 @@ export class SyncEngine {
    * work only it is woken. Human columns (Backlog/Blocked/In Review) are
    * never dispatched.
    */
+  /**
+   * What the dispatch wake would tell the agent (#275): the GitHub revision
+   * (updated_at and column), column name, imported comment count, the routing
+   * fingerprint (sorted labels, project status) and the assignee.
+   */
+  private dispatchFingerprint(link: TaskLink, issue: Issue): string {
+    return JSON.stringify([
+      link.lastExternalRevision ?? null,
+      link.baseSnapshot.stateName ?? null,
+      link.importedCommentIds.length,
+      link.routing.fingerprint,
+      issue.assigneeAgentId ?? null,
+    ]);
+  }
+
   private async dispatchQueued(): Promise<void> {
     if (!this.deps.config.admission.dispatchOnPoll || this.deps.config.runMode !== "symphony_compatible") return;
     const agents = await this.agentList();
@@ -758,28 +802,62 @@ export class SyncEngine {
     const gate = exclusiveAgent ? findAgentByName(agents, exclusiveAgent) : null;
     const exclusiveBusy = gate && !this.agentDown(gate) && (await this.liveOpen(gate.id, 1)).length > 0;
     const ordered = [...agents].sort((a, b) => this.stageRank(a.id, agents) - this.stageRank(b.id, agents) || a.name.localeCompare(b.name));
+    const pipeline = this.deps.config.admission.stageGate === "pipeline";
     for (const agent of ordered) {
-      if (this.agentDown(agent) || agent.status === "running") continue;
-      if (exclusiveBusy && gate && agent.id !== gate.id) continue;
-      const open = await this.liveOpen(agent.id, 10);
-      if (open.some((i) => i.status === "in_progress")) continue;
+      // Pipeline: an agent in the stage list that is running, holds in_progress
+      // work or has a queue holds every later stage; one wake per poll.
+      const gated = pipeline && Number.isFinite(this.stageRank(agent.id, agents));
+      if (this.agentDown(agent)) continue;
+      if (agent.status === "running") {
+        if (gated) return;
+        continue;
+      }
+      const open = await this.liveOpen(agent.id, 100);
+      // #595: tasks in Deploy / Deploy HLG go first and are dispatched even
+      // while the agent holds another task, or the exclusive agent works.
+      const deployIds = new Set<string>();
+      for (const i of open) {
+        if (i.status !== "todo") continue;
+        const l = await this.links.getByIssue(i.id);
+        if (l && this.linkInDeploy(l)) deployIds.add(i.id);
+      }
+      if (exclusiveBusy && gate && agent.id !== gate.id && deployIds.size === 0) continue;
+      if (open.some((i) => i.status === "in_progress") && deployIds.size === 0) {
+        if (gated) return;
+        continue;
+      }
       const todo = open
         .filter((i) => i.status === "todo")
-        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+        .sort((a, b) => Number(deployIds.has(b.id)) - Number(deployIds.has(a.id)) || String(a.createdAt).localeCompare(String(b.createdAt)));
+      // #595: every Deploy card of this agent is published together, so the
+      // batch gets one wake (its oldest card) and the other cards none.
+      if (deployIds.size > 0 && (await this.wakeDeployBatch(agent)) === "queued") {
+        if (gated) return;
+        continue;
+      }
       for (const next of todo) {
+        if (deployIds.has(next.id)) continue;
         // Direct lookup per task: listing every link is paginated by the host
         // and silently dropped older queues from dispatch (#280).
         const link = await this.links.getByIssue(next.id);
         if (!link) continue;
         if (["backlog", "blocked", "in review"].includes(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
+        // Nothing changed on GitHub (or in the assignment) since the last
+        // dispatch wake: the agent would only run empty (#275).
+        const fingerprint = this.dispatchFingerprint(link, next);
+        if (link.lastDispatchFingerprint === fingerprint) continue;
         this.deps.ctx.logger.info("github dispatch wake", { companyId: this.deps.companyId, agent: agent.name, externalKey: link.externalKey, issue: next.identifier ?? next.id });
         const queued = await this.wake(link, next, `github_dispatch_poll:${new Date(next.updatedAt).toISOString()}`);
+        if (queued) link.lastDispatchFingerprint = fingerprint;
         await this.links.save(link);
         // The host can refuse to queue a wake without an error (runId null:
         // e.g. a task held by execution reconciliation). That task must not
         // poison the agent queue forever: try the next todo task (#280).
         if (queued) break;
         this.deps.ctx.logger.info("github dispatch wake not queued; trying next task", { companyId: this.deps.companyId, agent: agent.name, externalKey: link.externalKey, issue: next.identifier ?? next.id });
+      }
+      if (gated) {
+        if (todo.length > 0) return;
       }
     }
   }
@@ -794,7 +872,9 @@ export class SyncEngine {
     if (raw.node_id) this.projectCache.delete(raw.node_id);
     await this.loadProjectStates([entry]);
     this.stageWaiting = Number.POSITIVE_INFINITY;
-    return this.applyEntry(entry, true, true);
+    const outcome = await this.applyEntry(entry, true, true);
+    await this.flushDeployBatches();
+    return outcome;
   }
 
   private async findExistingIssue(task: ExternalTask): Promise<Issue | null> {
@@ -805,6 +885,7 @@ export class SyncEngine {
   private initialStatus(task: ExternalTask, route?: RoutingDecision): Issue["status"] {
     if (this.deps.config.runMode !== "symphony_compatible") return "backlog";
     if (task.state.category === "active") return "todo";
+    if (route && this.isDeployRoute(task, route)) return "todo";
     // #131: a label route activates the imported task like an open column.
     return this.deps.config.labelsWake && route && LABEL_ROUTES.has(route.ruleKind) && task.state.category !== "terminal" ? "todo" : "backlog";
   }
@@ -1007,7 +1088,9 @@ export class SyncEngine {
       recordError(this.health, { ...errorOf(error), message: `backlink ${task.externalKey}: ${errorOf(error).message}`, at: now });
     }
     transitionLink(link, "healthy", "first_sync_ok", now);
-    if (task.state.category === "active" || (this.deps.config.labelsWake && LABEL_ROUTES.has(route.ruleKind))) await this.wake(link, issue, "github_issue_imported");
+    if (this.isDeployRoute(task, route)) link.deployRouted = normalizeName(task.envelope.projectColumn ?? "");
+    if (this.isDeployRoute(task, route)) this.deployPending.add(route.agentId!);
+    else if (task.state.category === "active" || (this.deps.config.labelsWake && LABEL_ROUTES.has(route.ruleKind))) await this.wake(link, issue, "github_issue_imported");
     await this.links.save(link);
     await this.deps.ctx.activity.log({
       companyId: this.deps.companyId,
@@ -1107,6 +1190,7 @@ export class SyncEngine {
     }
     if (!observer) issue = await this.syncRouting(link, issue, task);
     if (!observer) issue = await this.syncState(link, issue, task, fresh);
+    if (!observer) issue = await this.syncDeploy(link, issue, task);
     if (!observer) issue = await resumeFromHuman(this.ownership, link, issue, task);
     const reopened = this.reopenedLinks.delete(link.id);
     if (!observer && !reopened) issue = await this.reactToComments(link, issue, task, fresh);
@@ -1194,6 +1278,9 @@ export class SyncEngine {
     // delivery tags, not a hand-off. They never reassign, reopen or wake.
     if (task.state.category === "terminal") return issue;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
+    // Handled before the fingerprint check so tasks already looping when this
+    // shipped (labels unchanged since the repository fallback) are parked too.
+    if (route.ruleKind === "release_hold") return this.applyReleaseHold(link, issue, route);
     if (!route.agentId) return issue;
     // #236: the fingerprint covers labels/column/assignee only, so it does not
     // change when a deploy or a code fix alters the decision for an issue that
@@ -1207,6 +1294,13 @@ export class SyncEngine {
     // walked back by the next sync. While the issue is in progress the
     // hand-off comment below fires on the fingerprint-changing event.
     const sameDecision = route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind;
+    // agents-brain-community#510: a label hand-off held back because the task
+    // was in progress stays pending (link.routing.agentId still names the old
+    // decision) and is applied on the first sync that finds no active run,
+    // even though the fingerprint no longer changes.
+    if (route.fingerprint === link.routing.fingerprint && this.pendingLabelHandoff(link, issue, route) && !this.hasActiveRun(issue)) {
+      return this.applyLabelRoute(link, issue, task, route);
+    }
     const stageOverRepository = route.ruleKind === "agent_label" && link.routing.ruleKind === "repository";
     if (route.fingerprint === link.routing.fingerprint && (sameDecision || !stageOverRepository || issue.status === "in_progress")) return issue;
     link.routing.fingerprint = route.fingerprint;
@@ -1234,9 +1328,22 @@ export class SyncEngine {
     const activate = symphony && LABEL_ROUTES.has(route.ruleKind);
     const target = (await this.agentList()).find((a) => a.id === agentId);
     const name = target?.name ?? agentId;
+    // agents-brain-community#510: only a running agent keeps its task. With no
+    // active run the old owner is merely re-woken by continuation and, by
+    // governance, never touches the assignee, so the plugin hands off itself
+    // (to todo, below). With a run active the hand-off stays pending until the
+    // run ends (see syncRouting).
+    const agentOwned = Boolean(issue.assigneeAgentId) && !issue.assigneeUserId;
+    const handOffInProgress = issue.status === "in_progress" && issue.assigneeAgentId !== agentId && agentOwned;
     if (issue.status === "in_progress" && issue.assigneeAgentId !== agentId && route.ruleKind !== "delivery_gates") {
-      await this.comment(issue.id, `GitHub routing (${route.ruleKind}) now points to ${name}. The current owner should hand off this issue.`);
-      return issue;
+      if (!agentOwned) {
+        await this.comment(issue.id, `GitHub routing (${route.ruleKind}) now points to ${name}. The current owner should hand off this issue.`);
+        return issue;
+      }
+      if (this.hasActiveRun(issue)) {
+        await this.comment(issue.id, `GitHub routing (${route.ruleKind}) now points to ${name}. The hand-off happens automatically when the current run ends.`);
+        return issue;
+      }
     }
     // #276: delivery_gates means every validator already accepted, so the
     // previous owner is done even if the task still says in_progress (the
@@ -1250,6 +1357,12 @@ export class SyncEngine {
       await this.comment(issue.id, route.ruleKind === "delivery_gates"
         ? `GitHub ${link.externalKey}: every delivery gate is accepted, so this routes to ${name} for homologation now. Working/Ready + gates complete is the trigger: compose one frozen RC with the eligible tasks, promote staging until it equals the RC tip, validate, move the inventoried tasks to In Review in GitHub, and only then remove agent:devops. Deploy is production after human homologation; never block this for being in Working.`
         : `GitHub ${link.externalKey} labels (${route.ruleKind}) route this issue to ${name}.`);
+    }
+    // #510: the previous owner's in_progress is not the new owner's; the new
+    // agent starts from todo like any routed task.
+    if (handOffInProgress && !this.hasActiveRun(issue)) {
+      updated = await this.updateIssue(updated.id, { status: "todo" });
+      link.baseSnapshot.paperclipStatus = "todo";
     }
     if (!activate) {
       await this.wake(link, updated, "github_label_routed");
@@ -1266,6 +1379,50 @@ export class SyncEngine {
     return updated;
   }
 
+  private hasActiveRun(issue: Issue): boolean {
+    return Boolean(issue.executionRunId || issue.checkoutRunId);
+  }
+
+  /**
+   * #510: a label route that was not applied because the task was in progress
+   * with another agent. Only an agent-owned task qualifies (a person's task is
+   * never taken), and a Paperclip-side reassignment after the route was applied
+   * is not pending (link.routing.agentId already equals the route, #92).
+   */
+  private pendingLabelHandoff(link: TaskLink, issue: Issue, route: RoutingDecision): boolean {
+    return this.deps.config.labelsWake
+      && LABEL_ROUTES.has(route.ruleKind)
+      && issue.status === "in_progress"
+      && Boolean(issue.assigneeAgentId)
+      && !issue.assigneeUserId
+      && issue.assigneeAgentId !== route.agentId
+      && link.routing.agentId !== route.agentId;
+  }
+
+  /**
+   * agents-brain-community#538: an issue waiting in a frozen RC has no work
+   * for any agent. Park the task once (backlog, owned by DevOps when it is not
+   * checked out) and wake nobody, so no owner loops on continuation wakes. A
+   * new stage label later re-activates it through applyLabelRoute.
+   */
+  private async applyReleaseHold(link: TaskLink, issue: Issue, route: RoutingDecision): Promise<Issue> {
+    if (link.routing.ruleKind === "release_hold") return issue;
+    for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
+    link.routing = { ruleKind: "release_hold", agentId: route.agentId ?? link.routing.agentId, fingerprint: route.fingerprint };
+    const patch: Parameters<PluginContext["issues"]["update"]>[1] = {};
+    if (RELEASE_HOLD_PARKS.has(issue.status)) patch.status = "backlog";
+    const checkedOut = Boolean(issue.checkoutRunId || issue.executionRunId);
+    if (route.agentId && issue.assigneeAgentId !== route.agentId && !checkedOut) {
+      patch.assigneeAgentId = route.agentId;
+      patch.reviewerAgentId = await this.reviewerFor(route.agentId);
+    }
+    if (Object.keys(patch).length === 0) return issue;
+    const updated = await this.updateIssue(issue.id, patch);
+    if (patch.status) link.baseSnapshot.paperclipStatus = "backlog";
+    await this.comment(issue.id, `GitHub ${link.externalKey} is in a frozen RC (rc/* label, every delivery gate accepted, no stage label): this is homologation, not new work, so no agent is woken and the task waits in backlog. It resumes when a stage label (agent:<role>) is applied, a gate is reopened or the issue is closed after production.`);
+    return updated;
+  }
+
   private async applyAssignment(link: TaskLink, issue: Issue, route: RoutingDecision): Promise<Issue> {
     if (!route.agentId || issue.assigneeAgentId === route.agentId) {
       link.routing = { ...link.routing, ruleKind: route.ruleKind, agentId: route.agentId ?? link.routing.agentId };
@@ -1278,6 +1435,105 @@ export class SyncEngine {
     }
     link.routing = { ruleKind: route.ruleKind, agentId: route.agentId, fingerprint: link.routing.fingerprint };
     return this.updateIssue(issue.id, { assigneeAgentId: route.agentId });
+  }
+
+  /** Deploy cards routed to the agent that are still to be published (open, todo or in progress). */
+  private async deployBatchOf(agentId: string): Promise<Array<{ issue: Issue; link: TaskLink }>> {
+    const members: Array<{ issue: Issue; link: TaskLink }> = [];
+    for (const issue of await this.liveOpen(agentId, 100)) {
+      const link = await this.links.getByIssue(issue.id);
+      if (link && link.routing.agentId === agentId && this.linkInDeploy(link)) members.push({ issue, link });
+    }
+    return members.sort((a, b) => String(a.issue.createdAt).localeCompare(String(b.issue.createdAt)) || String(a.issue.identifier ?? a.issue.id).localeCompare(String(b.issue.identifier ?? b.issue.id)));
+  }
+
+  /**
+   * #595: the owner wants ONE publication of everything in Deploy / Deploy HLG.
+   * The agent is woken once per batch, on the oldest card, and the wake reason
+   * and a comment on that card list every card of the batch. No wake while the
+   * agent runs or a Deploy wake is still queued/running, nor while the set of
+   * cards is the one already woken (health.deployBatches, per agent).
+   */
+  private async wakeDeployBatch(agent: RoutableAgent): Promise<"queued" | "skipped"> {
+    if (this.deps.config.runMode !== "symphony_compatible" || this.agentDown(agent)) return "skipped";
+    const members = await this.deployBatchOf(agent.id);
+    const fingerprint = JSON.stringify(members.map((m) => m.issue.id).sort());
+    const batches = (this.health.deployBatches ??= {});
+    const prior = batches[agent.id];
+    if (members.length === 0) {
+      if (prior && prior.fingerprint !== fingerprint) batches[agent.id] = { ...prior, fingerprint, issueIds: [] };
+      return "skipped";
+    }
+    if (prior?.fingerprint === fingerprint) return "skipped";
+    if (agent.status === "running") return "skipped";
+    if (members.some((m) => m.issue.status === "in_progress" && (m.issue.executionRunId || m.issue.checkoutRunId))) return "skipped";
+    const now = this.deps.now().getTime();
+    if (prior?.leadIssueId && now - new Date(prior.wokenAt).getTime() < DEPLOY_WAKE_GRACE_MS && members.some((m) => m.issue.id === prior.leadIssueId && m.issue.status === "todo")) return "skipped";
+    const lead = members[0]!;
+    const labelOf = (m: { issue: Issue; link: TaskLink }) => `${issueLabel(m.issue)} (${m.link.externalKey ?? `${m.link.repository}#${m.link.number}`})`;
+    const list = members.map(labelOf);
+    const queued = await this.wake(lead.link, lead.issue, `github_deploy_column:${list.join(", ")}`);
+    await this.links.save(lead.link);
+    if (!queued) return "skipped";
+    batches[agent.id] = { fingerprint, leadIssueId: lead.issue.id, issueIds: members.map((m) => m.issue.id), wokenAt: new Date(now).toISOString() };
+    this.deps.ctx.logger.info("github deploy batch wake", { companyId: this.deps.companyId, agent: agent.name, lead: lead.issue.identifier ?? lead.issue.id, cards: list.length });
+    await this.comment(lead.issue.id, `Deploy batch: publish ONE version with all ${list.length} card(s) in Deploy / Deploy HLG routed to ${agent.name} (this issue leads the batch; the others are not woken separately):\n${list.map((l) => `- ${l}`).join("\n")}`);
+    return "queued";
+  }
+
+  private async flushDeployBatches(): Promise<void> {
+    if (this.deployPending.size === 0) return;
+    const ids = [...this.deployPending];
+    this.deployPending.clear();
+    const agents = await this.agentList();
+    for (const id of ids) {
+      const agent = agents.find((a) => a.id === id);
+      if (agent) await this.wakeDeployBatch(agent);
+    }
+  }
+
+  /**
+   * agents-brain-community#595 (temporary): a card in Deploy / Deploy HLG is the
+   * owner's order to publish now. Once per stay in the column (link.deployRouted,
+   * cleared when the card leaves it, so DevOps finishing the task while the card
+   * is still there does not loop), the issue goes to the rule's agent and is
+   * reopened to todo whatever it was (done, cancelled, in review, backlog,
+   * blocked, assigned elsewhere), and the agent is woken unless it is running
+   * (dispatch wakes it when it is idle). An issue in progress with a live run
+   * under another agent is left alone and tried again once the run ends.
+   */
+  private async syncDeploy(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
+    const column = normalizeName(task.envelope.projectColumn ?? "");
+    const agents = await this.agentList();
+    const route = resolveRoute(task, this.deps.config, agents);
+    if (!this.isDeployRoute(task, route)) {
+      if (link.deployRouted && !DEPLOY_COLUMNS.has(column)) link.deployRouted = null;
+      return issue;
+    }
+    if (link.deployRouted === column) return issue;
+    if (this.deps.config.runMode !== "symphony_compatible") return issue;
+    const agentId = route.agentId!;
+    if (issue.status === "in_progress" && (issue.executionRunId || issue.checkoutRunId) && issue.assigneeAgentId !== agentId) return issue;
+    const target = agents.find((a) => a.id === agentId);
+    const name = target?.name ?? agentId;
+    const patch: Parameters<PluginContext["issues"]["update"]>[1] = {};
+    if (issue.assigneeAgentId !== agentId) {
+      patch.assigneeAgentId = agentId;
+      patch.reviewerAgentId = await this.reviewerFor(agentId);
+    }
+    const wasStatus = issue.status;
+    if (wasStatus !== "todo" && wasStatus !== "in_progress") patch.status = "todo";
+    link.routing = { ruleKind: route.ruleKind, agentId, fingerprint: route.fingerprint };
+    link.deployRouted = column;
+    let updated = issue;
+    if (Object.keys(patch).length > 0) {
+      await this.comment(issue.id, `GitHub ${this.keyOf(link, task)} is in "${task.envelope.projectColumn}": the owner ordered publication now, so this issue goes to ${name}${patch.status ? ` and is reopened (was ${wasStatus})` : ""}.`);
+      updated = await this.updateIssue(issue.id, patch);
+      if (patch.status) link.baseSnapshot.paperclipStatus = "todo";
+    }
+    // One wake for the whole batch, after the pass (flushDeployBatches).
+    this.deployPending.add(agentId);
+    return updated;
   }
 
   /**
@@ -1344,10 +1600,19 @@ export class SyncEngine {
    * waits for the run to end; the next pass settles it. Reopening the GitHub
    * issue reopens the task, so the close is reversible. Returns null when the
    * issue is open, the task is already closed, or the close is not finished
-   * (that stays a closure conflict for an operator).
+   * (that stays a closure conflict for an operator). A Blocked task follows
+   * the same gate (paperclip#285): closed as completed without the production
+   * tag keeps the closure conflict, so a merged `Closes #N` never skips the
+   * QA/Security/DevOps gates.
    */
   private async settleClosedIssue(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue | null> {
-    if (task.state.category !== "terminal" || CLOSED.has(issue.status)) return null;
+    if (task.state.category !== "terminal") return null;
+    if (CLOSED.has(issue.status)) {
+      // paperclip#285: backfill. A closure conflict whose task was already
+      // closed (by an operator, the agent, or an older pass) is settled.
+      this.settleConflicts(link, "closure", issue.status);
+      return null;
+    }
     if (issue.executionRunId || issue.checkoutRunId) return null;
     const notPlanned = task.envelope.stateReason === "not_planned";
     const delivered = !notPlanned && task.labels.some((l) => normalizeName(l) === PRODUCTION_LABEL);
@@ -1357,15 +1622,29 @@ export class SyncEngine {
     await this.comment(issue.id, `GitHub ${this.keyOf(link, task)} is ${why}, so this issue is now ${status}. Reopening the GitHub issue reopens it.`);
     const updated = await this.updateIssue(issue.id, { status });
     link.baseSnapshot.paperclipStatus = status;
-    const now = this.nowIso();
+    this.settleConflicts(link, "closure", status);
+    return updated;
+  }
+
+  /**
+   * Resolves the open conflicts of one kind as `settled_<status>` once the
+   * task reached that closed status; the link turns healthy (`<kind>_settled`)
+   * when no other conflict is open. Single settle path for closure (#571,
+   * paperclip#285) and deletion (paperclip#285). Returns whether any settled.
+   */
+  private settleConflicts(link: TaskLink, kind: "closure" | "deletion", status: string): boolean {
+    let settled = false;
     for (const c of link.conflicts) {
-      if (c.status === "open" && c.kind === "closure") {
+      if (c.status === "open" && c.kind === kind) {
         c.status = "resolved";
         c.resolution = `settled_${status}`;
+        settled = true;
       }
     }
-    if (link.status === "conflict" && !link.conflicts.some((c) => c.status === "open")) transitionLink(link, "healthy", "closure_settled", now);
-    return updated;
+    if (settled && link.status === "conflict" && !link.conflicts.some((c) => c.status === "open")) {
+      transitionLink(link, "healthy", `${kind}_settled`, this.nowIso());
+    }
+    return settled;
   }
 
   /** todo, and the delivery agent when the task still holds a default route. */
@@ -1440,7 +1719,30 @@ export class SyncEngine {
     transitionLink(link, "conflict", `conflict:${kind}`, this.nowIso(), `${kind}${field ? `:${field}` : ""} conflict`);
   }
 
+  /**
+   * The GitHub issue answers 404/410. Transfers and renames are already
+   * followed by the client (#266), so this is a deleted issue or one the
+   * connector can no longer see. paperclip#285: when the repository itself is
+   * still readable the issue is gone, and a task that is not being worked on
+   * (backlog, todo, blocked) and not owned by a person is cancelled. Otherwise,
+   * or when the repository is not readable (lost access must not cancel tasks
+   * in bulk), the deletion conflict stays. A task already closed settles it.
+   */
   private async markDeleted(link: TaskLink): Promise<void> {
+    const issue = await this.issue(link.issueId);
+    if (issue && CLOSED.has(issue.status)) {
+      if (this.settleConflicts(link, "deletion", issue.status)) await this.links.save(link);
+      return;
+    }
+    const cancellable = issue && !issue.assigneeUserId && CANCEL_ON_DELETE.has(issue.status);
+    if (issue && cancellable && (await this.deps.client.repositoryReadable(link.repository))) {
+      await this.comment(issue.id, `GitHub issue ${link.externalKey} was deleted or is no longer visible, and its repository is still readable. No work was in progress, so the issue was cancelled.`);
+      await this.updateIssue(issue.id, { status: "cancelled" });
+      link.baseSnapshot.paperclipStatus = "cancelled";
+      this.settleConflicts(link, "deletion", "cancelled");
+      await this.links.save(link);
+      return;
+    }
     if (link.conflicts.some((c) => c.status === "open" && c.kind === "deletion")) return;
     this.openConflict(link, "deletion", null, link.externalKey, null, null);
     link.statusDetail = "external issue deleted, transferred, or no longer visible";

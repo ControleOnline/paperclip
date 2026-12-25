@@ -32,6 +32,11 @@ export const mcpOauthGrants = pgTable("mcp_oauth_grants", {
   purpose: text("purpose").$type<"personal" | "agent">().notNull().default("personal"),
   agentId: uuid("agent_id").references(() => agents.id, { onDelete: "cascade" }),
   scopes: jsonb("scopes").$type<string[]>().notNull(),
+  // `single`: authority is exactly `company_id`. `memberships` (personal grants
+  // only): authority is every company the user is an active member of, resolved
+  // live on each call; `company_id` is then only the home company used for
+  // connection lifecycle records. Unknown values are treated as `single`.
+  companyScope: text("company_scope").$type<"single" | "memberships">().notNull().default("single"),
   revokedAt: timestamp("revoked_at", { withTimezone: true }),
 
 

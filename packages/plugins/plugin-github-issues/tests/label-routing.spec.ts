@@ -86,16 +86,69 @@ describe("label routing wakes agents (#131)", () => {
     expect(wakesOf(env, issue.id)).toHaveLength(1);
   });
 
-  it("does not take an issue in progress from its agent", async () => {
+  it("keeps an issue in progress with its agent while a run is active, and hands off when the run ends (#510)", async () => {
+    const env = await createEnv(symphony);
+    env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "dev"] });
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.updateIssue(issue.id, { status: "in_progress", executionRunId: "run-1" });
+    env.fake.touch(1, { labels: ["paperclip", "qa"] });
+    await env.sync();
+    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-dev");
+    expect((await env.comments(issue.id)).some((c) => c.body.includes("automatically when the current run ends"))).toBe(true);
+
+    // The run ends; nothing changes on GitHub. The pending hand-off still applies.
+    env.wake.mockClear();
+    await env.updateIssue(issue.id, { executionRunId: null });
+    await env.sync();
+    const after = (await env.issues())[0]!;
+    expect(after.assigneeAgentId).toBe("agent-qa");
+    expect(after.status).toBe("todo");
+    expect(wakesOf(env, issue.id)).toHaveLength(1);
+  });
+
+  it("hands an in-progress issue with no active run to the label's agent at once (#510)", async () => {
     const env = await createEnv(symphony);
     env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "dev"] });
     await env.sync();
     const issue = (await env.issues())[0]!;
     await env.updateIssue(issue.id, { status: "in_progress" });
+    env.wake.mockClear();
     env.fake.touch(1, { labels: ["paperclip", "qa"] });
     await env.sync();
-    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-dev");
-    expect((await env.comments(issue.id)).some((c) => c.body.includes("should hand off"))).toBe(true);
+    const after = (await env.issues())[0]!;
+    expect(after.assigneeAgentId).toBe("agent-qa");
+    expect(after.status).toBe("todo");
+    expect(wakesOf(env, issue.id)).toHaveLength(1);
+    expect((await env.comments(issue.id)).some((c) => c.body.includes("should hand off"))).toBe(false);
+  });
+
+  it("never takes an in-progress issue from a person (#510)", async () => {
+    const env = await createEnv(symphony);
+    env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "dev"] });
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.updateIssue(issue.id, { status: "in_progress", assigneeAgentId: null, assigneeUserId: "user-1" });
+    env.fake.touch(1, { labels: ["paperclip", "qa"] });
+    await env.sync();
+    await env.sync();
+    const after = (await env.issues())[0]!;
+    expect(after.assigneeUserId).toBe("user-1");
+    expect(after.assigneeAgentId).toBeNull();
+    expect(after.status).toBe("in_progress");
+  });
+
+  it("does not walk back a Paperclip-side reassignment once the hand-off was applied (#92, #510)", async () => {
+    const env = await createEnv(symphony);
+    env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "qa"] });
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.updateIssue(issue.id, { status: "in_progress", assigneeAgentId: "agent-dev" });
+    await env.sync();
+    await env.sync();
+    const after = (await env.issues())[0]!;
+    expect(after.assigneeAgentId).toBe("agent-dev");
+    expect(after.status).toBe("in_progress");
   });
 
   it("keeps the old behavior when labels do not wake agents", async () => {

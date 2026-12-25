@@ -929,11 +929,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     resolvedWorkspace.cwd = cwd;
     await controllerLease.assertOwned();
   }
-  const {
-    executionWorkspace,
-    reusedExecutionWorkspace,
-    policy: resolvedWorkspaceReusePolicy,
-  } = pluginPrepared ? { executionWorkspace: { ...executionWorkspaceBase,
+  const provisionedExecutionWorkspace = pluginPrepared ? { executionWorkspace: { ...executionWorkspaceBase,
     providerBinding: readWorkspaceProviderBinding(pluginPrepared.metadata)!,
     strategy: pluginPrepared.strategyType as "git_worktree" | "project_primary",
     cwd: `/workspaces/${pluginPrepared.id}`, branchName: pluginPrepared.branchName, worktreePath: null,
@@ -1044,6 +1040,34 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         }),
     },
   ));
+  const {
+    executionWorkspace,
+    reusedExecutionWorkspace,
+    policy: resolvedWorkspaceReusePolicy,
+  } = provisionedExecutionWorkspace;
+  const staleInheritedWorkspace = "staleInheritedWorkspace" in provisionedExecutionWorkspace
+    ? provisionedExecutionWorkspace.staleInheritedWorkspace ?? null
+    : null;
+  if (staleInheritedWorkspace) {
+    // ControleOnline/paperclip#182: the run continues in a fresh workspace and
+    // the issue is rebound to it below. Archive a stale row that still claims
+    // to be active so no later reader trusts a directory that is gone.
+    logger.warn({ runId: run.id, issueId, ...staleInheritedWorkspace },
+      "Inherited execution workspace is gone; realized a fresh workspace instead");
+    const stale = staleInheritedWorkspace.executionWorkspaceId
+      ? reusableExistingExecutionWorkspace?.id === staleInheritedWorkspace.executionWorkspaceId
+        ? reusableExistingExecutionWorkspace
+        : existingExecutionWorkspace?.id === staleInheritedWorkspace.executionWorkspaceId ? existingExecutionWorkspace : null
+      : null;
+    if (stale && stale.status === "active" && staleInheritedWorkspace.reason === "inherited_workspace_missing_on_disk") {
+      await executionWorkspacesSvc.update(stale.id, {
+        status: "archived",
+        closedAt: new Date(),
+        cleanupReason: "workspace_missing_on_disk: directory removed outside the workspace lifecycle (paperclip#182)",
+      }).catch(error => logger.warn({ runId: run.id, executionWorkspaceId: stale.id,
+        error: error instanceof Error ? error.message : String(error) }, "Could not archive stale execution workspace"));
+    }
+  }
   if (!remoteAuthority && input.task.freshWorkspace?.mode === "fresh_isolated_workspace" && issueId) {
     const recoveredFiles = providerFresh ? providerFresh.recoverySnapshots.map(snapshot => ({
       operationId: snapshot.operationId, sourceRunId: snapshot.sourceRunId,

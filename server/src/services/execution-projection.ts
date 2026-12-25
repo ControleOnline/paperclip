@@ -23,6 +23,8 @@ import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
+import { findPausingAgentRun } from "./heartbeat/run-slot-admission.js";
+import { pausesOtherAgentsSql } from "./heartbeat/timer-policy.js";
 import { isAcknowledgedLegacyUserStop, runStopPresentationJson } from "./run-cancellation.js";
 const MAX_PREDECESSOR_CLEANUP_CHECKS = 16;
 const ANOTHER_ROUTINE_TASK = "another task in this routine";
@@ -211,6 +213,18 @@ export async function executionProjectionsForRuns(
   const agentQueueByRun = queuedRuns.some(run => !run.startedAt)
     ? await read(() => agentQueueLinesForRuns(db, companyId, queuedRuns.filter(run => !run.startedAt), now))
     : new Map<string, NonNullable<ExecutionProjection["agentQueue"]>>();
+  // While an agent that pauses the others runs, every other agent's
+  // never-started run is held on it (run-slot admission); name that run.
+  const pausedByAgent = new Map<string, NonNullable<ExecutionProjection["pausedBy"]>>();
+  if (setupAgentIds.length) {
+    const pausing = await read(() => findPausingAgentRun(db, companyId));
+    if (pausing) {
+      const pausingAgents = new Set((await read(async () => db.select({ id: agents.id }).from(agents)
+        .where(and(eq(agents.companyId, companyId), inArray(agents.id, setupAgentIds), sql`${pausesOtherAgentsSql()}`))))
+        .map(row => row.id));
+      for (const agentId of setupAgentIds) if (!pausingAgents.has(agentId)) pausedByAgent.set(agentId, pausing);
+    }
+  }
   const issueIdOf = (run: Run) => run.nativeIssueId ?? text(run.contextSnapshot?.issueId);
   const queuedIssueIds = [...new Set(queuedRuns.map(issueIdOf).filter((id): id is string => !!id))];
   // A routine runs one execution at a time (issues_open_routine_execution_uq):
@@ -314,6 +328,7 @@ export async function executionProjectionsForRuns(
         currentResponseWait(run),
         agentQueueByRun.get(run.id),
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
+        run.status === "queued" && !run.startedAt ? pausedByAgent.get(run.agentId) : undefined,
       ),
     );
   }
@@ -344,6 +359,8 @@ export function projectExecution(
   agentQueue?: ExecutionProjection["agentQueue"],
   /** The open task of the same routine that holds the routine's one execution. */
   routineHolder?: string,
+  /** The running run of an agent that pauses the others, holding this never-started run. */
+  pausedBy?: ExecutionProjection["pausedBy"],
 ): ExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId);
@@ -596,6 +613,15 @@ export function projectExecution(
     projection.cause = "previous_run_settling";
     projection.nextAction = "The previous run on this task is still releasing its runner. This turn starts automatically when it settles.";
     return set("queued", "Waiting for previous run to stop");
+  }
+  // Checked before the routine and the agent's limit: admission refuses every
+  // other agent while the pausing run is running, whatever else is free.
+  if (run.status === "queued" && !run.startedAt && pausedBy) {
+    projection.cause = "held_by_pausing_agent_run";
+    projection.pausedBy = pausedBy;
+    const who = pausedBy.agentName || "Another agent";
+    projection.nextAction = `${who} is running with the other agents paused (incident response). This task starts automatically when its run ends.`;
+    return set("queued", `Paused while ${who} runs`);
   }
   // Checked before the agent's limit: a free slot would not start this run.
   if (run.status === "queued" && !run.startedAt && routineHolder) {

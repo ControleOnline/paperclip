@@ -98,6 +98,7 @@ import {
   minimumClaudeCliVersionForModel,
 } from "./cli-capabilities.js";
 import { prepareCompatibleClaudeCommand } from "./sandbox-cli-version.js";
+import { prepareLocalHostCommandGuard } from "./host-command-guard.js";
 import { resolveClaudeDesiredSkillNames } from "./skills.js";
 import { isBedrockModelId } from "./models.js";
 import { prepareClaudePromptBundle } from "./prompt-cache.js";
@@ -493,6 +494,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   } = runtimeConfig;
   Object.assign(env, claudeSandboxPermissionEnv({ dangerouslySkipPermissions, targetIsSandbox: executionTargetIsSandbox }));
   if (ctx.observability) applyObservabilityEnvironment(env, ctx.observability);
+  if (!executionTargetIsRemote) {
+    // Local runs share the orchestrator host: refuse installs, builds,
+    // typecheck, lint and test suites in Bash tool calls (validation runs in CI).
+    await prepareLocalHostCommandGuard({ env, onLog });
+  }
   let loggedEnv = buildInvocationEnvForLogs(env, {
     runtimeEnv: initialLoggedEnv,
     includeRuntimeKeys: ["HOME", "CLAUDE_CONFIG_DIR"],

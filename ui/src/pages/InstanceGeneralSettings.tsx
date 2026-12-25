@@ -82,11 +82,14 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   }
 
   const censorUsernameInLogs = generalQuery.data?.censorUsernameInLogs === true;
+  // Absent = on: the guard is the default on the shared orchestrator host.
+  const hostCommandGuard = generalQuery.data?.hostCommandGuard !== false;
   const feedbackDataSharingPreference = generalQuery.data?.feedbackDataSharingPreference ?? "prompt";
   const backupRetention: BackupRetentionPolicy = generalQuery.data?.backupRetention ?? DEFAULT_BACKUP_RETENTION;
   const hiddenSettings = new Set(healthQuery.data?.hiddenSettings ?? []);
   const showDeploymentStatus = !hiddenSettings.has("instance.general.deploymentStatus");
   const showCensorUsernameInLogs = !hiddenSettings.has("instance.general.censorUsernameInLogs");
+  const showHostCommandGuard = !hiddenSettings.has("instance.general.hostCommandGuard");
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
   const showAutoUpdate = !hiddenSettings.has("instance.general.autoUpdate");
@@ -177,6 +180,27 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
             onCheckedChange={() => updateGeneralMutation.mutate({ censorUsernameInLogs: !censorUsernameInLogs })}
             disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
             aria-label="Toggle username log censoring"
+          />
+        </div>
+      </section>
+      )}
+
+      {showHostCommandGuard && (
+      <section>
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1.5">
+            <h2 className="text-sm font-semibold">Block builds and tests in local agent sessions</h2>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              Refuse dependency installs, builds, typecheck, lint and test suites in shell commands that local agents
+              run on this host, and point them to CI instead. This is on by default. Turn it off only on hosts sized
+              for builds. Remote and sandbox runs are not affected.
+            </p>
+          </div>
+          <ToggleSwitch
+            checked={hostCommandGuard}
+            onCheckedChange={() => updateGeneralMutation.mutate({ hostCommandGuard: !hostCommandGuard })}
+            disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
+            aria-label="Toggle the host command guard"
           />
         </div>
       </section>
