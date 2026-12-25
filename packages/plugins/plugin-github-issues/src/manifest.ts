@@ -257,6 +257,7 @@ const manifest: PaperclipPluginManifestV1 = {
         "x-paperclip-section": "import",
         properties: {
           maxOpenPerAgent: { type: "integer", minimum: 1, title: "Open tasks per agent", description: "Most open (todo + in progress) imported tasks per agent. Empty = no limit." },
+          maxWorking: { type: "integer", minimum: 1, title: "Simultaneous tasks", description: "Most live imported tasks across all agents. Deploy and the exclusive agent bypass it. Empty = no global limit." },
           priority: { type: "array", items: { type: "string" }, title: "Priority", description: "Labels or title words, highest first, e.g. agent:sysadmin, critical, governanca." },
           exclusiveAgent: { type: "string", title: "Exclusive agent", description: "While this agent (name or ID) has a task in progress, no other agent receives a new task." },
           stages: { type: "array", items: { type: "string" }, title: "Stages", description: "Agents (names or IDs), highest priority first, e.g. SysAdmin, CTO, DevOps, Security, QA, Developer, Design/UX." },
