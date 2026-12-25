@@ -63,6 +63,19 @@ describe("lean admission", () => {
     expect((await env.issues()).some((i) => i.title.includes("Developer task"))).toBe(true);
   });
 
+  it("caps live tasks globally with maxWorking while stages run in parallel", async () => {
+    const env = await createEnv({ ...BOARD, admission: { maxOpenPerAgent: 1, maxWorking: 1, stages: ["QA", "Developer"], stageGate: "priority" } });
+    await ready(env, 1, "Developer task");
+    await ready(env, 2, "QA task", ["paperclip", "agent:qa"]);
+    await env.sync();
+    expect(await env.issues()).toHaveLength(1);
+
+    const [first] = await env.issues();
+    await env.updateIssue(first!.id, { status: "done" });
+    await env.sync();
+    expect(await env.issues()).toHaveLength(2);
+  });
+
   it("changes nothing without admission settings", async () => {
     const env = await createEnv(BOARD);
     await ready(env, 1, "First");
