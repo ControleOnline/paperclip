@@ -97,6 +97,43 @@ describe("dispatch on poll (#280)", () => {
   });
 });
 
+describe("dispatch respects maxWorking (#203)", () => {
+  it("does not create a new Working entry above the cap, but drains Working", async () => {
+    const env = await createEnv({
+      runMode: "symphony_compatible", project: { number: 7, columns: COLUMNS }, openStatuses: ["Ready"], routing,
+      wakeDebounceSeconds: 0,
+      admission: { stages: ["QA", "Developer"], stageGate: "priority", maxOpenPerAgent: 5, maxWorking: 1, dispatchOnPoll: true },
+    });
+    env.fake.projectOptions = OPTIONS;
+    await ready(env, 1, "Waiting for QA", ["paperclip", "agent:qa"]);
+    await env.sync();
+    const qa = (await env.issues()).find((i) => i.title.includes("Waiting for QA"))!;
+    // Parked on a future monitor: does not occupy the cap, Developer admits.
+    await env.updateIssue(qa.id, { monitorNextCheckAt: new Date(Date.now() + 86_400_000) });
+    await ready(env, 2, "New feature");
+    await env.sync();
+    const dev = (await env.issues()).find((i) => i.title.includes("New feature"))!;
+    expect(dev).toBeTruthy();
+    // Monitor due again: two live tasks, cap is 1. Dispatch must not hand-on
+    // the Ready Developer task into Working above the cap.
+    await env.updateIssue(qa.id, { monitorNextCheckAt: new Date(Date.now() - 1000) });
+    env.wake.mockClear();
+    env.fake.addComment(2, "alice", "please look again");
+    await env.sync();
+    const held = env.wake.mock.calls.filter((c) => (c[2] as { reason: string }).reason.startsWith("github_dispatch_poll:"));
+    expect(held).toHaveLength(0);
+    // Already in Working, the same task may wake so the column drains.
+    env.fake.setColumn(2, "Working");
+    env.fake.addComment(2, "alice", "still waiting");
+    env.wake.mockClear();
+    await env.sync();
+    const drained = env.wake.mock.calls
+      .filter((c) => (c[2] as { reason: string }).reason.startsWith("github_dispatch_poll:"))
+      .map((c) => c[0]);
+    expect(drained).toContain(dev.id);
+  });
+});
+
 describe("dispatch skips unchanged tasks (#275)", () => {
   const dispatchCalls = (env: Awaited<ReturnType<typeof createEnv>>) =>
     env.wake.mock.calls.filter((c) => (c[2] as { reason: string }).reason.startsWith("github_dispatch_poll:"));

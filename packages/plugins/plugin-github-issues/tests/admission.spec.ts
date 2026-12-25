@@ -76,6 +76,30 @@ describe("lean admission", () => {
     expect(await env.issues()).toHaveLength(2);
   });
 
+  it("counts an in_progress task between gates toward maxWorking (#203)", async () => {
+    const env = await createEnv({ ...BOARD, admission: { maxOpenPerAgent: 1, maxWorking: 1, stageGate: "priority" } });
+    await ready(env, 1, "Developer task");
+    await env.sync();
+    const [first] = await env.issues();
+    // Working between gates: in_progress with no live run still occupies the
+    // Working column until In Review, so it counts toward the global cap.
+    await env.updateIssue(first!.id, { status: "in_progress" });
+    await ready(env, 2, "QA task", ["paperclip", "agent:qa"]);
+    await env.sync();
+    expect(await env.issues()).toHaveLength(1);
+  });
+
+  it("a todo parked on a future monitor does not occupy maxWorking (#203)", async () => {
+    const env = await createEnv({ ...BOARD, admission: { maxOpenPerAgent: 1, maxWorking: 1, stageGate: "priority" } });
+    await ready(env, 1, "Developer task");
+    await env.sync();
+    const [first] = await env.issues();
+    await env.updateIssue(first!.id, { monitorNextCheckAt: new Date(Date.now() + 86_400_000) });
+    await ready(env, 2, "QA task", ["paperclip", "agent:qa"]);
+    await env.sync();
+    expect(await env.issues()).toHaveLength(2);
+  });
+
   it("changes nothing without admission settings", async () => {
     const env = await createEnv(BOARD);
     await ready(env, 1, "First");
