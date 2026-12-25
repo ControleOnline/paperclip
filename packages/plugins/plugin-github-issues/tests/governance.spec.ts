@@ -16,7 +16,7 @@ const BOARD = {
     { name: "Done", semantics: "done", movedBy: ["cto"] },
   ],
   repositories: "owner",
-  admission: { maxOpenPerAgent: 1, priority: ["p0", "critico"], exclusiveAgent: "SysAdmin" },
+  admission: { maxOpenPerAgent: 1, maxWorking: 5, priority: ["p0", "critico"], exclusiveAgent: "SysAdmin", stageGate: "priority", dispatchOnPoll: true },
 };
 
 const PANEL = {
@@ -35,7 +35,7 @@ describe("governance board (#45)", () => {
     expect(values.reopenStatuses).toEqual(["deploy"]);
     expect(values.humanWorkStatuses).toEqual(["working"]);
     expect(values.repositories).toEqual([]);
-    expect(values.admission).toEqual({ maxOpenPerAgent: 1, priority: ["p0", "critico"], exclusiveAgent: "SysAdmin", stages: [], stageGate: "pipeline", dispatchOnPoll: false });
+    expect(values.admission).toEqual({ maxOpenPerAgent: 1, maxWorking: 5, priority: ["p0", "critico"], exclusiveAgent: "SysAdmin", stages: [], stageGate: "priority", dispatchOnPoll: true });
     expect(parseBoard({ columns: [{ name: "Ready", semantics: "todo" }] }).board).toBeNull();
   });
 
