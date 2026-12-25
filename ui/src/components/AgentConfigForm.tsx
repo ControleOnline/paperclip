@@ -2336,6 +2336,16 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 )}
                 onChange={(v) => mark("heartbeat", "outsideInstanceRunLimit", v)}
               />
+              <ToggleField
+                label="Pause other agents while running"
+                hint={help.pausesOtherAgents}
+                checked={eff(
+                  "heartbeat",
+                  "pausesOtherAgents",
+                  heartbeat.pausesOtherAgents === true,
+                )}
+                onChange={(v) => mark("heartbeat", "pausesOtherAgents", v)}
+              />
               <div className="rounded-md border border-border/70 px-3 py-2">
                 <ToggleField
                   label="Continue after max-turn stop"
