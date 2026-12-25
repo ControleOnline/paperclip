@@ -5,7 +5,8 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { AgentRunSlotsFull, assertAgentRunSlotFree } from "../services/heartbeat/run-slot-admission.js";
+import { eq } from "drizzle-orm";
+import { AgentRunSlotsFull, HeldByPausingAgentRun, assertAgentRunSlotFree } from "../services/heartbeat/run-slot-admission.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -64,6 +65,7 @@ describeEmbeddedPostgres("instance run limit with agents outside it", () => {
       developer: await agent("Developer", {}),
       reviewer: await agent("QA", {}),
       responder: await agent("SysAdmin", { outsideInstanceRunLimit: true }),
+      incident: await agent("Incident", { outsideInstanceRunLimit: true, pausesOtherAgents: true }),
       run,
     };
   }
@@ -89,5 +91,40 @@ describeEmbeddedPostgres("instance run limit with agents outside it", () => {
     const { responder, run } = await seed();
     await run(responder, "running");
     await expect(assertAgentRunSlotFree(db, await run(responder, "queued"))).rejects.toBeInstanceOf(AgentRunSlotsFull);
+  });
+
+  it("holds every other agent of the company while an agent that pauses the others runs", async () => {
+    process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
+    const { developer, responder, incident, run } = await seed();
+    const pausing = await run(incident, "running");
+    await expect(assertAgentRunSlotFree(db, await run(developer, "queued")))
+      .rejects.toMatchObject({ name: "HeldByPausingAgentRun", pausingRunId: pausing.id, pausingAgentId: incident });
+    // Agents outside the instance limit wait as well.
+    await expect(assertAgentRunSlotFree(db, await run(responder, "queued"))).rejects.toBeInstanceOf(HeldByPausingAgentRun);
+  });
+
+  it("lets the others start again once the pausing run ends", async () => {
+    process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
+    const { developer, incident, run } = await seed();
+    const pausing = await run(incident, "running");
+    const queued = await run(developer, "queued");
+    await expect(assertAgentRunSlotFree(db, queued)).rejects.toBeInstanceOf(HeldByPausingAgentRun);
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, pausing.id));
+    await expect(assertAgentRunSlotFree(db, queued)).resolves.toBeUndefined();
+  });
+
+  it("starts the pausing agent at once while a common run fills the instance", async () => {
+    process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
+    const { developer, incident, run } = await seed();
+    await run(developer, "running");
+    await expect(assertAgentRunSlotFree(db, await run(incident, "queued"))).resolves.toBeUndefined();
+  });
+
+  it("does not hold agents of another company", async () => {
+    process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "2";
+    const first = await seed();
+    const second = await seed();
+    await first.run(first.incident, "running");
+    await expect(assertAgentRunSlotFree(db, await second.run(second.developer, "queued"))).resolves.toBeUndefined();
   });
 });
