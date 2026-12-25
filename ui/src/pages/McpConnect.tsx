@@ -6,7 +6,7 @@ import type { McpConnection, McpConnectionRequest, McpDotPairingPreview } from "
 import { deriveInitials, Identity } from "@/components/Identity";
 import { assistantConnectionDisplayName } from "./apps/connection-owner";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
   AlertDialog,
@@ -44,6 +44,14 @@ function ClientOrigin({ origin }: { origin: string }) {
   return <div className="flex items-center gap-2 text-sm text-muted-foreground">
     {favicon && !failed ? <img src={favicon} alt="" className="size-4 shrink-0 object-contain" referrerPolicy="no-referrer" crossOrigin="anonymous" onError={() => setFailed(true)} /> : <Globe className="size-4 shrink-0" aria-hidden="true" />}
     <bdi className="min-w-0 break-all">{origin}</bdi>
+  </div>;
+}
+
+// The shared QueryErrorState renders English copy; these screens show translated text (#167).
+function TranslatedErrorState({ message, retryLabel, onRetry, retrying }: { message: string; retryLabel: string; onRetry: () => void; retrying: boolean }) {
+  return <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-destructive">
+    <span>{message}</span>
+    <Button type="button" variant="outline" size="sm" className="max-sm:min-h-11" disabled={retrying} onClick={onRetry}>{retryLabel}</Button>
   </div>;
 }
 
@@ -108,7 +116,7 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
   }, [checkedIds, data, defaultKey]);
   const effectiveCheckedIds = checkedIds ?? defaultCheckedIds;
   const clientName = data?.clientName.trim();
-  const assistantName = clientName && !/^(assistant|mcp client)$/i.test(clientName) ? clientName : "your assistant";
+  const assistantName = clientName && !/^(assistant|mcp client)$/i.test(clientName) ? clientName : t("mcpConnect.defaultAssistant");
   const clientOrigin = data?.clientOrigin || data?.redirectOrigin;
   const company = data?.companies.find((item) => item.id === selectedCompanyId);
   const personal = Boolean(data && !data.agentConnection);
@@ -142,14 +150,14 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
     <Card className="block space-y-4 p-6">
       <div className="flex items-center gap-3">
         <Paperclip className="size-8 shrink-0 text-foreground" role="img" aria-label="Paperclip" />
-        <h1 className="min-w-0 break-words text-xl font-semibold">Connect <bdi>{assistantName}</bdi> to Paperclip</h1>
+        <h1 className="min-w-0 break-words text-xl font-semibold">{t("mcpConnect.titleBefore")}<bdi>{assistantName}</bdi>{t("mcpConnect.titleAfter")}</h1>
       </div>
       {clientOrigin && <ClientOrigin key={clientOrigin} origin={clientOrigin} />}
       {!device && data?.redirectOrigin && data.redirectOrigin !== clientOrigin && <ClientOrigin key={data.redirectOrigin} origin={data.redirectOrigin} />}
-      {device && <p className="text-sm">Confirm this matches the code shown by your assistant: <strong className={cn("font-mono", ANALYTICS_NO_CAPTURE_CLASS)}>{id.toUpperCase()}</strong></p>}
-      {(requestView.kind === "loading" || requestView.kind === "reconnecting") && <p role="status" className="text-sm text-muted-foreground">Loading connection request…</p>}
-      {requestView.kind === "error" && <QueryErrorState error={requestView.error} action="load this connection request" onRetry={requestView.retry} retrying={requestView.isFetching} />}
-      {requestView.kind === "error" && <p className="text-sm text-muted-foreground">Start a new connection from your assistant.</p>}
+      {device && <p className="text-sm">{t("mcpConnect.confirmDeviceCode")} <strong className={cn("font-mono", ANALYTICS_NO_CAPTURE_CLASS)}>{id.toUpperCase()}</strong></p>}
+      {(requestView.kind === "loading" || requestView.kind === "reconnecting") && <p role="status" className="text-sm text-muted-foreground">{t("mcpConnect.loading")}</p>}
+      {requestView.kind === "error" && <TranslatedErrorState message={t("mcpConnect.loadError")} retryLabel={t("mcpConnect.retry")} onRetry={requestView.retry} retrying={requestView.isFetching} />}
+      {requestView.kind === "error" && <p className="text-sm text-muted-foreground">{t("mcpConnect.startNew")}</p>}
       {device && requestView.kind === "error" && <Button variant="outline" onClick={onEditCode}>Enter a different code</Button>}
       {data?.agentConnection && !device && <form className="space-y-3" onSubmit={event => { event.preventDefault(); pairDot.mutate(); }}>
         <p className="text-sm">Enter the one-use code from Paperclip’s agent setup to review this connection’s access. Keep the code out of Bot chat. Access is granted only when you approve the named agent below.</p>
@@ -169,14 +177,14 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
         <div className="flex justify-end"><Button type="submit" disabled={!pairingPreview || !PAIRING_CODE_PATTERN.test(trimmedPairingCode) || pairDot.isPending}>{pairDot.isPending ? "Connecting…" : "Allow agent connection"}</Button></div>
       </form>}
       {data && <>
-        {data.requiresSignIn ? <Button asChild><Link to={`/auth?next=${encodeURIComponent(returnPath)}`}>Sign in / Create account</Link></Button> : personal ? <>
+        {data.requiresSignIn ? <Button asChild><Link to={`/auth?next=${encodeURIComponent(returnPath)}`}>{t("mcpConnect.signIn")}</Link></Button> : personal ? <>
           <fieldset className="space-y-2" disabled={consent.isPending}>
             <legend className="text-sm font-medium">{t("mcpConnect.organizations")}</legend>
             <div className="mb-2 flex items-center justify-between gap-3">
               <span className="text-xs text-muted-foreground" data-testid="mcp-selected-count">{data.companies.length > 0 ? t("mcpConnect.selectedCount", { selected: checkedCount, total: data.companies.length }) : null}</span>
               <div className="flex items-center gap-2">
                 {!data.requestedCompanyId && data.companies.length > 1 && <Button type="button" variant="link" size="sm" className="h-auto p-0" disabled={checkedCount === data.companies.length || consent.isPending} onClick={() => setCheckedIds(data.companies.map((item) => item.id))}>{t("mcpConnect.selectAll")}</Button>}
-                <Button type="button" variant="ghost" size="icon-xs" aria-label={t("mcpConnect.help")} aria-expanded={helpOpen} aria-controls="mcp-connect-help" onClick={() => setHelpOpen((open) => !open)}><HelpCircle aria-hidden="true" /></Button>
+                <Button type="button" variant="ghost" size="icon-xs" className="max-sm:min-h-11 max-sm:min-w-11" aria-label={t("mcpConnect.help")} aria-expanded={helpOpen} aria-controls="mcp-connect-help" onClick={() => setHelpOpen((open) => !open)}><HelpCircle aria-hidden="true" /></Button>
               </div>
             </div>
             {helpOpen && <p id="mcp-connect-help" className="text-sm text-muted-foreground">{t("mcpConnect.helpText")}</p>}
@@ -244,6 +252,8 @@ export function AssistantConnectionsPage() {
   const active = connections.data?.filter(connection => !connection.revokedAt);
   // The organization removal awaiting confirmation.
   const [pendingRemoval, setPendingRemoval] = useState<{ connectionId: string; companyId: string; companyName: string; last: boolean } | null>(null);
+  // Revoking is the rare destructive action: it always asks first.
+  const [pendingRevoke, setPendingRevoke] = useState<{ connectionId: string; name: string } | null>(null);
   const revoke = useMutation({ mutationFn: (id: string) => api.delete(`/mcp/connections/${id}`), onSuccess: (_, id) => {
     client.setQueryData<McpConnection[]>(["mcp-connections"], rows => rows?.filter(row => row.id !== id));
     return client.invalidateQueries({ queryKey: ["mcp-connections"] });
@@ -262,9 +272,9 @@ export function AssistantConnectionsPage() {
     <h1 className="text-xl font-semibold">{t("assistantConnections.title")}</h1>
     <p className="text-sm text-muted-foreground">{t("assistantConnections.description")}</p>
     {(connectionsView.kind === "loading" || connectionsView.kind === "reconnecting") && <p role="status" className="text-sm text-muted-foreground">{t("assistantConnections.loading")}</p>}
-    {connectionsView.kind === "error" && <QueryErrorState error={connectionsView.error} action="load assistant connections" onRetry={connectionsView.retry} retrying={connectionsView.isFetching} />}
-    {revoke.error && <p role="alert" className="text-sm text-destructive">{describeError(revoke.error, { action: "revoke the connection" }).body}</p>}
-    {removeCompany.error && <p role="alert" className="text-sm text-destructive">{describeError(removeCompany.error, { action: "remove the organization" }).body}</p>}
+    {connectionsView.kind === "error" && <TranslatedErrorState message={t("assistantConnections.loadError")} retryLabel={t("assistantConnections.retry")} onRetry={connectionsView.retry} retrying={connectionsView.isFetching} />}
+    {revoke.error && <p role="alert" className="text-sm text-destructive">{t("assistantConnections.revokeError")}</p>}
+    {removeCompany.error && <p role="alert" className="text-sm text-destructive">{t("assistantConnections.removeError")}</p>}
     {active?.length === 0 && <p className="text-sm">{t("assistantConnections.empty")}</p>}
     {active?.map((connection) => {
       // Older servers do not report the list; fall back to the connection's one organization.
@@ -276,7 +286,7 @@ export function AssistantConnectionsPage() {
           <ul className="space-y-1" aria-label={t("assistantConnections.organizations")}>
             {authorized.map(item => <li key={item.id} className="flex items-center justify-between gap-3 text-sm">
               <span className="min-w-0 break-words">{item.name}</span>
-              <Button variant="outline" size="sm" disabled={removeCompany.isPending || revoke.isPending}
+              <Button variant="outline" size="sm" className="max-sm:min-h-11" disabled={removeCompany.isPending || revoke.isPending}
                 aria-label={t("assistantConnections.removeLabel", { company: item.name })}
                 onClick={() => setPendingRemoval({ connectionId: connection.id, companyId: item.id, companyName: item.name, last: authorized.length === 1 })}>{t("assistantConnections.remove")}</Button>
             </li>)}
@@ -285,7 +295,8 @@ export function AssistantConnectionsPage() {
         {connection.agent && <p className="text-sm">{t("assistantConnections.worksAs")} <Link className="underline" to={`/${connection.companyPrefix ?? connection.companyId}/agents/${connection.agent.id}/runtime`}>{connection.agent.name}</Link>{connection.user ? ` · ${t("assistantConnections.authorizedBy", { name: connection.user.name })}` : ""}</p>}
         <p className="text-sm">{connection.scopes.includes("paperclip:agent") ? t("assistantConnections.agentConnection") : connection.scopes.includes("paperclip:write") ? t("assistantConnections.readWrite") : t("assistantConnections.readOnly")}</p>
         {connection.scopes.includes("paperclip:configure") && <p className="text-sm">{t("assistantConnections.configure")}</p>}
-        <Button variant="outline" disabled={revoke.isPending} onClick={() => revoke.mutate(connection.id)}>{t("assistantConnections.revoke")}</Button>
+        <Button variant="outline" className="text-destructive hover:text-destructive max-sm:min-h-11" disabled={revoke.isPending || removeCompany.isPending}
+          onClick={() => setPendingRevoke({ connectionId: connection.id, name: assistantConnectionDisplayName(connection) })}>{t("assistantConnections.revoke")}</Button>
       </Card>;
     })}
     <AlertDialog open={pendingRemoval !== null} onOpenChange={open => { if (!open) setPendingRemoval(null); }}>
@@ -300,8 +311,22 @@ export function AssistantConnectionsPage() {
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>{t("assistantConnections.cancel")}</AlertDialogCancel>
-          <AlertDialogAction onClick={() => { if (pendingRemoval) removeCompany.mutate({ connectionId: pendingRemoval.connectionId, companyId: pendingRemoval.companyId }); setPendingRemoval(null); }}>
+          <AlertDialogAction className={buttonVariants({ variant: "destructive" })} onClick={() => { if (pendingRemoval) removeCompany.mutate({ connectionId: pendingRemoval.connectionId, companyId: pendingRemoval.companyId }); setPendingRemoval(null); }}>
             {pendingRemoval?.last ? t("assistantConnections.removeLastConfirm") : t("assistantConnections.removeConfirm")}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+    <AlertDialog open={pendingRevoke !== null} onOpenChange={open => { if (!open) setPendingRevoke(null); }}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t("assistantConnections.revokeTitle")}</AlertDialogTitle>
+          <AlertDialogDescription>{t("assistantConnections.revokeDescription", { name: pendingRevoke?.name ?? "" })}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t("assistantConnections.cancel")}</AlertDialogCancel>
+          <AlertDialogAction className={buttonVariants({ variant: "destructive" })} onClick={() => { if (pendingRevoke) revoke.mutate(pendingRevoke.connectionId); setPendingRevoke(null); }}>
+            {t("assistantConnections.revokeConfirm")}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

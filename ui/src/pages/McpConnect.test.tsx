@@ -566,8 +566,38 @@ it("removes one authorized organization after confirmation and warns before revo
     // The last organization warns that removing it revokes the connection.
     flushSync(() => removeButton("Design Partners")!.click());
     await vi.waitFor(() => expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("Removing it revokes the whole connection"));
+    expect(dialogButton("Remove and revoke")!.className).toContain("bg-destructive");
     flushSync(() => dialogButton("Remove and revoke")!.click());
     await vi.waitFor(() => expect(api.delete).toHaveBeenCalledWith("/mcp/connections/connection-one/companies/company-two"));
     await vi.waitFor(() => expect(container.textContent).toContain("No assistant connections."));
+  } finally { flushSync(() => root.unmount()); container.remove(); client.clear(); }
+});
+
+it("asks before revoking a connection and styles the confirmation as destructive", async () => {
+  route.connections = [{ id: "connection-two", companyId: "company-one", clientName: "Claude", companyName: "Acme Research", companyPrefix: "ACM",
+    user: { name: "Dotta", image: null }, scopes: ["paperclip:read"], createdAt: new Date(0).toISOString(), revokedAt: null,
+    companies: [{ id: "company-one", name: "Acme Research", issuePrefix: "ACM" }] }];
+  vi.mocked(api.delete).mockImplementation(async () => { route.connections = []; return undefined as never; });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  flushSync(() => root.render(<QueryClientProvider client={client}><AssistantConnectionsPage /></QueryClientProvider>));
+  const revokeButton = () => Array.from(container.querySelectorAll("button")).find(item => item.textContent === "Revoke connection") as HTMLButtonElement | undefined;
+  const dialogButton = (text: string) => Array.from(document.querySelectorAll('[role="alertdialog"] button')).find(item => item.textContent === text) as HTMLButtonElement | undefined;
+  try {
+    await vi.waitFor(() => expect(revokeButton()).toBeDefined());
+    expect(revokeButton()!.className).toContain("text-destructive");
+    flushSync(() => revokeButton()!.click());
+    await vi.waitFor(() => expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("Revoke connection?"));
+    // Cancelling keeps the connection.
+    flushSync(() => dialogButton("Cancel")!.click());
+    await vi.waitFor(() => expect(document.querySelector('[role="alertdialog"]')).toBeNull());
+    expect(api.delete).not.toHaveBeenCalled();
+    flushSync(() => revokeButton()!.click());
+    await vi.waitFor(() => expect(dialogButton("Revoke connection")).toBeDefined());
+    expect(dialogButton("Revoke connection")!.className).toContain("bg-destructive");
+    flushSync(() => dialogButton("Revoke connection")!.click());
+    await vi.waitFor(() => expect(api.delete).toHaveBeenCalledWith("/mcp/connections/connection-two"));
   } finally { flushSync(() => root.unmount()); container.remove(); client.clear(); }
 });

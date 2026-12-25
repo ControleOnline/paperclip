@@ -43,7 +43,16 @@
     "connecting": "Connecting…",
     "cancel": "Cancel",
     "dotIntro": "Connect Dot as a Paperclip agent. Pair it with an agent after connecting; assigned work uses that agent’s permissions.",
-    "connectDot": "Connect Dot agent"
+    "connectDot": "Connect Dot agent",
+    "defaultAssistant": "your assistant",
+    "titleBefore": "Connect ",
+    "titleAfter": " to Paperclip",
+    "confirmDeviceCode": "Confirm this matches the code shown by your assistant:",
+    "loading": "Loading connection request…",
+    "loadError": "Couldn't load this connection request.",
+    "retry": "Try again",
+    "startNew": "Start a new connection from your assistant.",
+    "signIn": "Sign in / Create account"
   },
   "assistantConnections": {
     "title": "Assistant connections",
@@ -67,6 +76,13 @@
     "configure": "Configure agents, projects and skills",
     "revoke": "Revoke connection",
     "back": "Back to Paperclip",
-    "setupHint": "Check {{company}} and any other organization you want to share, review access, then confirm the connection."
+    "setupHint": "Check {{company}} and any other organization you want to share, review access, then confirm the connection.",
+    "loadError": "Couldn't load assistant connections.",
+    "retry": "Try again",
+    "revokeError": "Couldn't revoke the connection. Try again.",
+    "removeError": "Couldn't remove the organization. Try again.",
+    "revokeTitle": "Revoke connection?",
+    "revokeDescription": "{{name}} will lose access to every organization in this connection, and its next tool calls will fail. Work already delegated continues under your organization's normal controls. To use it again, reconnect from the assistant.",
+    "revokeConfirm": "Revoke connection"
   }
 }

@@ -43,7 +43,16 @@
     "connecting": "A ligar…",
     "cancel": "Cancelar",
     "dotIntro": "Ligue o Dot como um agente do Paperclip. Depois de ligar, associe-o a um agente; o trabalho atribuído usa as permissões desse agente.",
-    "connectDot": "Ligar agente Dot"
+    "connectDot": "Ligar agente Dot",
+    "defaultAssistant": "o seu assistente",
+    "titleBefore": "Ligar ",
+    "titleAfter": " ao Paperclip",
+    "confirmDeviceCode": "Confirme que este é o código apresentado pelo seu assistente:",
+    "loading": "A carregar o pedido de ligação…",
+    "loadError": "Não foi possível carregar este pedido de ligação.",
+    "retry": "Tentar novamente",
+    "startNew": "Inicie uma nova ligação a partir do seu assistente.",
+    "signIn": "Iniciar sessão / Criar conta"
   },
   "assistantConnections": {
     "title": "Ligações de assistentes",
@@ -67,6 +76,13 @@
     "configure": "Configurar agentes, projetos e skills",
     "revoke": "Revogar ligação",
     "back": "Voltar ao Paperclip",
-    "setupHint": "Marque {{company}} e as outras organizações que quiser partilhar, reveja o acesso e confirme a ligação."
+    "setupHint": "Marque {{company}} e as outras organizações que quiser partilhar, reveja o acesso e confirme a ligação.",
+    "loadError": "Não foi possível carregar as ligações de assistentes.",
+    "retry": "Tentar novamente",
+    "revokeError": "Não foi possível revogar a ligação. Tente novamente.",
+    "removeError": "Não foi possível remover a organização. Tente novamente.",
+    "revokeTitle": "Revogar ligação?",
+    "revokeDescription": "{{name}} perde o acesso a todas as organizações desta ligação, e as próximas chamadas de ferramentas vão falhar. O trabalho já delegado continua sob os controlos normais da sua organização. Para voltar a usar, ligue-o novamente a partir do assistente.",
+    "revokeConfirm": "Revogar ligação"
   }
 }
