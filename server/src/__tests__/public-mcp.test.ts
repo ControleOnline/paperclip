@@ -659,7 +659,7 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     await execute(removedThenLeft.tokens.access_token, "paperclip_list_agents", { companyId: b.id });
     await expect(execute(removedThenLeft.tokens.access_token, "paperclip_list_agents", { companyId: a.id })).rejects.toThrow("Company does not match");
     // A refresh is not tied to the first company either.
-    expect((await oauth.token({ grant_type: "refresh_token", client_id: f.client.client_id, refresh_token: removedThenLeft.tokens.refresh_token })).access_token).toBeTruthy();
+    expect((await oauth.token({ grant_type: "refresh_token", client_id: f.client.client_id, resource: config.resource, refresh_token: removedThenLeft.tokens.refresh_token })).access_token).toBeTruthy();
     await db.update(companyMemberships).set({ status: "active" }).where(eq(companyMemberships.id, f.membership.id));
 
     // Without removing anything: archiving the first company leaves B available.
