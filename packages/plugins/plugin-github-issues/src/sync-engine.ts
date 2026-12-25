@@ -1428,11 +1428,20 @@ export class SyncEngine {
    * with another agent. Only an agent-owned task qualifies (a person's task is
    * never taken), and a Paperclip-side reassignment after the route was applied
    * is not pending (link.routing.agentId already equals the route, #92).
+   *
+   * paperclip#203 (#285): the old owner's run can end with the task back in
+   * todo (parked on a monitor, released) before the next sync. The fingerprint
+   * was already consumed by the held-back event, so without this the label's
+   * agent never gets the task. A todo task is pending only while its assignee
+   * is still the old routed owner: any other Paperclip-side reassignment made
+   * since is kept.
    */
   private pendingLabelHandoff(link: TaskLink, issue: Issue, route: RoutingDecision): boolean {
+    const heldStatus = issue.status === "in_progress"
+      || (issue.status === "todo" && issue.assigneeAgentId === link.routing.agentId);
     return this.deps.config.labelsWake
       && LABEL_ROUTES.has(route.ruleKind)
-      && issue.status === "in_progress"
+      && heldStatus
       && Boolean(issue.assigneeAgentId)
       && !issue.assigneeUserId
       && issue.assigneeAgentId !== route.agentId
