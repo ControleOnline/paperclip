@@ -1193,7 +1193,12 @@ export class SyncEngine {
     // and the column, so an issue whose revision is the one last synced has
     // nothing new: skip it instead of refetching comments and rewriting the
     // link on every poll (#225).
-    if (!force && link.status === "healthy" && task.revision !== null && link.lastExternalRevision === task.revision) return "unchanged";
+    // paperclip#203 (#285, CON-1500): a label hand-off held back while a run
+    // was active changes nothing on GitHub when the run ends, so the revision
+    // stays equal. Such a link is not skipped: the full pass lets syncRouting
+    // apply the pending hand-off instead of waiting hours for the reconcile.
+    if (!force && link.status === "healthy" && task.revision !== null && link.lastExternalRevision === task.revision
+      && !(await this.labelHandoffOutstanding(link, task))) return "unchanged";
     this.passLinks.add(link.id);
     try {
       return await this.updateLinkedPass(link, task);
@@ -1349,6 +1354,15 @@ export class SyncEngine {
     if (route.fingerprint === link.routing.fingerprint && this.pendingLabelHandoff(link, issue, route) && !this.hasActiveRun(issue)) {
       return this.applyLabelRoute(link, issue, task, route);
     }
+    // CON-1500: the label's agent already holds the task (handed off in
+    // Paperclip). Record the decision as applied so the link is skipped as
+    // unchanged again instead of a full pass on every poll.
+    if (route.fingerprint === link.routing.fingerprint && LABEL_ROUTES.has(route.ruleKind)
+      && issue.assigneeAgentId === route.agentId && link.routing.agentId !== route.agentId
+      && link.routing.ruleKind !== "comment_command") {
+      link.routing = { ruleKind: route.ruleKind, agentId: route.agentId, fingerprint: link.routing.fingerprint };
+      return issue;
+    }
     const stageOverRepository = route.ruleKind === "agent_label" && link.routing.ruleKind === "repository";
     if (route.fingerprint === link.routing.fingerprint && (sameDecision || !stageOverRepository || issue.status === "in_progress")) return issue;
     link.routing.fingerprint = route.fingerprint;
@@ -1427,6 +1441,20 @@ export class SyncEngine {
     return updated;
   }
 
+  /**
+   * paperclip#203 (CON-1500): the label route points at another agent than the
+   * standing decision, in an operational column, and that decision is not an
+   * owner's comment command. Read from GitHub data only (no Paperclip call),
+   * so it is cheap to check for every unchanged link on each poll.
+   */
+  private async labelHandoffOutstanding(link: TaskLink, task: ExternalTask): Promise<boolean> {
+    if (!this.deps.config.labelsWake || task.state.category === "terminal") return false;
+    if (link.routing.ruleKind === "comment_command") return false;
+    if (NOT_WORKING_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? ""))) return false;
+    const route = resolveRoute(task, this.deps.config, await this.agentList());
+    return LABEL_ROUTES.has(route.ruleKind) && Boolean(route.agentId) && route.agentId !== link.routing.agentId;
+  }
+
   private hasActiveRun(issue: Issue): boolean {
     return Boolean(issue.executionRunId || issue.checkoutRunId);
   }
@@ -1441,16 +1469,20 @@ export class SyncEngine {
    * todo (parked on a monitor, released) before the next sync. The fingerprint
    * was already consumed by the held-back event, so without this the label's
    * agent never gets the task. A todo task is pending only while its assignee
-   * is still the old routed owner and that standing decision is itself a
-   * label route (a held hand-off leaves it untouched). A comment command (#92)
-   * or any other Paperclip-side reassignment made since is kept.
+   * label decision is still the standing one (a held hand-off leaves it
+   * untouched).
+   *
+   * CON-1500: the assignee may differ from the old routed owner (QA routed,
+   * Security assigned by the QA verdict, label now DevOps). The label decision
+   * is still pending, so the task goes to the label's agent. Kept as they are:
+   * a person's task, an owner's comment command (#92, routing records
+   * comment_command), and a reassignment that already matches the route.
    */
   private pendingLabelHandoff(link: TaskLink, issue: Issue, route: RoutingDecision): boolean {
     const heldStatus = issue.status === "in_progress"
-      || (issue.status === "todo"
-        && LABEL_ROUTES.has(link.routing.ruleKind)
-        && issue.assigneeAgentId === link.routing.agentId);
+      || (issue.status === "todo" && LABEL_ROUTES.has(link.routing.ruleKind));
     return this.deps.config.labelsWake
+      && link.routing.ruleKind !== "comment_command"
       && LABEL_ROUTES.has(route.ruleKind)
       && heldStatus
       && Boolean(issue.assigneeAgentId)

@@ -172,7 +172,9 @@ describe("label routing wakes agents (#131)", () => {
     expect(wakesOf(env, issue.id)).toHaveLength(1);
   });
 
-  it("keeps a todo task reassigned in Paperclip while a label hand-off was held (paperclip#203)", async () => {
+  // CON-1500 (owner, 2026-12-25): the held label decision still wins over a
+  // Paperclip-side reassignment made meanwhile (QA verdict -> Security).
+  it("hands a todo task reassigned in Paperclip to the held label route (paperclip#203, CON-1500)", async () => {
     const env = await createEnv(symphony);
     env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "dev"] });
     await env.sync();
@@ -183,7 +185,7 @@ describe("label routing wakes agents (#131)", () => {
     await env.updateIssue(issue.id, { status: "todo", executionRunId: null, assigneeAgentId: "agent-triage" });
     await env.sync();
     await env.sync();
-    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-triage");
+    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-qa");
   });
 
   it("never takes a todo task from a person while a label hand-off was held (paperclip#203)", async () => {
