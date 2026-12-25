@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
+import { promoteBacklog } from "./backlog-promotion.js";
 import { connectorInstanceId, inboundAllowed, normalizeName, outboundAllowed, type GitHubConnectorConfig } from "./config.js";
 import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemState, type ProjectMeta } from "./github-client.js";
 import { humanOwner, linkedHumanOwner, recordSeenHumans, releaseToHuman, resumeFromHuman, type OwnershipPort } from "./human-ownership.js";
@@ -41,6 +42,8 @@ const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
 const LABEL_ROUTES = new Set(["label", "agent_label", "delivery_gates"]);
 // Statuses a label route activates to todo; a finished round is reopened.
 const LABEL_ACTIVATES = new Set(["backlog", "blocked"]);
+// paperclip#285: statuses a deleted GitHub issue cancels (no work running or in review).
+const CANCEL_ON_DELETE = new Set(["backlog", "todo", "blocked"]);
 // agents-brain-community#571: the last of the six delivery tags. A closed
 // issue that carries it is delivered, so its task is done.
 const PRODUCTION_LABEL = "agent:devops:production";
@@ -51,6 +54,8 @@ const PRODUCTION_LABEL = "agent:devops:production";
 const DEPLOY_COLUMNS = new Set(["deploy", "deploy hlg"]);
 /** A queued Deploy wake that has not started yet counts as in flight for this long. */
 const DEPLOY_WAKE_GRACE_MS = 5 * 60_000;
+/** Statuses a release hold parks in backlog (agents-brain-community#538). */
+const RELEASE_HOLD_PARKS = new Set(["todo", "in_progress", "blocked"]);
 
 function reviewerIds(issue: Issue): string[] {
   return (issue.executionPolicy?.stages ?? [])
@@ -492,12 +497,27 @@ export class SyncEngine {
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
     stats.reconciled = await this.reconcile(passed);
+    await this.promoteBacklog();
     if (stats.errors === 0) {
       // A clean sync clears the error the last failure left behind, as the Jira connector does.
       this.health.lastError = null;
       if (this.health.status !== "paused") this.health.status = "healthy";
     }
     return stats;
+  }
+
+  /** ControleOnline fork (#262): one Backlog package to Ready when the board is idle; rule in backlog-promotion.ts. */
+  async promoteBacklog(): Promise<string[]> {
+    return promoteBacklog({
+      config: this.deps.config, client: this.deps.client, logger: this.deps.ctx.logger, companyId: this.deps.companyId,
+      now: () => this.nowIso(),
+      warn: (message) => this.health.warnings.push(message),
+      agents: () => this.agentList(),
+      projectMeta: async (project) => (this.projectMetaCache ??= await this.deps.client.projectMeta(project)),
+      remember: (nodeId, state) => this.projectCache.set(nodeId, state),
+      inScope: (repository) => this.inScope(repository),
+      outbound: (fn) => this.safeOutbound(fn),
+    });
   }
 
   /**
@@ -1191,6 +1211,9 @@ export class SyncEngine {
     // delivery tags, not a hand-off. They never reassign, reopen or wake.
     if (task.state.category === "terminal") return issue;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
+    // Handled before the fingerprint check so tasks already looping when this
+    // shipped (labels unchanged since the repository fallback) are parked too.
+    if (route.ruleKind === "release_hold") return this.applyReleaseHold(link, issue, route);
     if (!route.agentId) return issue;
     // #236: the fingerprint covers labels/column/assignee only, so it does not
     // change when a deploy or a code fix alters the decision for an issue that
@@ -1307,6 +1330,30 @@ export class SyncEngine {
       && !issue.assigneeUserId
       && issue.assigneeAgentId !== route.agentId
       && link.routing.agentId !== route.agentId;
+  }
+
+  /**
+   * agents-brain-community#538: an issue waiting in a frozen RC has no work
+   * for any agent. Park the task once (backlog, owned by DevOps when it is not
+   * checked out) and wake nobody, so no owner loops on continuation wakes. A
+   * new stage label later re-activates it through applyLabelRoute.
+   */
+  private async applyReleaseHold(link: TaskLink, issue: Issue, route: RoutingDecision): Promise<Issue> {
+    if (link.routing.ruleKind === "release_hold") return issue;
+    for (const warning of route.warnings) this.health.warnings.push(`${link.externalKey}: ${warning}`);
+    link.routing = { ruleKind: "release_hold", agentId: route.agentId ?? link.routing.agentId, fingerprint: route.fingerprint };
+    const patch: Parameters<PluginContext["issues"]["update"]>[1] = {};
+    if (RELEASE_HOLD_PARKS.has(issue.status)) patch.status = "backlog";
+    const checkedOut = Boolean(issue.checkoutRunId || issue.executionRunId);
+    if (route.agentId && issue.assigneeAgentId !== route.agentId && !checkedOut) {
+      patch.assigneeAgentId = route.agentId;
+      patch.reviewerAgentId = await this.reviewerFor(route.agentId);
+    }
+    if (Object.keys(patch).length === 0) return issue;
+    const updated = await this.updateIssue(issue.id, patch);
+    if (patch.status) link.baseSnapshot.paperclipStatus = "backlog";
+    await this.comment(issue.id, `GitHub ${link.externalKey} is in a frozen RC (rc/* label, every delivery gate accepted, no stage label): this is homologation, not new work, so no agent is woken and the task waits in backlog. It resumes when a stage label (agent:<role>) is applied, a gate is reopened or the issue is closed after production.`);
+    return updated;
   }
 
   private async applyAssignment(link: TaskLink, issue: Issue, route: RoutingDecision): Promise<Issue> {
@@ -1486,10 +1533,19 @@ export class SyncEngine {
    * waits for the run to end; the next pass settles it. Reopening the GitHub
    * issue reopens the task, so the close is reversible. Returns null when the
    * issue is open, the task is already closed, or the close is not finished
-   * (that stays a closure conflict for an operator).
+   * (that stays a closure conflict for an operator). A Blocked task follows
+   * the same gate (paperclip#285): closed as completed without the production
+   * tag keeps the closure conflict, so a merged `Closes #N` never skips the
+   * QA/Security/DevOps gates.
    */
   private async settleClosedIssue(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue | null> {
-    if (task.state.category !== "terminal" || CLOSED.has(issue.status)) return null;
+    if (task.state.category !== "terminal") return null;
+    if (CLOSED.has(issue.status)) {
+      // paperclip#285: backfill. A closure conflict whose task was already
+      // closed (by an operator, the agent, or an older pass) is settled.
+      this.settleConflicts(link, "closure", issue.status);
+      return null;
+    }
     if (issue.executionRunId || issue.checkoutRunId) return null;
     const notPlanned = task.envelope.stateReason === "not_planned";
     const delivered = !notPlanned && task.labels.some((l) => normalizeName(l) === PRODUCTION_LABEL);
@@ -1499,15 +1555,29 @@ export class SyncEngine {
     await this.comment(issue.id, `GitHub ${this.keyOf(link, task)} is ${why}, so this issue is now ${status}. Reopening the GitHub issue reopens it.`);
     const updated = await this.updateIssue(issue.id, { status });
     link.baseSnapshot.paperclipStatus = status;
-    const now = this.nowIso();
+    this.settleConflicts(link, "closure", status);
+    return updated;
+  }
+
+  /**
+   * Resolves the open conflicts of one kind as `settled_<status>` once the
+   * task reached that closed status; the link turns healthy (`<kind>_settled`)
+   * when no other conflict is open. Single settle path for closure (#571,
+   * paperclip#285) and deletion (paperclip#285). Returns whether any settled.
+   */
+  private settleConflicts(link: TaskLink, kind: "closure" | "deletion", status: string): boolean {
+    let settled = false;
     for (const c of link.conflicts) {
-      if (c.status === "open" && c.kind === "closure") {
+      if (c.status === "open" && c.kind === kind) {
         c.status = "resolved";
         c.resolution = `settled_${status}`;
+        settled = true;
       }
     }
-    if (link.status === "conflict" && !link.conflicts.some((c) => c.status === "open")) transitionLink(link, "healthy", "closure_settled", now);
-    return updated;
+    if (settled && link.status === "conflict" && !link.conflicts.some((c) => c.status === "open")) {
+      transitionLink(link, "healthy", `${kind}_settled`, this.nowIso());
+    }
+    return settled;
   }
 
   /** todo, and the delivery agent when the task still holds a default route. */
@@ -1582,7 +1652,30 @@ export class SyncEngine {
     transitionLink(link, "conflict", `conflict:${kind}`, this.nowIso(), `${kind}${field ? `:${field}` : ""} conflict`);
   }
 
+  /**
+   * The GitHub issue answers 404/410. Transfers and renames are already
+   * followed by the client (#266), so this is a deleted issue or one the
+   * connector can no longer see. paperclip#285: when the repository itself is
+   * still readable the issue is gone, and a task that is not being worked on
+   * (backlog, todo, blocked) and not owned by a person is cancelled. Otherwise,
+   * or when the repository is not readable (lost access must not cancel tasks
+   * in bulk), the deletion conflict stays. A task already closed settles it.
+   */
   private async markDeleted(link: TaskLink): Promise<void> {
+    const issue = await this.issue(link.issueId);
+    if (issue && CLOSED.has(issue.status)) {
+      if (this.settleConflicts(link, "deletion", issue.status)) await this.links.save(link);
+      return;
+    }
+    const cancellable = issue && !issue.assigneeUserId && CANCEL_ON_DELETE.has(issue.status);
+    if (issue && cancellable && (await this.deps.client.repositoryReadable(link.repository))) {
+      await this.comment(issue.id, `GitHub issue ${link.externalKey} was deleted or is no longer visible, and its repository is still readable. No work was in progress, so the issue was cancelled.`);
+      await this.updateIssue(issue.id, { status: "cancelled" });
+      link.baseSnapshot.paperclipStatus = "cancelled";
+      this.settleConflicts(link, "deletion", "cancelled");
+      await this.links.save(link);
+      return;
+    }
     if (link.conflicts.some((c) => c.status === "open" && c.kind === "deletion")) return;
     this.openConflict(link, "deletion", null, link.externalKey, null, null);
     link.statusDetail = "external issue deleted, transferred, or no longer visible";

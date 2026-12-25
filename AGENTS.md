@@ -23,6 +23,7 @@ Read the doc that matches your change before you start:
 | An Apps catalog connection | `doc/connections/CONNECTOR-PLAYBOOK.md` (the canonical connection authoring runbook) |
 | Anything under `ui/` | `DESIGN.md` |
 | GitHub Issues plugin human ownership / Working capture | [docs/technical/Human-Ownership-Working-Plugin.md](docs/technical/Human-Ownership-Working-Plugin.md) |
+| Local `claude-local` runs on the orchestrator host (build/test/install guard) | [docs/technical/Host-Command-Guard.md](docs/technical/Host-Command-Guard.md) |
 
 ### Scoped repository rules
 
@@ -80,6 +81,12 @@ Greptile setup.
 | Página | O que documenta |
 | --- | --- |
 | [Human Ownership in Working](docs/technical/Human-Ownership-Working-Plugin.md) | Regras do plugin-github-issues para não capturar Working com humano, hand-on do orquestrador e handback explícito |
+
+### Por categoria — Execução local / Runtime
+
+| Página | O que documenta |
+| --- | --- |
+| [Host Command Guard](docs/technical/Host-Command-Guard.md) | Guard de `claude-local` que recusa install/build/typecheck/lint/testes no host do orquestrador (exit 126, validação no CI), setting `hostCommandGuard` fail-closed e limites conhecidos |
 
 ### Módulos relacionados
 
