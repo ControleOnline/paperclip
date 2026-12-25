@@ -625,11 +625,13 @@ export class SyncEngine {
   /**
    * Why a new task is not admitted now, or null. While the exclusive agent has
    * live work no other agent receives a new task; an agent with
-   * maxOpenPerAgent live open tasks receives no more. With stageGate
-   * "pipeline" an earlier stage with live work also holds later stages; with
-   * "priority" stages only order admission and dispatch, so each agent holds
-   * its own task in parallel (#280). A deferred task stays in GitHub and is
-   * tried again on the next poll; running work is never cancelled.
+   * maxOpenPerAgent live open tasks receives no more. maxWorking caps live
+   * imported tasks across all agents; Deploy and the exclusive agent bypass
+   * that global cap. With stageGate "pipeline" an earlier stage with live
+   * work also holds later stages; with "priority" stages only order
+   * admission and dispatch, so each agent holds its own task in parallel
+   * (#280). A deferred task stays in GitHub and is tried again on the next
+   * poll; running work is never cancelled.
    */
   /** agents-brain-community#595: an open card in Deploy / Deploy HLG that a project_column rule routes. */
   private isDeployRoute(task: ExternalTask, route: RoutingDecision): boolean {
@@ -643,15 +645,38 @@ export class SyncEngine {
       && DEPLOY_COLUMNS.has(normalizeName(link.baseSnapshot.stateName ?? ""));
   }
 
-  private async admissionDeferral(task: ExternalTask): Promise<"exclusive_agent_busy" | "agent_queue_full" | "earlier_stage_busy" | null> {
-    const { maxOpenPerAgent, exclusiveAgent, stages, stageGate } = this.deps.config.admission;
-    if (!maxOpenPerAgent && !exclusiveAgent && stages.length === 0) return null;
+  private async globalLiveOpen(agents: RoutableAgent[], limit: number): Promise<number> {
+    let count = 0;
+    const seen = new Set<string>();
+    for (const agent of agents) {
+      if (seen.has(agent.id)) continue;
+      seen.add(agent.id);
+      for (const issue of await this.liveOpen(agent.id, limit)) {
+        const link = await this.links.getByIssue(issue.id);
+        if (link && this.linkInDeploy(link)) continue;
+        if (link && ["backlog", "blocked", "in review"].includes(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
+        count += 1;
+        if (count >= limit) return count;
+      }
+    }
+    return count;
+  }
+
+  private async admissionDeferral(task: ExternalTask): Promise<"exclusive_agent_busy" | "agent_queue_full" | "earlier_stage_busy" | "working_limit" | null> {
+    const { maxOpenPerAgent, maxWorking, exclusiveAgent, stages, stageGate } = this.deps.config.admission;
+    if (!maxOpenPerAgent && !maxWorking && !exclusiveAgent && stages.length === 0) return null;
     const agents = await this.agentList();
     const route = resolveRoute(task, this.deps.config, agents);
     if (!route.agentId) return null;
     // #595: the human authorized this publication; no limit, stage gate or exclusive agent holds it.
     if (this.isDeployRoute(task, route)) return null;
     const companyId = this.deps.companyId;
+    const exclusive = exclusiveAgent ? findAgentByName(agents, exclusiveAgent) : null;
+    if (maxWorking && route.agentId !== exclusive?.id && (await this.globalLiveOpen(agents, maxWorking)) >= maxWorking) {
+      const stage = stages.length > 0 ? this.stageRank(route.agentId, agents) : Number.POSITIVE_INFINITY;
+      if (Number.isFinite(stage)) this.stageWaiting = Math.min(this.stageWaiting, stage);
+      return "working_limit";
+    }
     const stage = stages.length > 0 ? this.stageRank(route.agentId, agents) : Number.POSITIVE_INFINITY;
     if (stageGate === "pipeline" && Number.isFinite(stage)) {
       // A candidate of an earlier stage is waiting this poll: it goes first.
