@@ -48,14 +48,18 @@ function ClientOrigin({ origin }: { origin: string }) {
 }
 
 // The shared QueryErrorState renders an English headline; these screens show a
-// translated one (#167). The server's readable reason stays as detail, and Retry
-// is left out when retrying cannot help, as in QueryErrorState.
+// translated one (#167). describeError only produces English text (its fixed copy
+// or the server's reason), so that detail is shown only in English; other locales
+// keep the translated headline alone instead of mixing languages. Retry is left
+// out when retrying cannot help, as in QueryErrorState.
 const NOT_RETRYABLE = new Set(["auth", "forbidden", "not_found"]);
 function TranslatedErrorState({ error, message, retryLabel, onRetry, retrying }: { error: unknown; message: string; retryLabel: string; onRetry: () => void; retrying: boolean }) {
+  const { i18n } = useTranslation();
+  const english = !i18n.language || i18n.language.startsWith("en");
   const { body } = describeError(error);
   return <div role="alert" data-query-view="error" className="space-y-2 text-sm">
     <p className="text-destructive">{message}</p>
-    {body && body !== message && <p className="text-muted-foreground">{body}</p>}
+    {english && body && body !== message && <p className="text-muted-foreground">{body}</p>}
     {!NOT_RETRYABLE.has(classifyError(error)) && <Button type="button" variant="outline" size="sm" className="max-sm:min-h-11" disabled={retrying} onClick={onRetry}>{retryLabel}</Button>}
   </div>;
 }

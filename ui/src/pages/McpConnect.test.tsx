@@ -81,6 +81,8 @@ it("renders the device code flow in Brazilian Portuguese", async () => {
   const page = setup(true);
   try {
     await vi.waitFor(() => expect(page.container.textContent).toContain("Não foi possível carregar esta solicitação de conexão."));
+    // The untranslated server reason stays out of the pt-BR screen.
+    expect(page.container.textContent).not.toContain("Invalid code");
     flushSync(() => page.button("Digitar outro código")!.click());
     expect(page.container.querySelector("h1")?.textContent).toBe("Conectar seu assistente ao Paperclip");
     expect(page.container.querySelector('label[for="device-code"]')?.textContent).toBe("Digite o código mostrado pelo seu assistente");
