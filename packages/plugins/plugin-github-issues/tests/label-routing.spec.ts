@@ -201,6 +201,16 @@ describe("label routing wakes agents (#131)", () => {
     expect(after.assigneeAgentId).toBeNull();
   });
 
+  it("keeps a todo task assigned by a comment command against the label route (#92, paperclip#203)", async () => {
+    const env = await createEnv({ ...symphony, syncMode: "bidirectional" });
+    env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "dev"] });
+    await env.sync();
+    env.fake.addComment(1, "luiz", "/paperclip assign @qa");
+    await env.sync();
+    await env.sync();
+    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-qa");
+  });
+
   it("keeps the old behavior when labels do not wake agents", async () => {
     const env = await createEnv({ ...symphony, routing: { ...routing, labelsWake: false } });
     env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "dev"] });

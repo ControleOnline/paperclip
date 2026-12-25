@@ -1433,12 +1433,15 @@ export class SyncEngine {
    * todo (parked on a monitor, released) before the next sync. The fingerprint
    * was already consumed by the held-back event, so without this the label's
    * agent never gets the task. A todo task is pending only while its assignee
-   * is still the old routed owner: any other Paperclip-side reassignment made
-   * since is kept.
+   * is still the old routed owner and that standing decision is itself a
+   * label route (a held hand-off leaves it untouched). A comment command (#92)
+   * or any other Paperclip-side reassignment made since is kept.
    */
   private pendingLabelHandoff(link: TaskLink, issue: Issue, route: RoutingDecision): boolean {
     const heldStatus = issue.status === "in_progress"
-      || (issue.status === "todo" && issue.assigneeAgentId === link.routing.agentId);
+      || (issue.status === "todo"
+        && LABEL_ROUTES.has(link.routing.ruleKind)
+        && issue.assigneeAgentId === link.routing.agentId);
     return this.deps.config.labelsWake
       && LABEL_ROUTES.has(route.ruleKind)
       && heldStatus
