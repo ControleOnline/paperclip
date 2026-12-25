@@ -1,12 +1,12 @@
 {
-  "branch": "rc/262",
-  "baseMaster": "a9ab4d894709c9ce7d9abfabbfc8df671cd5671d",
-  "baseNote": "base = payload instalado em produção (install.json sha a9ab4d8947, 2026-12-25T07:09Z) = tip de controleonline antes do merge do PR #263.",
-  "tasks": [262],
+  "branch": "rc/167",
+  "baseMaster": "d8ab9dd177c21ee92826f45eb18f08f03219328b",
+  "baseNote": "base = payload instalado em produção (install.json sha d8ab9dd177 = rc/262, 2026-12-25T08:57Z).",
+  "tasks": [167],
   "composition": {
-    "task-262": "cherry-pick -x -m1 112414334f (PR #263, head revisado 5a4d5f6af9)"
+    "task-167": "cherry-pick -x -m1 8fe123849e (PR #336, head revisado a7219aa440)"
   },
-  "gates": { "qa": "agent:qa:accepted", "security": "agent:security:accepted", "design-ux": "n/a (plugin sem tela)" },
+  "gates": { "qa": "agent:qa:accepted", "security": "agent:security:accepted", "design-ux": "agent:design-ux:accepted (tela em a7219aa440, #632)" },
   "governance": "ControleOnline/paperclip está em paperclip.governance_repositories: publicação direta em produção, sem homologação humana",
   "frozen": true
 }
