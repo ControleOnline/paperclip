@@ -1,4 +1,5 @@
-import { normalizeName, OPEN_ISSUE_KEY, parseBacklogPromotion, type AdmissionConfig, type BacklogPromotionConfig, type GitHubConnectorConfig } from "./config.js";
+import { parseBacklogPromotion, type BacklogPromotionConfig } from "./backlog-promotion.js";
+import { normalizeName, OPEN_ISSUE_KEY, type AdmissionConfig, type GitHubConnectorConfig } from "./config.js";
 
 /**
  * ControleOnline fork (#45): the board is declared once, in the governance

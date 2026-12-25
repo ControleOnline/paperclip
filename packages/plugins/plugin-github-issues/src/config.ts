@@ -2,6 +2,7 @@ import type { ImportBody, ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } fro
 import { parseGovernanceSource, type GovernanceSource } from "./governance.js";
 import { parseDesignPolicy, type DesignPolicy } from "./design.js";
 import { parseWatchdog, type WatchdogConfig } from "./watchdog.js";
+import { parseBacklogPromotion, type BacklogPromotionConfig } from "./backlog-promotion.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -44,26 +45,6 @@ export interface AdmissionConfig {
    * move (#280). Default false.
    */
   dispatchOnPoll: boolean;
-}
-
-/**
- * ControleOnline fork (#262): when the watched project columns (Ready and
- * Working; In Review left the rule on 19/12) are empty and no agent is running, the connector moves one
- * package from the backlog column to the queue column. A package is a GitHub
- * sub-issue tree: the parent issue and all its sub-issues, of any size. The
- * first repositories (governance and internal tools) go first, then
- * admission.priority, then the oldest issue. Only the connector does this.
- */
-export interface BacklogPromotionConfig {
-  enabled: boolean;
-  /** Column the package leaves. Normalized name. */
-  fromStatus: string;
-  /** Column the package enters. Normalized name. */
-  toStatus: string;
-  /** Columns that must all be empty. Normalized names. */
-  watchStatuses: string[];
-  /** owner/name repositories (wildcards allowed) promoted first, in order. */
-  firstRepositories: string[];
 }
 
 export interface RoutingRuleConfig {
@@ -228,7 +209,7 @@ function idStr(value: unknown): string | null {
   return optStr(value);
 }
 
-function optStr(value: unknown): string | null {
+export function optStr(value: unknown): string | null {
   const v = str(value);
   return v.length > 0 ? v : null;
 }
@@ -243,18 +224,6 @@ function parseAdmission(value: unknown): AdmissionConfig {
     stages: strings(raw.stages),
     stageGate: raw.stageGate === "priority" ? "priority" : "pipeline",
     dispatchOnPoll: raw.dispatchOnPoll === true,
-  };
-}
-
-export function parseBacklogPromotion(value: unknown, owner: string): BacklogPromotionConfig {
-  const raw = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-  const watch = strings(raw.watchStatuses).map(normalizeName);
-  return {
-    enabled: bool(raw.enabled, false),
-    fromStatus: normalizeName(optStr(raw.fromStatus) ?? "Backlog"),
-    toStatus: normalizeName(optStr(raw.toStatus) ?? "Ready"),
-    watchStatuses: watch.length > 0 ? watch : ["ready", "working"],
-    firstRepositories: strings(raw.firstRepositories).map((r) => (r.includes("/") ? r : `${owner}/${r}`)),
   };
 }
 
@@ -280,7 +249,7 @@ function records(value: unknown): Record<string, unknown>[] {
   return value.filter((v): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v));
 }
 
-function strings(value: unknown): string[] {
+export function strings(value: unknown): string[] {
   const list = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
   return [...new Set(list.map(str).filter((v) => v.length > 0))];
 }

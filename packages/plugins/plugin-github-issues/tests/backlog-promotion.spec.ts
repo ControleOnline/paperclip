@@ -101,13 +101,16 @@ describe("backlog package promotion", () => {
     for (const n of [10, 11, 12, 13, 14, 20]) env.fake.setColumn(n, "Backlog");
     env.fake.setColumn(15, "Deploy");
     await env.sync();
-    for (const n of [10, 11, 12, 13, 16]) expect(column(env, n)).toBe("Ready");
+    for (const n of [10, 11, 12, 13]) expect(column(env, n)).toBe("Ready");
     expect(column(env, 14)).toBe("Backlog");
     expect(column(env, 15)).toBe("Deploy");
     expect(column(env, 20)).toBe("Backlog");
-    const offBoard = env.fake.byNumber("acme/app", 16).node_id;
-    expect(env.fake.projectAdds).toEqual([offBoard]);
-    expect(env.fake.postedComments(13)[0]!.body).toContain("pacote acme/app#10 com 6 tarefas");
+    // QA #262: only Backlog cards move; the rule never adds an issue to the board.
+    expect(column(env, 16)).toBeUndefined();
+    expect(env.fake.projectAdds).toEqual([]);
+    expect(env.fake.postedComments(16)).toHaveLength(0);
+    expect(env.fake.postedComments(15)).toHaveLength(0);
+    expect(env.fake.postedComments(13)[0]!.body).toContain("pacote acme/app#10 com 4 tarefas");
   });
 
   it("picking the parent brings all its sub-issues", async () => {
