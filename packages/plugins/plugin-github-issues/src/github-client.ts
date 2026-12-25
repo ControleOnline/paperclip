@@ -366,7 +366,11 @@ export class GitHubClient {
     const out = new Map<string, ProjectItemState>();
     const root = project.ownerType === "user" ? "user" : "organization";
     let after: string | null = null;
-    for (let page = 0; page < 20; page++) {
+    // No fixed page cap: the board passed 2,000 items (2026-12-24) and a
+    // 20-page cap silently dropped the rest, so auto-add treated Working
+    // issues as outside the project and reset them to Ready. Page until
+    // GitHub says there is no next page; the high cap is only a loop guard.
+    for (let page = 0; page < 500; page++) {
       const data: Record<string, { projectV2?: { items?: { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }; nodes?: Array<{ id: string; fieldValueByName?: { name?: string } | null; content?: { id?: string } | null }> } } | null } | null> =
         await this.graphql(
           `query($login: String!, $number: Int!, $field: String!, $after: String) { ${root}(login: $login) { projectV2(number: $number) { items(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } content { ... on Issue { id } } } } } } }`,
