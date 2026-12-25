@@ -83,6 +83,8 @@
     "removeError": "Couldn't remove the organization. Try again.",
     "revokeTitle": "Revoke connection?",
     "revokeDescription": "{{name}} will lose access to every organization in this connection, and its next tool calls will fail. Work already delegated continues under your organization's normal controls. To use it again, reconnect from the assistant.",
-    "revokeConfirm": "Revoke connection"
+    "revokeConfirm": "Revoke connection",
+    "connectionNameOwner": "{{owner}}’s {{client}} connection",
+    "connectionName": "{{client}} connection"
   }
 }

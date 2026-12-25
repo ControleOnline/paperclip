@@ -49,8 +49,8 @@ function ClientOrigin({ origin }: { origin: string }) {
 
 // The shared QueryErrorState renders English copy; these screens show translated text (#167).
 function TranslatedErrorState({ message, retryLabel, onRetry, retrying }: { message: string; retryLabel: string; onRetry: () => void; retrying: boolean }) {
-  return <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-destructive">
-    <span>{message}</span>
+  return <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">
+    <span className="text-destructive">{message}</span>
     <Button type="button" variant="outline" size="sm" className="max-sm:min-h-11" disabled={retrying} onClick={onRetry}>{retryLabel}</Button>
   </div>;
 }
@@ -246,7 +246,16 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
 
 export function AssistantConnectionsPage() {
   const client = useQueryClient();
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  // English keeps the shared possessive naming ("Dotta’s Codex connection"); other
+  // locales get a translated name so the page has no mixed-language copy (#167).
+  const connectionName = (connection: McpConnection) => {
+    if (!i18n.language || i18n.language.startsWith("en")) return assistantConnectionDisplayName(connection);
+    const owner = connection.user?.name.trim().split(/\s+/)[0]?.split("@")[0];
+    return owner
+      ? t("assistantConnections.connectionNameOwner", { client: connection.clientName.trim(), owner })
+      : t("assistantConnections.connectionName", { client: connection.clientName.trim() });
+  };
   const connections = useQuery({ queryKey: ["mcp-connections"], queryFn: () => api.get<McpConnection[]>("/mcp/connections") });
   const connectionsView = useQueryView(connections);
   const active = connections.data?.filter(connection => !connection.revokedAt);
@@ -280,7 +289,7 @@ export function AssistantConnectionsPage() {
       // Older servers do not report the list; fall back to the connection's one organization.
       const authorized = connection.companies ?? [{ id: connection.companyId, name: connection.companyName, issuePrefix: connection.companyPrefix ?? null }];
       return <Card key={connection.id} className="block space-y-2 p-4">
-        <h2 className="font-medium"><Identity name={assistantConnectionDisplayName(connection)} avatarUrl={connection.user?.image} initials={deriveInitials(connection.user?.name ?? "You")} /></h2>
+        <h2 className="font-medium"><Identity name={connectionName(connection)} avatarUrl={connection.user?.image} initials={deriveInitials(connection.user?.name ?? "You")} /></h2>
         <div className="space-y-1">
           <p className="text-sm text-muted-foreground">{t("assistantConnections.organizations")}</p>
           <ul className="space-y-1" aria-label={t("assistantConnections.organizations")}>
@@ -296,7 +305,7 @@ export function AssistantConnectionsPage() {
         <p className="text-sm">{connection.scopes.includes("paperclip:agent") ? t("assistantConnections.agentConnection") : connection.scopes.includes("paperclip:write") ? t("assistantConnections.readWrite") : t("assistantConnections.readOnly")}</p>
         {connection.scopes.includes("paperclip:configure") && <p className="text-sm">{t("assistantConnections.configure")}</p>}
         <Button variant="outline" className="text-destructive hover:text-destructive max-sm:min-h-11" disabled={revoke.isPending || removeCompany.isPending}
-          onClick={() => setPendingRevoke({ connectionId: connection.id, name: assistantConnectionDisplayName(connection) })}>{t("assistantConnections.revoke")}</Button>
+          onClick={() => setPendingRevoke({ connectionId: connection.id, name: connectionName(connection) })}>{t("assistantConnections.revoke")}</Button>
       </Card>;
     })}
     <AlertDialog open={pendingRemoval !== null} onOpenChange={open => { if (!open) setPendingRemoval(null); }}>

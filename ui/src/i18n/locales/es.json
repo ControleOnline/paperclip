@@ -83,6 +83,8 @@
     "removeError": "No se pudo quitar la organización. Inténtalo de nuevo.",
     "revokeTitle": "¿Revocar conexión?",
     "revokeDescription": "{{name}} pierde el acceso a todas las organizaciones de esta conexión y sus próximas llamadas a herramientas fallarán. El trabajo ya delegado continúa bajo los controles normales de tu organización. Para volver a usarlo, reconéctalo desde el asistente.",
-    "revokeConfirm": "Revocar conexión"
+    "revokeConfirm": "Revocar conexión",
+    "connectionNameOwner": "Conexión {{client}} de {{owner}}",
+    "connectionName": "Conexión {{client}}"
   }
 }
