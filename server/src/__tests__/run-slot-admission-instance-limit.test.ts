@@ -66,6 +66,7 @@ describeEmbeddedPostgres("instance run limit with agents outside it", () => {
       reviewer: await agent("QA", {}),
       responder: await agent("SysAdmin", { outsideInstanceRunLimit: true }),
       incident: await agent("Incident", { outsideInstanceRunLimit: true, pausesOtherAgents: true }),
+      pauseOnly: await agent("Pause only", { pausesOtherAgents: true }),
       run,
     };
   }
@@ -118,6 +119,13 @@ describeEmbeddedPostgres("instance run limit with agents outside it", () => {
     const { developer, incident, run } = await seed();
     await run(developer, "running");
     await expect(assertAgentRunSlotFree(db, await run(incident, "queued"))).resolves.toBeUndefined();
+  });
+
+  it("starts an agent that pauses the others at once even without outsideInstanceRunLimit", async () => {
+    process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
+    const { developer, pauseOnly, run } = await seed();
+    await run(developer, "running");
+    await expect(assertAgentRunSlotFree(db, await run(pauseOnly, "queued"))).resolves.toBeUndefined();
   });
 
   it("does not hold agents of another company", async () => {
