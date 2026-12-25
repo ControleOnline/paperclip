@@ -1320,6 +1320,14 @@ export class SyncEngine {
     // agents-brain-community#571: labels on a closed issue are the final
     // delivery tags, not a hand-off. They never reassign, reopen or wake.
     if (task.state.category === "terminal") return issue;
+    // paperclip#203 (#290): In Review, Backlog, Blocked, Deploy/Deploy HLG and
+    // Done are human/DevOps columns. Routing never reassigns, comments or wakes
+    // there (a card handed off by DevOps to In Review must not bounce back to
+    // the repository owner). Deploy publication goes through syncDeploy and an
+    // explicit owner order through `/paperclip assign` (handleCommand), both
+    // outside this path. The fingerprint is left as it was, so the standing
+    // routing applies again once the card returns to an operational column.
+    if (NOT_WORKING_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? ""))) return issue;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (!route.agentId) return issue;
     // #236: the fingerprint covers labels/column/assignee only, so it does not
