@@ -1,12 +1,12 @@
 {
-  "branch": "rc/290-rc.4",
-  "supersedes": "rc/290-rc.3 (ac9b2cd33f) - test (plugin-github-issues) red on PR #343 96d59c483 (todo hand-off walked back a /paperclip assign command, #92); not installed",
-  "baseMaster": "d05cf40793fe0e2b377df9eba7f992269b8203d6",
-  "baseNote": "base = PR #340 head d05cf4079 (plugin + vitest green), per owner 2026-12-25 01:54 -03: keeps the maxWorking count, the todo hand-off limited to a standing label decision, the human/DevOps column guard, #291, and the rc/290-rc.2 contents (installed 4abb83ab3f).",
-  "tasks": [290],
+  "branch": "rc/285",
+  "baseMaster": "6e511751f200e44b71d6baa1fe52458d9c4d6cfa",
+  "baseNote": "base = installed payload rc/290-rc.4 (install.json sha 6e511751f2, installed 2026-12-25T05:14Z)",
+  "tasks": [
+    285
+  ],
   "composition": {
-    "task-203 (PR #340)": "base d05cf4079",
-    "task-290 follow-up (PR #343)": "cherry-pick -x 825a074027: re-check a pending label hand-off on unchanged polls"
+    "task-285 (PR #286)": "cherry-pick -x -m1 297a15db81 (merge of reviewed head 42e4bcac59; QA + Security accepted)"
   },
   "frozen": true
 }
