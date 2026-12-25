@@ -41,6 +41,8 @@ const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
 const LABEL_ROUTES = new Set(["label", "agent_label", "delivery_gates"]);
 // Statuses a label route activates to todo; a finished round is reopened.
 const LABEL_ACTIVATES = new Set(["backlog", "blocked"]);
+// agents-brain-community#510: statuses a held-back label hand-off can sit in.
+const PENDING_HANDOFF_STATUSES = new Set(["todo", "in_progress"]);
 // agents-brain-community#571: the last of the six delivery tags. A closed
 // issue that carries it is delivered, so its task is done.
 const PRODUCTION_LABEL = "agent:devops:production";
@@ -1116,7 +1118,8 @@ export class SyncEngine {
     // and the column, so an issue whose revision is the one last synced has
     // nothing new: skip it instead of refetching comments and rewriting the
     // link on every poll (#225).
-    if (!force && link.status === "healthy" && task.revision !== null && link.lastExternalRevision === task.revision) return "unchanged";
+    if (!force && link.status === "healthy" && task.revision !== null && link.lastExternalRevision === task.revision
+      && !(await this.labelHandoffDue(link, task))) return "unchanged";
     this.passLinks.add(link.id);
     try {
       return await this.updateLinkedPass(link, task);
@@ -1342,6 +1345,21 @@ export class SyncEngine {
     return updated;
   }
 
+  /**
+   * agents-brain-community#510 (CON-1500): the run that held a hand-off back
+   * ends on the Paperclip side and never changes the GitHub revision, so an
+   * "unchanged" issue would wait for the rotating reconcile (hours). Only a
+   * link whose label route is still pending pays one issue read per poll.
+   */
+  private async labelHandoffDue(link: TaskLink, task: ExternalTask): Promise<boolean> {
+    if (!this.deps.config.labelsWake || task.state.category === "terminal") return false;
+    const route = resolveRoute(task, this.deps.config, await this.agentList());
+    if (!route.agentId || route.fingerprint !== link.routing.fingerprint) return false;
+    if (!LABEL_ROUTES.has(route.ruleKind) || link.routing.agentId === route.agentId) return false;
+    const issue = await this.issue(link.issueId, true);
+    return Boolean(issue) && this.pendingLabelHandoff(link, issue!, route) && !this.hasActiveRun(issue!);
+  }
+
   private hasActiveRun(issue: Issue): boolean {
     return Boolean(issue.executionRunId || issue.checkoutRunId);
   }
@@ -1353,9 +1371,12 @@ export class SyncEngine {
    * is not pending (link.routing.agentId already equals the route, #92).
    */
   private pendingLabelHandoff(link: TaskLink, issue: Issue, route: RoutingDecision): boolean {
+    // agents-brain-community#510 (CON-1500): a restart or recovery can put the
+    // held-back task back in todo before the next sync; the hand-off is still
+    // pending there, so todo qualifies like in_progress.
     return this.deps.config.labelsWake
       && LABEL_ROUTES.has(route.ruleKind)
-      && issue.status === "in_progress"
+      && PENDING_HANDOFF_STATUSES.has(issue.status)
       && Boolean(issue.assigneeAgentId)
       && !issue.assigneeUserId
       && issue.assigneeAgentId !== route.agentId

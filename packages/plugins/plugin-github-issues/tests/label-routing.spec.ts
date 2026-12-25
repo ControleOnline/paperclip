@@ -123,6 +123,42 @@ describe("label routing wakes agents (#131)", () => {
     expect((await env.comments(issue.id)).some((c) => c.body.includes("should hand off"))).toBe(false);
   });
 
+  it("applies a held-back hand-off once the task is back in todo, without a GitHub change (#510, CON-1500)", async () => {
+    const env = await createEnv(symphony);
+    env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "dev"] });
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.updateIssue(issue.id, { status: "in_progress", executionRunId: "run-1" });
+    env.fake.touch(1, { labels: ["paperclip", "qa"] });
+    await env.sync();
+    expect((await env.issues())[0]!.assigneeAgentId).toBe("agent-dev");
+
+    // A restart/recovery ends the run and puts the task back in todo.
+    env.wake.mockClear();
+    await env.updateIssue(issue.id, { status: "todo", executionRunId: null });
+    await env.sync();
+    const after = (await env.issues())[0]!;
+    expect(after.assigneeAgentId).toBe("agent-qa");
+    expect(after.status).toBe("todo");
+    expect(wakesOf(env, issue.id)).toHaveLength(1);
+  });
+
+  it("never takes a todo issue from a person (#510, CON-1500)", async () => {
+    const env = await createEnv(symphony);
+    env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "dev"] });
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.updateIssue(issue.id, { status: "in_progress", executionRunId: "run-1" });
+    env.fake.touch(1, { labels: ["paperclip", "qa"] });
+    await env.sync();
+    await env.updateIssue(issue.id, { status: "todo", executionRunId: null, assigneeAgentId: null, assigneeUserId: "user-1" });
+    await env.sync();
+    await env.sync();
+    const after = (await env.issues())[0]!;
+    expect(after.assigneeUserId).toBe("user-1");
+    expect(after.assigneeAgentId).toBeNull();
+  });
+
   it("never takes an in-progress issue from a person (#510)", async () => {
     const env = await createEnv(symphony);
     env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "dev"] });
