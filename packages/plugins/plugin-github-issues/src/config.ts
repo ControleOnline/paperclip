@@ -453,6 +453,13 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     watchdog: parseWatchdog(input.watchdog),
   };
 
+  const rawAdmission = obj(input.admission);
+  if (rawAdmission.maxWorking !== undefined && rawAdmission.maxWorking !== null && rawAdmission.maxWorking !== "") {
+    const value = rawAdmission.maxWorking;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 50) {
+      errors.push("admission.maxWorking (Simultaneous tasks) must be an integer from 1 to 50, or empty for no global limit");
+    }
+  }
   if (config.enabled) {
     if (!config.owner || !NAME.test(config.owner)) errors.push("owner (GitHub organization or user) is required");
     if (config.authMode === "token" && !config.token) errors.push("token must reference the company secret that holds a GitHub token");

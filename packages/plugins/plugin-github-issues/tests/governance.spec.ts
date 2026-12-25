@@ -59,6 +59,14 @@ describe("governance board (#45)", () => {
     expect(applyGovernance(parseConfig(equal).config, board, equal, []).warnings.join(" ")).not.toContain("openStatuses");
   });
 
+  it("lets the panel Simultaneous tasks field win over the board immediately (#203)", () => {
+    const raw = baseConfig({ ...PANEL, admission: { maxWorking: 4 } });
+    const applied = applyGovernance(parseConfig(raw).config, parseBoard(BOARD).board!, raw, []);
+    expect(applied.config.admission.maxWorking).toBe(4);
+    expect(applied.config.admission.maxOpenPerAgent).toBe(1);
+    expect(applied.config.admission.stageGate).toBe("priority");
+  });
+
   it("shows the governance source in the panel", () => {
     const props = manifest.instanceConfigSchema!.properties as Record<string, { title?: string }>;
     expect(props.governance).toMatchObject({ title: "Governance board" });

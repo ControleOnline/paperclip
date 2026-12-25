@@ -153,6 +153,14 @@ export function applyGovernance(
     if (diverges) warnings.push(`governance: panel ${field} (${show(config[field])}) is ignored; the governance board sets ${show(governed[field])}`);
     (next as unknown as Record<string, unknown>)[field] = governed[field];
   }
+  // #203: Simultaneous tasks is an operator field in the plugin panel. When
+  // explicitly set there it wins over board.json, so changing 1 -> 5 in the
+  // panel applies on the next admission without editing governance or code.
+  const panelAdmission = obj(rawPanel.admission);
+  const panelMaxWorking = panelAdmission.maxWorking;
+  if (typeof panelMaxWorking === "number" && Number.isInteger(panelMaxWorking) && panelMaxWorking >= 1 && panelMaxWorking <= 50) {
+    next.admission = { ...next.admission, maxWorking: panelMaxWorking };
+  }
   if (!next.openStatuses.length) next.openStatuses = [OPEN_ISSUE_KEY];
   return { config: next, warnings };
 }

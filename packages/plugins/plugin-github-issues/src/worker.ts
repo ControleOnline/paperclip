@@ -338,8 +338,15 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
       // Saving the delivery or reviewer agent applies it to imported issues
       // that have not started yet.
       try {
-        const result = await withEngine(ctx, companyId, (engine) => engine.applyAssignmentConfig());
-        if (result) ctx.logger.info("github issues assignment config applied", { companyId, ...result });
+        const result = await withEngine(ctx, companyId, async (engine) => {
+          const assignment = await engine.applyAssignmentConfig();
+          // #203: admission fields such as Simultaneous tasks apply on save.
+          // Poll now so a raised limit admits/dispatches immediately; a lowered
+          // limit only stops new admissions and never kills running work.
+          const polled = await engine.poll(false);
+          return { ...assignment, ...polled };
+        });
+        if (result) ctx.logger.info("github issues config applied", { companyId, ...result });
       } catch (error) {
         ctx.logger.warn("github issues assignment config not applied", { companyId, error: error instanceof Error ? error.message : String(error) });
       }
