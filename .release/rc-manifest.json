@@ -1,12 +1,12 @@
 {
-  "branch": "rc/285",
-  "baseMaster": "6e511751f200e44b71d6baa1fe52458d9c4d6cfa",
-  "baseNote": "base = installed payload rc/290-rc.4 (install.json sha 6e511751f2, installed 2026-12-25T05:14Z)",
+  "branch": "rc/288",
+  "baseMaster": "5a1980f2ec6cc86342ce442785f8c51f03cdf574",
+  "baseNote": "base = installed payload rc/285 (install.json sha 5a1980f2ec, installed 2026-12-25T05:55Z)",
   "tasks": [
-    285
+    288
   ],
   "composition": {
-    "task-285 (PR #286)": "cherry-pick -x -m1 297a15db81 (merge of reviewed head 42e4bcac59; QA + Security accepted)"
+    "task-288 (PR #289)": "cherry-pick -x -m1 a9ab4d8947 (merge of head c0389a544d = reviewed 766b62357e rebased by DevOps, sync-engine.ts conflict resolved keeping hasActiveRun/pendingLabelHandoff + applyReleaseHold; QA + Security accepted)"
   },
   "frozen": true
 }
