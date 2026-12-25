@@ -59,6 +59,7 @@ export const help: Record<string, string> = {
   cooldownSec: "Minimum seconds between consecutive heartbeat runs.",
   maxConcurrentRuns: "Maximum number of heartbeat runs that can execute simultaneously for this agent.",
   outsideInstanceRunLimit: "Start this agent's runs at once even when the instance already runs its limit (PAPERCLIP_MAX_CONCURRENT_RUNS), and leave them out of that count. For agents that must never wait, such as incident response.",
+  pausesOtherAgents: "While this agent runs, no other agent of the company starts a run (runs already going finish). Their queued runs start once its last run ends. For incident response.",
   maxTurnContinuationEnabled: "Automatically queue bounded continuation runs when an adapter stops because its per-run turn cap was exhausted.",
   maxTurnContinuationMaxAttempts: "Maximum automatic continuations after one max-turn stop. This is separate from max turns per run.",
   maxTurnContinuationDelaySec: "Seconds to wait before starting each max-turn continuation.",

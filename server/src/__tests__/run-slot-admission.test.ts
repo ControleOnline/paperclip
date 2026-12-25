@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AgentRunSlotsFull, assertAgentRunSlotFree, instanceMaxConcurrentRuns, parseConfiguredMaxWorking } from "../services/heartbeat/run-slot-admission.js";
 
 // Answers the admission queries in order: agent running count, agent limit
-// (and whether it runs outside the instance limit), plugin config, instance count.
+// (and whether it runs outside the instance limit or pauses the others), the
+// company's running run of an agent that pauses the others, plugin config,
+// instance running count.
 function fakeTx(answers: Array<Record<string, unknown>>) {
   const queue = [...answers];
   const query = { from: () => query, innerJoin: () => query, where: async () => [queue.shift()] };
@@ -41,23 +43,23 @@ describe("run slot admission", () => {
   it("lets the plugin field override the env instance limit immediately (#203)", async () => {
     process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
     await expect(assertAgentRunSlotFree(fakeTx([
-      { count: 0 }, { limit: 1 }, { configJson: { admission: { maxWorking: 5 } } }, { count: 4 },
+      { count: 0 }, { limit: 1 }, {}, { configJson: { admission: { maxWorking: 5 } } }, { count: 4 },
     ]), run())).resolves.toBeUndefined();
     await expect(assertAgentRunSlotFree(fakeTx([
-      { count: 0 }, { limit: 1 }, { configJson: { admission: { maxWorking: 4 } } }, { count: 4 },
+      { count: 0 }, { limit: 1 }, {}, { configJson: { admission: { maxWorking: 4 } } }, { count: 4 },
     ]), run())).rejects.toMatchObject({ name: "AgentRunSlotsFull", running: 4, limit: 4 });
   });
 
   it("keeps the per-agent slot rule without an instance limit", async () => {
     delete process.env.PAPERCLIP_MAX_CONCURRENT_RUNS;
-    await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1 }, { configJson: {} }]), run())).resolves.toBeUndefined();
+    await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1 }, {}, { configJson: {} }]), run())).resolves.toBeUndefined();
     await expect(assertAgentRunSlotFree(fakeTx([{ count: 1 }, { limit: 1 }]), run())).rejects.toBeInstanceOf(AgentRunSlotsFull);
   });
 
   it("leaves a run queued while the instance already runs its limit", async () => {
     process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "2";
-    await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1 }, { configJson: {} }, { count: 1 }]), run())).resolves.toBeUndefined();
-    await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1 }, { configJson: {} }, { count: 2 }]), run()))
+    await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1 }, {}, { configJson: {} }, { count: 1 }]), run())).resolves.toBeUndefined();
+    await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1 }, {}, { configJson: {} }, { count: 2 }]), run()))
       .rejects.toMatchObject({ name: "AgentRunSlotsFull", running: 2, limit: 2 });
   });
 
@@ -76,7 +78,20 @@ describe("run slot admission", () => {
 
   it("still holds other agents at the instance limit", async () => {
     process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
-    await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1, outsideHostLimit: false }, { configJson: {} }, { count: 1 }]), run()))
+    await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1, outsideHostLimit: false }, {}, { configJson: {} }, { count: 1 }]), run()))
       .rejects.toMatchObject({ name: "AgentRunSlotsFull", running: 1, limit: 1 });
+  });
+
+  it("holds an agent while an agent that pauses the others runs, even outside the instance limit", async () => {
+    process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
+    await expect(assertAgentRunSlotFree(fakeTx([
+      { count: 0 }, { limit: 1, outsideHostLimit: true }, { runId: "incident-run", agentId: "sysadmin" },
+    ]), run())).rejects.toMatchObject({ name: "HeldByPausingAgentRun", pausingRunId: "incident-run", pausingAgentId: "sysadmin" });
+  });
+
+  it("starts the agent that pauses the others without looking for a pausing run", async () => {
+    process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
+    await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1, outsideHostLimit: true, pausesOthers: true }]), run()))
+      .resolves.toBeUndefined();
   });
 });
