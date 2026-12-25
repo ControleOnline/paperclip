@@ -1,15 +1,18 @@
 {
-  "branch": "rc/290-rc.2",
-  "supersedes": "rc/290 (3364213114) - missed the unmerged PR #340 head fixes",
-  "baseMaster": "627eec595967c21b0d326a3cb4aa26e6442b9ddc",
-  "baseNote": "base = payload in production (install.json sha 627eec5959, installed 2026-12-25T01:24Z). Governance repo: gates complete -> publish same round.",
-  "tasks": [290],
+  "branch": "rc/290-rc.3",
+  "supersedes": "rc/290-rc.2 (4abb83ab3f) - #285 hand-off stuck: todo not accepted, unchanged poll skipped",
+  "baseMaster": "4abb83ab3fcb02d0675cb107a57050d24a5d3a23",
+  "baseNote": "base = rc/290-rc.2, installed in production 2026-12-25T04:09Z. Owner order 2026-12-25 01:15 -03: fix at the source and prove through the flow.",
+  "tasks": [
+    290
+  ],
   "preserved": {
     "task-203 (PR #340, not merged)": "cherry-pick -x 546b92ca3a (truncated board read / pagination) + 4380d6e38e (maxWorking counts Working column); tree == PR #340 head 4380d6e38e",
     "installed base": "627eec5959 already carries PR #340 configurable Simultaneous tasks cap"
   },
   "composition": {
-    "task-290": "cherry-pick -x -m1 eb52c77985 (PR #291, reviewed head 90102e1c50)"
+    "task-290": "cherry-pick -x -m1 eb52c77985 (PR #291, reviewed head 90102e1c50)",
+    "task-290 follow-up": "f260caaf14 (= task-290 96d59c483, PR #343): pending label hand-off from todo and on unchanged polls"
   },
   "frozen": true
 }
