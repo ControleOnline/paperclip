@@ -3,6 +3,7 @@ import { expect, userEvent, within } from "storybook/test";
 import { Route, Routes } from "@/lib/router";
 import { McpConnectPage, AssistantConnectionsPage } from "@/pages/McpConnect";
 import { consentSubmission, installPublicMcpFixture, request } from "../../fixtures/publicMcp";
+import { withStoryLocale } from "../../fixtures/storyLocale";
 
 const meta = {
   id: "assistant-connections-consent",
@@ -18,7 +19,7 @@ const meta = {
       "boundary": "fixtures"
     },
   },
-  beforeEach: ({ parameters }) => installPublicMcpFixture(parameters.fixture),
+  beforeEach: ({ parameters }) => withStoryLocale(parameters.locale, installPublicMcpFixture(parameters.fixture)),
   render: () => <Routes><Route path="/mcp-connect/:id" element={<McpConnectPage />} /><Route path="/assistant-connections" element={<AssistantConnectionsPage />} /></Routes>,
 } satisfies Meta<typeof McpConnectPage>;
 export default meta;
@@ -165,3 +166,16 @@ export const ConfigurationOptOut: Story = {
     await expect(consentSubmission).toHaveBeenCalledWith(expect.objectContaining({ allowConfiguration: false, allowWrites: false }));
   },
 };
+
+// pt-BR review captures (#167): the consent card has no mixed-language copy.
+const PT_BR = { locale: "pt-BR" };
+export const PtBrNoneChecked: Story = { parameters: PT_BR };
+export const PtBrChoosing: Story = { parameters: PT_BR, play: chooseOrganization };
+export const PtBrRequestedOrganization: Story = { parameters: { ...PT_BR, ...HostedOrganization.parameters } };
+export const PtBrReadOnly: Story = { parameters: { ...PT_BR, ...HostedReadOnly.parameters } };
+export const PtBrConnecting: Story = { parameters: { ...PT_BR, fixture: { pending: true } }, play: async context => {
+  await chooseOrganization(context);
+  await userEvent.click(within(context.canvasElement).getByRole("button", { name: "Conectar 1 organização" }));
+} };
+export const PtBrUnavailable: Story = { parameters: { ...PT_BR, fixture: { unavailable: true } } };
+export const PtBrSignIn: Story = { parameters: { ...PT_BR, fixture: { request: { requiresSignIn: true, companies: [] } } } };
