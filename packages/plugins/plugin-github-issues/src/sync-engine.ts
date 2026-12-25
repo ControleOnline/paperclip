@@ -1204,6 +1204,13 @@ export class SyncEngine {
     // walked back by the next sync. While the issue is in progress the
     // hand-off comment below fires on the fingerprint-changing event.
     const sameDecision = route.agentId === link.routing.agentId && route.ruleKind === link.routing.ruleKind;
+    // agents-brain-community#510: a label hand-off held back because the task
+    // was in progress stays pending (link.routing.agentId still names the old
+    // decision) and is applied on the first sync that finds no active run,
+    // even though the fingerprint no longer changes.
+    if (route.fingerprint === link.routing.fingerprint && this.pendingLabelHandoff(link, issue, route) && !this.hasActiveRun(issue)) {
+      return this.applyLabelRoute(link, issue, task, route);
+    }
     const stageOverRepository = route.ruleKind === "agent_label" && link.routing.ruleKind === "repository";
     if (route.fingerprint === link.routing.fingerprint && (sameDecision || !stageOverRepository || issue.status === "in_progress")) return issue;
     link.routing.fingerprint = route.fingerprint;
@@ -1231,9 +1238,22 @@ export class SyncEngine {
     const activate = symphony && LABEL_ROUTES.has(route.ruleKind);
     const target = (await this.agentList()).find((a) => a.id === agentId);
     const name = target?.name ?? agentId;
+    // agents-brain-community#510: only a running agent keeps its task. With no
+    // active run the old owner is merely re-woken by continuation and, by
+    // governance, never touches the assignee, so the plugin hands off itself
+    // (to todo, below). With a run active the hand-off stays pending until the
+    // run ends (see syncRouting).
+    const agentOwned = Boolean(issue.assigneeAgentId) && !issue.assigneeUserId;
+    const handOffInProgress = issue.status === "in_progress" && issue.assigneeAgentId !== agentId && agentOwned;
     if (issue.status === "in_progress" && issue.assigneeAgentId !== agentId && route.ruleKind !== "delivery_gates") {
-      await this.comment(issue.id, `GitHub routing (${route.ruleKind}) now points to ${name}. The current owner should hand off this issue.`);
-      return issue;
+      if (!agentOwned) {
+        await this.comment(issue.id, `GitHub routing (${route.ruleKind}) now points to ${name}. The current owner should hand off this issue.`);
+        return issue;
+      }
+      if (this.hasActiveRun(issue)) {
+        await this.comment(issue.id, `GitHub routing (${route.ruleKind}) now points to ${name}. The hand-off happens automatically when the current run ends.`);
+        return issue;
+      }
     }
     // #276: delivery_gates means every validator already accepted, so the
     // previous owner is done even if the task still says in_progress (the
@@ -1248,6 +1268,12 @@ export class SyncEngine {
         ? `GitHub ${link.externalKey}: every delivery gate is accepted, so this routes to ${name} for homologation now. Working/Ready + gates complete is the trigger: compose one frozen RC with the eligible tasks, promote staging until it equals the RC tip, validate, move the inventoried tasks to In Review in GitHub, and only then remove agent:devops. Deploy is production after human homologation; never block this for being in Working.`
         : `GitHub ${link.externalKey} labels (${route.ruleKind}) route this issue to ${name}.`);
     }
+    // #510: the previous owner's in_progress is not the new owner's; the new
+    // agent starts from todo like any routed task.
+    if (handOffInProgress && !this.hasActiveRun(issue)) {
+      updated = await this.updateIssue(updated.id, { status: "todo" });
+      link.baseSnapshot.paperclipStatus = "todo";
+    }
     if (!activate) {
       await this.wake(link, updated, "github_label_routed");
       return updated;
@@ -1261,6 +1287,26 @@ export class SyncEngine {
     }
     await this.wake(link, updated, "github_label_routed");
     return updated;
+  }
+
+  private hasActiveRun(issue: Issue): boolean {
+    return Boolean(issue.executionRunId || issue.checkoutRunId);
+  }
+
+  /**
+   * #510: a label route that was not applied because the task was in progress
+   * with another agent. Only an agent-owned task qualifies (a person's task is
+   * never taken), and a Paperclip-side reassignment after the route was applied
+   * is not pending (link.routing.agentId already equals the route, #92).
+   */
+  private pendingLabelHandoff(link: TaskLink, issue: Issue, route: RoutingDecision): boolean {
+    return this.deps.config.labelsWake
+      && LABEL_ROUTES.has(route.ruleKind)
+      && issue.status === "in_progress"
+      && Boolean(issue.assigneeAgentId)
+      && !issue.assigneeUserId
+      && issue.assigneeAgentId !== route.agentId
+      && link.routing.agentId !== route.agentId;
   }
 
   private async applyAssignment(link: TaskLink, issue: Issue, route: RoutingDecision): Promise<Issue> {
