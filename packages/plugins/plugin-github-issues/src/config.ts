@@ -2,6 +2,7 @@ import type { ImportBody, ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } fro
 import { parseGovernanceSource, type GovernanceSource } from "./governance.js";
 import { parseDesignPolicy, type DesignPolicy } from "./design.js";
 import { parseWatchdog, type WatchdogConfig } from "./watchdog.js";
+import { parseBacklogPromotion, type BacklogPromotionConfig } from "./backlog-promotion.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -163,6 +164,7 @@ export interface GitHubConnectorConfig {
   /** GitHub logins the agents act as. They are not treated as human assignees. */
   agentLogins: string[];
   admission: AdmissionConfig;
+  backlogPromotion: BacklogPromotionConfig;
   allowAutoClose: boolean;
   wakeDebounceSeconds: number;
   reconcileBatchSize: number;
@@ -207,7 +209,7 @@ function idStr(value: unknown): string | null {
   return optStr(value);
 }
 
-function optStr(value: unknown): string | null {
+export function optStr(value: unknown): string | null {
   const v = str(value);
   return v.length > 0 ? v : null;
 }
@@ -247,7 +249,7 @@ function records(value: unknown): Record<string, unknown>[] {
   return value.filter((v): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v));
 }
 
-function strings(value: unknown): string[] {
+export function strings(value: unknown): string[] {
   const list = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
   return [...new Set(list.map(str).filter((v) => v.length > 0))];
 }
@@ -431,6 +433,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     humanWorkStatuses: input.humanWorkStatuses === undefined ? ["working"] : strings(input.humanWorkStatuses).map(normalizeName),
     agentLogins: strings(input.agentLogins).map(normalizeName),
     admission: parseAdmission(input.admission),
+    backlogPromotion: parseBacklogPromotion(input.backlogPromotion, owner),
     allowAutoClose: bool(input.allowAutoClose, false),
     wakeDebounceSeconds: num(input.wakeDebounceSeconds, 60, 0, 3600),
     reconcileBatchSize: num(input.reconcileBatchSize, 25, 1, 100),

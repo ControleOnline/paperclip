@@ -222,7 +222,7 @@ const manifest: PaperclipPluginManifestV1 = {
           overrides: {
             type: "array",
             title: "Overrides",
-            items: { type: "string", enum: ["openStatuses", "reopenStatuses", "humanWorkStatuses", "repositories", "admission"] },
+            items: { type: "string", enum: ["openStatuses", "reopenStatuses", "humanWorkStatuses", "repositories", "admission", "backlogPromotion"] },
             description: "Fields that keep the panel value instead of the board's. The health shows a warning while they diverge.",
           },
         },
@@ -291,6 +291,19 @@ const manifest: PaperclipPluginManifestV1 = {
           staleTodoHours: { type: "number", default: 4, minimum: 0, title: "Todo without assignee (hours)", description: "Alert when a todo task has no assignee for longer than this. 0 = off." },
           idleQueueHours: { type: "number", default: 2, minimum: 0, title: "No agent run with a waiting queue (hours)", description: "Alert when no agent ran for longer than this while tasks wait in todo, in progress, blocked or in review. 0 = off." },
           statusDrift: { type: "string", enum: ["fix", "alert", "off"], default: "fix", title: "Status drift with GitHub", description: "fix: write the missed status to GitHub (or read GitHub back) and alert only what is left. alert: only alert. off: do not check." },
+        },
+      },
+      backlogPromotion: {
+        type: "object",
+        title: "Promote a package from the backlog",
+        description: "When every watched column is empty and no agent is running, the connector moves one package from the backlog column to the queue column and comments on each card. A package is a GitHub parent issue with all its sub-issues (any size); an issue with neither is a package of one. Whichever issue is picked, parent or sub-issue, the whole package moves. The first repositories go first, then the admission priority, then the oldest issue. Needs a write-capable sync mode and Projects write permission.",
+        "x-paperclip-section": "import",
+        properties: {
+          enabled: { type: "boolean", title: "Enabled", default: false },
+          fromStatus: { type: "string", title: "Backlog column", default: "Backlog", "x-paperclip-suggestions": { fromFields: ["/project/columns"] } },
+          toStatus: { type: "string", title: "Column it moves to", default: "Ready", "x-paperclip-suggestions": { fromFields: ["/project/columns"] } },
+          watchStatuses: { type: "array", items: { type: "string", "x-paperclip-suggestions": { fromFields: ["/project/columns"] } }, title: "Columns that must be empty", default: ["Ready", "Working"] },
+          firstRepositories: { type: "array", items: { type: "string" }, title: "Repositories promoted first", description: "owner/name (wildcards allowed), highest first, e.g. the governance and internal tools repositories." },
         },
       },
       agentLogins: {

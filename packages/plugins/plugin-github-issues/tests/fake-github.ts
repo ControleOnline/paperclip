@@ -42,6 +42,8 @@ export class FakeGitHub {
   columns = new Map<string, string>();
   projectOptions = [{ id: "opt-ready", name: "Ready" }, { id: "opt-review", name: "In review" }, { id: "opt-done", name: "Done" }];
   columnMoves: Array<{ itemId: string; optionId: string }> = [];
+  /** Sub-issue parent by child node id (#262). */
+  parents = new Map<string, string>();
   projectAdds: string[] = [];
   pageSize = 100;
   viewerForbidden = false;
@@ -235,8 +237,48 @@ export class FakeGitHub {
     return json({ message: `unhandled ${method} ${path}` }, 404);
   };
 
+  setParent(child: number, parent: number, repo = REPO, parentRepo = repo): void {
+    this.parents.set(this.byNumber(repo, child).node_id, this.byNumber(parentRepo, parent).node_id);
+  }
+
+  private byNode(nodeId: unknown): FakeIssue | undefined {
+    return [...this.issues.values()].find((i) => i.node_id === nodeId);
+  }
+
+  /** Items of the project whose column is in a status filter like `status:"A","B"`. */
+  private itemsIn(query: string, openOnly: boolean): FakeIssue[] {
+    const match = /status:((?:"[^"]*",?)+)/.exec(query);
+    const wanted = new Set((match?.[1] ?? "").split(",").map((c) => c.replace(/"/g, "").toLowerCase()).filter(Boolean));
+    return [...this.issues.values()].filter((i) => {
+      const column = this.columns.get(i.node_id);
+      return column !== undefined && wanted.has(column.toLowerCase()) && (!openOnly || i.state === "open");
+    });
+  }
+
   private graphql(body: { query: string; variables: Record<string, unknown> }, json: (value: unknown, status?: number) => Response): Response {
     const q = body.query;
+    if (q.includes("items(first: 1, query:")) {
+      return json({ data: { organization: { projectV2: { items: { totalCount: this.itemsIn(String(body.variables.query), false).length } } } } });
+    }
+    if (q.includes("items(first: 100")) {
+      const nodes = this.itemsIn(String(body.variables.query), true).map((i) => ({
+        id: `item-${i.node_id}`,
+        fieldValueByName: { name: this.columns.get(i.node_id) },
+        content: { __typename: "Issue", id: i.node_id, number: i.number, state: i.state.toUpperCase(), title: i.title, createdAt: i.created_at, repository: { nameWithOwner: i.repo }, labels: { nodes: i.labels.map((name) => ({ name })) } },
+      }));
+      return json({ data: { organization: { projectV2: { items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } } });
+    }
+    if (q.includes("parent { id }")) {
+      const issue = this.byNode(body.variables.id);
+      const parent = issue ? this.parents.get(issue.node_id) : undefined;
+      return json({ data: { node: issue ? { id: issue.node_id, parent: parent ? { id: parent } : null } : null } });
+    }
+    if (q.includes("subIssues(")) {
+      const issue = this.byNode(body.variables.id);
+      if (!issue) return json({ data: { node: null } });
+      const children = [...this.parents].filter(([, parent]) => parent === issue.node_id).map(([child]) => ({ id: child }));
+      return json({ data: { node: { id: issue.node_id, number: issue.number, state: issue.state.toUpperCase(), repository: { nameWithOwner: issue.repo }, subIssues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: children } } } });
+    }
     if (q.includes("nodes(ids:")) {
       const ids = body.variables.ids as string[];
       return json({

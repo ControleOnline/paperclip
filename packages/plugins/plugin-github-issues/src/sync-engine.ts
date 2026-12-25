@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
+import { promoteBacklog } from "./backlog-promotion.js";
 import { connectorInstanceId, inboundAllowed, normalizeName, outboundAllowed, type GitHubConnectorConfig } from "./config.js";
 import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemState, type ProjectMeta } from "./github-client.js";
 import { humanOwner, linkedHumanOwner, recordSeenHumans, releaseToHuman, resumeFromHuman, type OwnershipPort } from "./human-ownership.js";
@@ -496,12 +497,27 @@ export class SyncEngine {
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
     stats.reconciled = await this.reconcile(passed);
+    await this.promoteBacklog();
     if (stats.errors === 0) {
       // A clean sync clears the error the last failure left behind, as the Jira connector does.
       this.health.lastError = null;
       if (this.health.status !== "paused") this.health.status = "healthy";
     }
     return stats;
+  }
+
+  /** ControleOnline fork (#262): one Backlog package to Ready when the board is idle; rule in backlog-promotion.ts. */
+  async promoteBacklog(): Promise<string[]> {
+    return promoteBacklog({
+      config: this.deps.config, client: this.deps.client, logger: this.deps.ctx.logger, companyId: this.deps.companyId,
+      now: () => this.nowIso(),
+      warn: (message) => this.health.warnings.push(message),
+      agents: () => this.agentList(),
+      projectMeta: async (project) => (this.projectMetaCache ??= await this.deps.client.projectMeta(project)),
+      remember: (nodeId, state) => this.projectCache.set(nodeId, state),
+      inScope: (repository) => this.inScope(repository),
+      outbound: (fn) => this.safeOutbound(fn),
+    });
   }
 
   /**
