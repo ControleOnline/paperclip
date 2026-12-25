@@ -31,6 +31,16 @@ describe("project auto-add for labelled issues", () => {
     expect(env.fake.columns.get(backlog.node_id)).toBe("Backlog");
   });
 
+  it("never resets a Working issue to Ready on a later sync (ui-ppc#116)", async () => {
+    const env = await createEnv(config);
+    const working = env.fake.addIssue({ number: 1, title: "Working", labels: ["agent:developer", "agent:design-ux:prototype-accepted"] });
+    env.fake.columns.set(working.node_id, "Working");
+    await env.sync();
+    await env.sync();
+    expect(env.fake.projectAdds).toHaveLength(0);
+    expect(env.fake.columns.get(working.node_id)).toBe("Working");
+  });
+
   it("does nothing when autoAddLabelled is off", async () => {
     const env = await createEnv({
       ...config,

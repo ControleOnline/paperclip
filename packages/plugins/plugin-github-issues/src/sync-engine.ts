@@ -270,6 +270,16 @@ export class SyncEngine {
       if (!this.deps.config.labels.every((label) => task.labels.includes(normalizeName(label)))) continue;
       if (!(await this.labelOpens(task))) continue;
       try {
+        // Defence in depth (2026-12-24, ui-ppc#116 Working->Ready): a cache
+        // miss is not proof the issue is outside the project. Re-check this
+        // one issue directly; if it already has a project item, cache its
+        // real column and never reset it to the auto-add column.
+        const existing = await this.deps.client.projectStates([nodeId], project).catch(() => null);
+        const found = existing?.get(nodeId);
+        if (found) {
+          this.projectCache.set(nodeId, found);
+          continue;
+        }
         this.projectMetaCache ??= await this.deps.client.projectMeta(project);
         const option = this.projectMetaCache.options.find((o) => normalizeName(o.name) === targetStatus);
         if (!option) {
