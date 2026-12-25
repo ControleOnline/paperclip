@@ -49,6 +49,8 @@ export class FakeGitHub {
   renames = new Map<string, string>();
   /** #266: where a renamed repository redirects to (another origin is refused by the client). */
   redirectOrigin = API;
+  /** paperclip#285: repositories the connector can no longer read (lost access). */
+  hiddenRepos = new Set<string>();
   private seq = 1000;
   private bump = 0;
 
@@ -84,6 +86,11 @@ export class FakeGitHub {
     const issue = this.byNumber(repo, number);
     Object.assign(issue, patch);
     issue.updated_at = this.tick();
+  }
+
+  /** paperclip#285: the issue is deleted on GitHub (reads answer 404). */
+  remove(number: number, repo = REPO): void {
+    this.issues.delete(this.byNumber(repo, number).id);
   }
 
   setColumn(number: number, column: string | null, repo = REPO): void {
@@ -165,6 +172,12 @@ export class FakeGitHub {
     }
     if (path === "/graphql" && method === "POST") return this.graphql(body as { query: string; variables: Record<string, unknown> }, json);
 
+    const repoOnly = /^\/repos\/([^/]+\/[^/]+)$/.exec(path);
+    if (repoOnly && method === "GET") {
+      const repo = decodeURIComponent(repoOnly[1] ?? "");
+      if (this.hiddenRepos.has(repo)) return json({ message: "Not Found" }, 404);
+      return json({ id: 1, full_name: repo });
+    }
     const list = /^\/repos\/([^/]+\/[^/]+)\/issues$/.exec(path);
     if (list && method === "GET") {
       const repo = decodeURIComponent(list[1] ?? "");

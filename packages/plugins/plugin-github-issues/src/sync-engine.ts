@@ -41,6 +41,8 @@ const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
 const LABEL_ROUTES = new Set(["label", "agent_label", "delivery_gates"]);
 // Statuses a label route activates to todo; a finished round is reopened.
 const LABEL_ACTIVATES = new Set(["backlog", "blocked"]);
+// paperclip#285: statuses a deleted GitHub issue cancels (no work running or in review).
+const CANCEL_ON_DELETE = new Set(["backlog", "todo", "blocked"]);
 // agents-brain-community#571: the last of the six delivery tags. A closed
 // issue that carries it is delivered, so its task is done.
 const PRODUCTION_LABEL = "agent:devops:production";
@@ -1653,10 +1655,19 @@ export class SyncEngine {
    * waits for the run to end; the next pass settles it. Reopening the GitHub
    * issue reopens the task, so the close is reversible. Returns null when the
    * issue is open, the task is already closed, or the close is not finished
-   * (that stays a closure conflict for an operator).
+   * (that stays a closure conflict for an operator). A Blocked task follows
+   * the same gate (paperclip#285): closed as completed without the production
+   * tag keeps the closure conflict, so a merged `Closes #N` never skips the
+   * QA/Security/DevOps gates.
    */
   private async settleClosedIssue(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue | null> {
-    if (task.state.category !== "terminal" || CLOSED.has(issue.status)) return null;
+    if (task.state.category !== "terminal") return null;
+    if (CLOSED.has(issue.status)) {
+      // paperclip#285: backfill. A closure conflict whose task was already
+      // closed (by an operator, the agent, or an older pass) is settled.
+      this.settleConflicts(link, "closure", issue.status);
+      return null;
+    }
     if (issue.executionRunId || issue.checkoutRunId) return null;
     const notPlanned = task.envelope.stateReason === "not_planned";
     const delivered = !notPlanned && task.labels.some((l) => normalizeName(l) === PRODUCTION_LABEL);
@@ -1666,15 +1677,29 @@ export class SyncEngine {
     await this.comment(issue.id, `GitHub ${this.keyOf(link, task)} is ${why}, so this issue is now ${status}. Reopening the GitHub issue reopens it.`);
     const updated = await this.updateIssue(issue.id, { status });
     link.baseSnapshot.paperclipStatus = status;
-    const now = this.nowIso();
+    this.settleConflicts(link, "closure", status);
+    return updated;
+  }
+
+  /**
+   * Resolves the open conflicts of one kind as `settled_<status>` once the
+   * task reached that closed status; the link turns healthy (`<kind>_settled`)
+   * when no other conflict is open. Single settle path for closure (#571,
+   * paperclip#285) and deletion (paperclip#285). Returns whether any settled.
+   */
+  private settleConflicts(link: TaskLink, kind: "closure" | "deletion", status: string): boolean {
+    let settled = false;
     for (const c of link.conflicts) {
-      if (c.status === "open" && c.kind === "closure") {
+      if (c.status === "open" && c.kind === kind) {
         c.status = "resolved";
         c.resolution = `settled_${status}`;
+        settled = true;
       }
     }
-    if (link.status === "conflict" && !link.conflicts.some((c) => c.status === "open")) transitionLink(link, "healthy", "closure_settled", now);
-    return updated;
+    if (settled && link.status === "conflict" && !link.conflicts.some((c) => c.status === "open")) {
+      transitionLink(link, "healthy", `${kind}_settled`, this.nowIso());
+    }
+    return settled;
   }
 
   /** todo, and the delivery agent when the task still holds a default route. */
@@ -1749,7 +1774,30 @@ export class SyncEngine {
     transitionLink(link, "conflict", `conflict:${kind}`, this.nowIso(), `${kind}${field ? `:${field}` : ""} conflict`);
   }
 
+  /**
+   * The GitHub issue answers 404/410. Transfers and renames are already
+   * followed by the client (#266), so this is a deleted issue or one the
+   * connector can no longer see. paperclip#285: when the repository itself is
+   * still readable the issue is gone, and a task that is not being worked on
+   * (backlog, todo, blocked) and not owned by a person is cancelled. Otherwise,
+   * or when the repository is not readable (lost access must not cancel tasks
+   * in bulk), the deletion conflict stays. A task already closed settles it.
+   */
   private async markDeleted(link: TaskLink): Promise<void> {
+    const issue = await this.issue(link.issueId);
+    if (issue && CLOSED.has(issue.status)) {
+      if (this.settleConflicts(link, "deletion", issue.status)) await this.links.save(link);
+      return;
+    }
+    const cancellable = issue && !issue.assigneeUserId && CANCEL_ON_DELETE.has(issue.status);
+    if (issue && cancellable && (await this.deps.client.repositoryReadable(link.repository))) {
+      await this.comment(issue.id, `GitHub issue ${link.externalKey} was deleted or is no longer visible, and its repository is still readable. No work was in progress, so the issue was cancelled.`);
+      await this.updateIssue(issue.id, { status: "cancelled" });
+      link.baseSnapshot.paperclipStatus = "cancelled";
+      this.settleConflicts(link, "deletion", "cancelled");
+      await this.links.save(link);
+      return;
+    }
     if (link.conflicts.some((c) => c.status === "open" && c.kind === "deletion")) return;
     this.openConflict(link, "deletion", null, link.externalKey, null, null);
     link.statusDetail = "external issue deleted, transferred, or no longer visible";
