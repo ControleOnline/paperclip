@@ -1,0 +1,15 @@
+{
+  "branch": "rc/290-rc.2",
+  "supersedes": "rc/290 (3364213114) - missed the unmerged PR #340 head fixes",
+  "baseMaster": "627eec595967c21b0d326a3cb4aa26e6442b9ddc",
+  "baseNote": "base = payload in production (install.json sha 627eec5959, installed 2026-12-25T01:24Z). Governance repo: gates complete -> publish same round.",
+  "tasks": [290],
+  "preserved": {
+    "task-203 (PR #340, not merged)": "cherry-pick -x 546b92ca3a (truncated board read / pagination) + 4380d6e38e (maxWorking counts Working column); tree == PR #340 head 4380d6e38e",
+    "installed base": "627eec5959 already carries PR #340 configurable Simultaneous tasks cap"
+  },
+  "composition": {
+    "task-290": "cherry-pick -x -m1 eb52c77985 (PR #291, reviewed head 90102e1c50)"
+  },
+  "frozen": true
+}
