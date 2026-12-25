@@ -24,7 +24,7 @@ import { Input } from "@/components/ui/input";
 import { CompanyPatternIcon } from "@/components/CompanyPatternIcon";
 import { useResilientFetch } from "@/hooks/useResilientFetch";
 import { api } from "../api/client";
-import { describeError } from "../api/errors";
+import { classifyError, describeError } from "../api/errors";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { useTranslation } from "@/i18n";
@@ -47,11 +47,16 @@ function ClientOrigin({ origin }: { origin: string }) {
   </div>;
 }
 
-// The shared QueryErrorState renders English copy; these screens show translated text (#167).
-function TranslatedErrorState({ message, retryLabel, onRetry, retrying }: { message: string; retryLabel: string; onRetry: () => void; retrying: boolean }) {
-  return <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">
-    <span className="text-destructive">{message}</span>
-    <Button type="button" variant="outline" size="sm" className="max-sm:min-h-11" disabled={retrying} onClick={onRetry}>{retryLabel}</Button>
+// The shared QueryErrorState renders an English headline; these screens show a
+// translated one (#167). The server's readable reason stays as detail, and Retry
+// is left out when retrying cannot help, as in QueryErrorState.
+const NOT_RETRYABLE = new Set(["auth", "forbidden", "not_found"]);
+function TranslatedErrorState({ error, message, retryLabel, onRetry, retrying }: { error: unknown; message: string; retryLabel: string; onRetry: () => void; retrying: boolean }) {
+  const { body } = describeError(error);
+  return <div role="alert" data-query-view="error" className="space-y-2 text-sm">
+    <p className="text-destructive">{message}</p>
+    {body && body !== message && <p className="text-muted-foreground">{body}</p>}
+    {!NOT_RETRYABLE.has(classifyError(error)) && <Button type="button" variant="outline" size="sm" className="max-sm:min-h-11" disabled={retrying} onClick={onRetry}>{retryLabel}</Button>}
   </div>;
 }
 
@@ -156,7 +161,7 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
       {!device && data?.redirectOrigin && data.redirectOrigin !== clientOrigin && <ClientOrigin key={data.redirectOrigin} origin={data.redirectOrigin} />}
       {device && <p className="text-sm">{t("mcpConnect.confirmDeviceCode")} <strong className={cn("font-mono", ANALYTICS_NO_CAPTURE_CLASS)}>{id.toUpperCase()}</strong></p>}
       {(requestView.kind === "loading" || requestView.kind === "reconnecting") && <p role="status" className="text-sm text-muted-foreground">{t("mcpConnect.loading")}</p>}
-      {requestView.kind === "error" && <TranslatedErrorState message={t("mcpConnect.loadError")} retryLabel={t("mcpConnect.retry")} onRetry={requestView.retry} retrying={requestView.isFetching} />}
+      {requestView.kind === "error" && <TranslatedErrorState error={requestView.error} message={t("mcpConnect.loadError")} retryLabel={t("mcpConnect.retry")} onRetry={requestView.retry} retrying={requestView.isFetching} />}
       {requestView.kind === "error" && <p className="text-sm text-muted-foreground">{t("mcpConnect.startNew")}</p>}
       {device && requestView.kind === "error" && <Button variant="outline" onClick={onEditCode}>Enter a different code</Button>}
       {data?.agentConnection && !device && <form className="space-y-3" onSubmit={event => { event.preventDefault(); pairDot.mutate(); }}>
@@ -281,7 +286,7 @@ export function AssistantConnectionsPage() {
     <h1 className="text-xl font-semibold">{t("assistantConnections.title")}</h1>
     <p className="text-sm text-muted-foreground">{t("assistantConnections.description")}</p>
     {(connectionsView.kind === "loading" || connectionsView.kind === "reconnecting") && <p role="status" className="text-sm text-muted-foreground">{t("assistantConnections.loading")}</p>}
-    {connectionsView.kind === "error" && <TranslatedErrorState message={t("assistantConnections.loadError")} retryLabel={t("assistantConnections.retry")} onRetry={connectionsView.retry} retrying={connectionsView.isFetching} />}
+    {connectionsView.kind === "error" && <TranslatedErrorState error={connectionsView.error} message={t("assistantConnections.loadError")} retryLabel={t("assistantConnections.retry")} onRetry={connectionsView.retry} retrying={connectionsView.isFetching} />}
     {revoke.error && <p role="alert" className="text-sm text-destructive">{t("assistantConnections.revokeError")}</p>}
     {removeCompany.error && <p role="alert" className="text-sm text-destructive">{t("assistantConnections.removeError")}</p>}
     {active?.length === 0 && <p className="text-sm">{t("assistantConnections.empty")}</p>}
