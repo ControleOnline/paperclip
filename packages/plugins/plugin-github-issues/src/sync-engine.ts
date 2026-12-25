@@ -619,12 +619,20 @@ export class SyncEngine {
    * running (agent in error, run lost) used to count as a busy stage and
    * froze admission for every later agent.
    */
-  private async liveOpen(agentId: string, limit: number): Promise<Issue[]> {
+  private async liveOpen(agentId: string, limit: number, countIdleInProgress = false): Promise<Issue[]> {
     const companyId = this.deps.companyId;
-    const todo = await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "todo", limit });
+    // A todo parked on a future monitor is not live work: it must not occupy
+    // the agent queue or the global Working cap while it waits (#203).
+    const now = Date.now();
+    const todo = (await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "todo", limit: Math.max(limit, 100) }))
+      .filter((i) => !(i.monitorNextCheckAt && new Date(i.monitorNextCheckAt).getTime() > now))
+      .slice(0, limit);
     if (todo.length >= limit) return todo;
-    const running = (await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "in_progress", limit }))
-      .filter((i) => i.executionRunId || i.checkoutRunId);
+    const inProgress = await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "in_progress", limit });
+    // The global cap counts the Working column: once Working, a task stays
+    // Working until In Review, so an in_progress task between gates counts
+    // even with no live run. Stage/agent liveness keeps the #280 rule.
+    const running = countIdleInProgress ? inProgress : inProgress.filter((i) => i.executionRunId || i.checkoutRunId);
     return [...todo, ...running].slice(0, limit);
   }
 
@@ -661,7 +669,7 @@ export class SyncEngine {
     for (const agent of agents) {
       if (seen.has(agent.id)) continue;
       seen.add(agent.id);
-      for (const issue of await this.liveOpen(agent.id, limit)) {
+      for (const issue of await this.liveOpen(agent.id, limit, true)) {
         const link = await this.links.getByIssue(issue.id);
         if (link && this.linkInDeploy(link)) continue;
         if (link && ["backlog", "blocked", "in review"].includes(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
@@ -746,7 +754,7 @@ export class SyncEngine {
   private async dispatchQueued(): Promise<void> {
     if (!this.deps.config.admission.dispatchOnPoll || this.deps.config.runMode !== "symphony_compatible") return;
     const agents = await this.agentList();
-    const { exclusiveAgent } = this.deps.config.admission;
+    const { exclusiveAgent, maxWorking } = this.deps.config.admission;
     const gate = exclusiveAgent ? findAgentByName(agents, exclusiveAgent) : null;
     const exclusiveBusy = gate && !this.agentDown(gate) && (await this.liveOpen(gate.id, 1)).length > 0;
     const ordered = [...agents].sort((a, b) => this.stageRank(a.id, agents) - this.stageRank(b.id, agents) || a.name.localeCompare(b.name));
@@ -790,6 +798,16 @@ export class SyncEngine {
         const link = await this.links.getByIssue(next.id);
         if (!link) continue;
         if (["backlog", "blocked", "in review"].includes(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
+        // Dispatch must not create a new Working entry above the global cap
+        // (#203): waking a Ready todo hand-ons it into Working. A task already
+        // in Working may always wake so the column drains; the exclusive
+        // agent (SysAdmin) and Deploy bypass the cap.
+        if (maxWorking && agent.id !== gate?.id
+          && normalizeName(link.baseSnapshot.stateName ?? "") !== "working"
+          && (await this.globalLiveOpen(agents, maxWorking + 1)) > maxWorking) {
+          this.deps.ctx.logger.info("github dispatch held by working limit", { companyId: this.deps.companyId, agent: agent.name, externalKey: link.externalKey, issue: next.identifier ?? next.id, maxWorking });
+          continue;
+        }
         // Nothing changed on GitHub (or in the assignment) since the last
         // dispatch wake: the agent would only run empty (#275).
         const fingerprint = this.dispatchFingerprint(link, next);
