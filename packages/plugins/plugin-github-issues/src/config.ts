@@ -22,6 +22,8 @@ export interface StateMappingEntry {
 export interface AdmissionConfig {
   /** Most open (todo + in_progress) imported tasks per agent; null = no limit. */
   maxOpenPerAgent: number | null;
+  /** Most live imported tasks across all agents; null = no global limit. Deploy and the exclusive agent bypass it. */
+  maxWorking: number | null;
   /** Labels or title words, highest priority first; a task takes the rank of its first match. */
   priority: string[];
   /** Agent (name or ID) whose active task stops every new admission to other agents. */
@@ -215,8 +217,10 @@ function optStr(value: unknown): string | null {
 function parseAdmission(value: unknown): AdmissionConfig {
   const raw = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
   const max = raw.maxOpenPerAgent;
+  const maxWorking = raw.maxWorking;
   return {
     maxOpenPerAgent: typeof max === "number" && Number.isInteger(max) && max > 0 ? max : null,
+    maxWorking: typeof maxWorking === "number" && Number.isInteger(maxWorking) && maxWorking > 0 ? maxWorking : null,
     priority: strings(raw.priority).map(normalizeName),
     exclusiveAgent: optStr(raw.exclusiveAgent),
     stages: strings(raw.stages),
@@ -449,6 +453,13 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     watchdog: parseWatchdog(input.watchdog),
   };
 
+  const rawAdmission = obj(input.admission);
+  if (rawAdmission.maxWorking !== undefined && rawAdmission.maxWorking !== null && rawAdmission.maxWorking !== "") {
+    const value = rawAdmission.maxWorking;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 50) {
+      errors.push("admission.maxWorking (Simultaneous tasks) must be an integer from 1 to 50, or empty for no global limit");
+    }
+  }
   if (config.enabled) {
     if (!config.owner || !NAME.test(config.owner)) errors.push("owner (GitHub organization or user) is required");
     if (config.authMode === "token" && !config.token) errors.push("token must reference the company secret that holds a GitHub token");

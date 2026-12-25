@@ -69,6 +69,7 @@ const manifest: PaperclipPluginManifestV1 = {
       { text: "→ {routing.deliveryAgent|agent|or:Developer}", when: { field: "openStatuses", empty: true } },
       "review by {routing.reviewerAgent|agent}",
       "{routing.rules|count} routing rules",
+      "{admission.maxWorking} simultaneous tasks",
       "reopen on {reopenStatuses|join}",
       { text: "board from {governance.repository}", when: { field: "governance.repository", notEmpty: true } },
     ],
@@ -253,10 +254,11 @@ const manifest: PaperclipPluginManifestV1 = {
       admission: {
         type: "object",
         title: "Admission",
-        description: "What enters the orchestrator and in which order. Tasks not admitted stay in GitHub and are tried again on the next poll.",
+        description: "What enters the orchestrator and in which order. Tasks not admitted stay in GitHub and are tried again on the next poll. Simultaneous tasks is the live operator limit: saving it applies immediately, without restart.",
         "x-paperclip-section": "import",
         properties: {
           maxOpenPerAgent: { type: "integer", minimum: 1, title: "Open tasks per agent", description: "Most open (todo + in progress) imported tasks per agent. Empty = no limit." },
+          maxWorking: { type: "integer", minimum: 1, maximum: 50, default: 5, title: "Simultaneous tasks", description: "Most live imported tasks across all agents, and the instance run limit derived from this field. Deploy and the exclusive agent bypass the admission cap. Saving applies immediately on the next admission, with no restart and no code deploy. Empty = no global limit." },
           priority: { type: "array", items: { type: "string" }, title: "Priority", description: "Labels or title words, highest first, e.g. agent:sysadmin, critical, governanca." },
           exclusiveAgent: { type: "string", title: "Exclusive agent", description: "While this agent (name or ID) has a task in progress, no other agent receives a new task." },
           stages: { type: "array", items: { type: "string" }, title: "Stages", description: "Agents (names or IDs), highest priority first, e.g. SysAdmin, CTO, DevOps, Security, QA, Developer, Design/UX." },
