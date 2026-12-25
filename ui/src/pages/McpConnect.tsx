@@ -68,12 +68,13 @@ export function McpConnectPage({ agentPairingOnly = false }: { agentPairingOnly?
 export function McpDevicePage({ initialCode }: { initialCode?: string } = {}) {
   const [code, setCode] = useState(initialCode ?? new URLSearchParams(window.location.search).get("user_code") ?? "");
   const [submitted, setSubmitted] = useState(code);
+  const { t } = useTranslation();
   if (submitted) return <McpConnectRequest key={submitted} id={submitted} device onEditCode={() => setSubmitted("")} />;
-  return <div className="mx-auto max-w-xl py-10"><Card className="space-y-4 p-6"><div className="flex items-center gap-3"><Paperclip className="size-8 shrink-0" /><h1 className="min-w-0 text-xl font-semibold">Connect your assistant to Paperclip</h1></div>
+  return <div className="mx-auto max-w-xl py-10"><Card className="space-y-4 p-6"><div className="flex items-center gap-3"><Paperclip className="size-8 shrink-0" /><h1 className="min-w-0 text-xl font-semibold">{t("mcpConnect.deviceTitle")}</h1></div>
     <form className="space-y-4" onSubmit={event => { event.preventDefault(); setSubmitted(code.trim()); }}>
-      <label htmlFor="device-code" className="text-sm">Enter the code shown by your assistant</label>
+      <label htmlFor="device-code" className="text-sm">{t("mcpConnect.deviceCodeLabel")}</label>
       <Input id="device-code" autoComplete="off" value={code} onChange={event => setCode(event.target.value)} required maxLength={12} />
-      <div className="flex justify-end"><Button type="submit">Continue</Button></div>
+      <div className="flex justify-end"><Button type="submit">{t("mcpConnect.continue")}</Button></div>
     </form></Card></div>;
 }
 
@@ -149,7 +150,7 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
     mutationFn: () => api.post<{ redirectUrl: string }>(`${requestPrefix}/${encodeURIComponent(id)}/dot-pairing`, { pairingCode: pairingCode.trim() }),
     onSuccess: ({ redirectUrl }) => { setPairingCode(""); window.location.assign(redirectUrl); },
   });
-  if (deviceResult) return <div className="mx-auto max-w-xl py-10"><Card className="block space-y-4 p-6"><Paperclip className="size-8" /><h1 className="text-xl font-semibold">{deviceResult === "approved" ? "Access approved" : "Connection declined"}</h1><p className="text-sm">{deviceResult === "approved" ? "Return to your assistant. It will finish connecting automatically." : "No access was granted. You can start a new connection from your assistant."}</p><Button variant="outline" asChild><Link to="/">Back to Paperclip</Link></Button></Card></div>;
+  if (deviceResult) return <div className="mx-auto max-w-xl py-10"><Card className="block space-y-4 p-6"><Paperclip className="size-8" /><h1 className="text-xl font-semibold">{deviceResult === "approved" ? t("mcpConnect.deviceApprovedTitle") : t("mcpConnect.deviceDeniedTitle")}</h1><p className="text-sm">{deviceResult === "approved" ? t("mcpConnect.deviceApprovedBody") : t("mcpConnect.deviceDeniedBody")}</p><Button variant="outline" asChild><Link to="/">{t("mcpConnect.backToPaperclip")}</Link></Button></Card></div>;
   const returnPath = device ? `/mcp-device?user_code=${encodeURIComponent(id)}` : `${agentPairingOnly ? "/dot-connect" : "/mcp-connect"}/${id}`;
   return <div className="mx-auto max-w-xl py-10">
     <Card className="block space-y-4 p-6">
@@ -163,7 +164,7 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
       {(requestView.kind === "loading" || requestView.kind === "reconnecting") && <p role="status" className="text-sm text-muted-foreground">{t("mcpConnect.loading")}</p>}
       {requestView.kind === "error" && <TranslatedErrorState error={requestView.error} message={t("mcpConnect.loadError")} retryLabel={t("mcpConnect.retry")} onRetry={requestView.retry} retrying={requestView.isFetching} />}
       {requestView.kind === "error" && <p className="text-sm text-muted-foreground">{t("mcpConnect.startNew")}</p>}
-      {device && requestView.kind === "error" && <Button variant="outline" onClick={onEditCode}>Enter a different code</Button>}
+      {device && requestView.kind === "error" && <Button variant="outline" onClick={onEditCode}>{t("mcpConnect.differentCode")}</Button>}
       {data?.agentConnection && !device && <form className="space-y-3" onSubmit={event => { event.preventDefault(); pairDot.mutate(); }}>
         <p className="text-sm">Enter the one-use code from Paperclip’s agent setup to review this connection’s access. Keep the code out of Bot chat. Access is granted only when you approve the named agent below.</p>
         <label htmlFor="dot-pairing-code" className="text-sm">Pairing code</label>

@@ -52,7 +52,16 @@
     "loadError": "Couldn't load this connection request.",
     "retry": "Try again",
     "startNew": "Start a new connection from your assistant.",
-    "signIn": "Sign in / Create account"
+    "signIn": "Sign in / Create account",
+    "deviceTitle": "Connect your assistant to Paperclip",
+    "deviceCodeLabel": "Enter the code shown by your assistant",
+    "continue": "Continue",
+    "differentCode": "Enter a different code",
+    "deviceApprovedTitle": "Access approved",
+    "deviceApprovedBody": "Return to your assistant. It will finish connecting automatically.",
+    "deviceDeniedTitle": "Connection declined",
+    "deviceDeniedBody": "No access was granted. You can start a new connection from your assistant.",
+    "backToPaperclip": "Back to Paperclip"
   },
   "assistantConnections": {
     "title": "Assistant connections",
