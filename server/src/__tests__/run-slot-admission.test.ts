@@ -1,13 +1,20 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { AgentRunSlotsFull, assertAgentRunSlotFree, instanceMaxConcurrentRuns } from "../services/heartbeat/run-slot-admission.js";
+import {
+  AgentRunSlotsFull, HeldByPausingAgentRun, assertAgentRunSlotFree, instanceMaxConcurrentRuns, logHeldByPausingAgentRun,
+} from "../services/heartbeat/run-slot-admission.js";
 
 // Answers the admission queries in order: agent running count, agent limit
 // (and whether it runs outside the instance limit or pauses the others), the
 // company's running run of an agent that pauses the others, instance running count.
 function fakeTx(answers: Array<Record<string, number | boolean | string>>) {
   const queue = [...answers];
-  const query = { from: () => query, innerJoin: () => query, where: async () => [queue.shift()] };
+  const query: Record<string, unknown> = { from: () => query, innerJoin: () => query };
+  query.where = () => {
+    const rows = Promise.resolve([queue.shift()]);
+    const chain = Object.assign(rows, { orderBy: () => chain, limit: () => chain });
+    return chain;
+  };
   return { select: () => query } as unknown as Parameters<typeof assertAgentRunSlotFree>[0];
 }
 
@@ -74,5 +81,20 @@ describe("run slot admission", () => {
     process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
     await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1, outsideHostLimit: true, pausesOthers: true }]), run()))
       .resolves.toBeUndefined();
+  });
+
+  it("starts an agent that pauses the others at once, even without outsideInstanceRunLimit and with the instance full", async () => {
+    process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
+    // No pausing-run lookup and no instance count are answered: the pausing agent reads neither.
+    await expect(assertAgentRunSlotFree(fakeTx([{ count: 0 }, { limit: 1, outsideHostLimit: false, pausesOthers: true }]), run()))
+      .resolves.toBeUndefined();
+  });
+
+  it("logs a held run once per pausing run and ignores other slot refusals", () => {
+    const held = run();
+    expect(logHeldByPausingAgentRun(new AgentRunSlotsFull(held.agentId, 1, 1), held)).toBe(false);
+    expect(logHeldByPausingAgentRun(new HeldByPausingAgentRun(held.agentId, "incident-1", "sysadmin"), held)).toBe(true);
+    expect(logHeldByPausingAgentRun(new HeldByPausingAgentRun(held.agentId, "incident-1", "sysadmin"), held)).toBe(false);
+    expect(logHeldByPausingAgentRun(new HeldByPausingAgentRun(held.agentId, "incident-2", "sysadmin"), held)).toBe(true);
   });
 });
