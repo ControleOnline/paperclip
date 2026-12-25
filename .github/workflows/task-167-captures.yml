@@ -23,7 +23,7 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: npx playwright install --with-deps chromium
       - run: pnpm build-storybook
-      - run: npx playwright test --config tests/storybook-visual/playwright.config.ts --project stories public-mcp-167-screenshots.spec.ts --retries 0
+      - run: npx playwright test --config tests/storybook-visual/playwright.config.ts --project=stories public-mcp-167-screenshots --retries 0
       - if: always()
         run: mkdir -p captures && find tests/storybook-visual/test-results -name '167-*.png' -exec cp {} captures/ \; ; ls captures
       - if: always()
