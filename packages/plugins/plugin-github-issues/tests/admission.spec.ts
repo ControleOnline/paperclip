@@ -168,7 +168,8 @@ describe("maxWorking counts the Working column (#203)", () => {
   });
 
   it("4 in Working + 1 live Ready todo defer a new admission, and the Ready one is dispatched", async () => {
-    const env = await createEnv({ ...BOARD, admission: { ...CAP, dispatchOnPoll: true } });
+    // No wake debounce: the import wake must not swallow the dispatch wake.
+    const env = await createEnv({ ...BOARD, wakeDebounceSeconds: 0, admission: { ...CAP, dispatchOnPoll: true } });
     await working(env, 1, 4, ["paperclip", "agent:qa"]);
     env.wake.mockClear();
     await ready(env, 5, "Ready task");
