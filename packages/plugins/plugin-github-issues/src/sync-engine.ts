@@ -49,6 +49,12 @@ const PRODUCTION_LABEL = "agent:devops:production";
 // authorization to publish now. It is exempt from admission, and dispatch,
 // re-route and reopen treat it as work for the rule's agent.
 const DEPLOY_COLUMNS = new Set(["deploy", "deploy hlg"]);
+/** Creation time in ms; String(Date) does not sort chronologically. */
+const createdMs = (issue: { createdAt: Date | string }) => new Date(issue.createdAt).getTime();
+/** Columns whose live tasks never occupy the global maxWorking cap (#203). */
+const NOT_WORKING_COLUMNS = new Set([...DEPLOY_COLUMNS, "backlog", "blocked", "in review", "done"]);
+/** Longest reuse of the Working-column snapshot inside one pass. */
+const WORKING_SNAPSHOT_MS = 60_000;
 /** A queued Deploy wake that has not started yet counts as in flight for this long. */
 const DEPLOY_WAKE_GRACE_MS = 5 * 60_000;
 
@@ -81,6 +87,9 @@ export class SyncEngine {
   private readonly deferred = new Map<string, string[]>();
   /** Earliest stage with a candidate waiting this poll (admission.stages). */
   private stageWaiting = Number.POSITIVE_INFINITY;
+  /** Working-column issue ids for this pass (#203); null = read again. */
+  private workingSnapshot: Set<string> | null = null;
+  private workingSnapshotAt = 0;
   private projectCache = new Map<string, ProjectItemState>();
   private commentCache = new Map<string, ExternalComment[]>();
   /** Links reopened during the current inbound pass. */
@@ -472,6 +481,7 @@ export class SyncEngine {
     }
     this.deferred.clear();
     this.stageWaiting = Number.POSITIVE_INFINITY;
+    this.workingSnapshot = null;
     const seen = new Set<string>();
     const passed = new Set<string>();
     for (const entry of entries) {
@@ -643,10 +653,10 @@ export class SyncEngine {
   /**
    * Why a new task is not admitted now, or null. While the exclusive agent has
    * live work no other agent receives a new task; an agent with
-   * maxOpenPerAgent live open tasks receives no more. maxWorking caps live
-   * imported tasks across all agents; Deploy and the exclusive agent bypass
-   * that global cap. With stageGate "pipeline" an earlier stage with live
-   * work also holds later stages; with "priority" stages only order
+   * maxOpenPerAgent live open tasks receives no more. maxWorking caps the
+   * Working column plus live tasks that can still enter it (workingOccupancy);
+   * Deploy and the exclusive agent bypass that global cap. With stageGate
+   * "pipeline" an earlier stage with live work also holds later stages; with "priority" stages only order
    * admission and dispatch, so each agent holds its own task in parallel
    * (#280). A deferred task stays in GitHub and is tried again on the next
    * poll; running work is never cancelled.
@@ -663,21 +673,85 @@ export class SyncEngine {
       && DEPLOY_COLUMNS.has(normalizeName(link.baseSnapshot.stateName ?? ""));
   }
 
-  private async globalLiveOpen(agents: RoutableAgent[], limit: number): Promise<number> {
-    let count = 0;
-    const seen = new Set<string>();
-    for (const agent of agents) {
-      if (seen.has(agent.id)) continue;
-      seen.add(agent.id);
-      for (const issue of await this.liveOpen(agent.id, limit, true)) {
-        const link = await this.links.getByIssue(issue.id);
-        if (link && this.linkInDeploy(link)) continue;
-        if (link && ["backlog", "blocked", "in review"].includes(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
-        count += 1;
-        if (count >= limit) return count;
+  /**
+   * Issue ids whose stored project column is Working, routed to anyone but the
+   * exclusive agent (#203). Memoized per poll/hint/dispatch: admission asks
+   * once per Ready candidate and the link store has no column filter. A card
+   * that moves during the pass stays counted once (see workingOccupancy).
+   */
+  private async workingIssueIds(exclusiveId: string | null): Promise<Set<string>> {
+    // The age bound covers any path that reaches admission without a reset.
+    if (this.workingSnapshot && Date.now() - this.workingSnapshotAt < WORKING_SNAPSHOT_MS) return this.workingSnapshot;
+    const ids = new Set<string>();
+    for (let offset = 0, page = 0; page < 100; page += 1, offset += 1000) {
+      const links = await this.links.list(1000, offset);
+      if (links.length === 0) break;
+      for (const link of links) {
+        if (!link.issueId || link.status === "unlinked") continue;
+        if (exclusiveId && link.routing.agentId === exclusiveId) continue;
+        if (normalizeName(link.baseSnapshot.stateName ?? "") === "working") ids.add(link.issueId);
       }
     }
-    return count;
+    this.workingSnapshot = ids;
+    this.workingSnapshotAt = Date.now();
+    return ids;
+  }
+
+  /**
+   * Occupancy of the global maxWorking cap (#203), the deduplicated union of:
+   * (a) every card whose stored column is Working, whatever its internal
+   *     status (done, blocked, todo parked on a monitor): it occupies the
+   *     visible column until the projection/hand-off moves it out;
+   * (b) a live todo/in_progress task outside Working that can still wake into
+   *     Working. Deploy / Deploy HLG (any ruleKind), Backlog, Blocked,
+   *     In Review and Done never count; a Ready done/blocked/parked task is
+   *     not live, so it does not count either.
+   * The exclusive agent (SysAdmin) is outside the cap in both groups. The
+   * todo tasks of (b) are also returned as queued so dispatch can order them.
+   * Stops reading once the total reaches limit.
+   */
+  private async workingOccupancy(agents: RoutableAgent[], limit: number): Promise<{ total: number; queued: { issue: Issue; agent: RoutableAgent }[] }> {
+    const { exclusiveAgent } = this.deps.config.admission;
+    const exclusiveId = exclusiveAgent ? findAgentByName(agents, exclusiveAgent)?.id ?? null : null;
+    const working = await this.workingIssueIds(exclusiveId);
+    let total = working.size;
+    const queued: { issue: Issue; agent: RoutableAgent }[] = [];
+    const seen = new Set<string>();
+    for (const agent of agents) {
+      if (total >= limit) break;
+      if (seen.has(agent.id) || agent.id === exclusiveId) continue;
+      seen.add(agent.id);
+      for (const issue of await this.liveOpen(agent.id, limit, true)) {
+        if (working.has(issue.id)) continue;
+        // Only an imported GitHub task can enter the Working column.
+        const link = await this.links.getByIssue(issue.id);
+        if (!link) continue;
+        if (NOT_WORKING_COLUMNS.has(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
+        if (issue.status === "todo") queued.push({ issue, agent });
+        total += 1;
+        if (total >= limit) break;
+      }
+    }
+    return { total, queued };
+  }
+
+  /**
+   * Dispatch slot for a task outside Working (#203): it wakes only if Working,
+   * in_progress work outside it, the queued todo tasks dispatch serves before
+   * it (stage, agent name, creation) and the task itself stay within
+   * maxWorking. Queued tasks behind it do not count, so the head of the queue
+   * always moves: counting the whole queue would freeze it for good once it
+   * is above the cap (cap lowered, older admissions). A task woken earlier
+   * that is still todo stays ahead in the order, so it keeps its slot.
+   */
+  private async dispatchFits(agents: RoutableAgent[], agent: RoutableAgent, task: Issue, maxWorking: number): Promise<boolean> {
+    const key = (a: RoutableAgent, i: Issue) => [this.stageRank(a.id, agents), a.name, createdMs(i)] as const;
+    const before = (x: readonly [number, string, number], y: readonly [number, string, number]) =>
+      (x[0] === y[0] ? 0 : x[0] < y[0] ? -1 : 1) || x[1].localeCompare(y[1]) || x[2] - y[2];
+    const mine = key(agent, task);
+    const { total, queued } = await this.workingOccupancy(agents, 1000);
+    const behind = queued.filter((q) => q.issue.id === task.id || before(key(q.agent, q.issue), mine) >= 0).length;
+    return total - behind + 1 <= maxWorking;
   }
 
   private async admissionDeferral(task: ExternalTask): Promise<"exclusive_agent_busy" | "agent_queue_full" | "earlier_stage_busy" | "working_limit" | null> {
@@ -690,7 +764,7 @@ export class SyncEngine {
     if (this.isDeployRoute(task, route)) return null;
     const companyId = this.deps.companyId;
     const exclusive = exclusiveAgent ? findAgentByName(agents, exclusiveAgent) : null;
-    if (maxWorking && route.agentId !== exclusive?.id && (await this.globalLiveOpen(agents, maxWorking)) >= maxWorking) {
+    if (maxWorking && route.agentId !== exclusive?.id && (await this.workingOccupancy(agents, maxWorking)).total >= maxWorking) {
       const stage = stages.length > 0 ? this.stageRank(route.agentId, agents) : Number.POSITIVE_INFINITY;
       if (Number.isFinite(stage)) this.stageWaiting = Math.min(this.stageWaiting, stage);
       return "working_limit";
@@ -754,6 +828,8 @@ export class SyncEngine {
   private async dispatchQueued(): Promise<void> {
     if (!this.deps.config.admission.dispatchOnPoll || this.deps.config.runMode !== "symphony_compatible") return;
     const agents = await this.agentList();
+    // Columns moved during the poll: read the Working column again (#203).
+    this.workingSnapshot = null;
     const { exclusiveAgent, maxWorking } = this.deps.config.admission;
     const gate = exclusiveAgent ? findAgentByName(agents, exclusiveAgent) : null;
     const exclusiveBusy = gate && !this.agentDown(gate) && (await this.liveOpen(gate.id, 1)).length > 0;
@@ -784,7 +860,7 @@ export class SyncEngine {
       }
       const todo = open
         .filter((i) => i.status === "todo")
-        .sort((a, b) => Number(deployIds.has(b.id)) - Number(deployIds.has(a.id)) || String(a.createdAt).localeCompare(String(b.createdAt)));
+        .sort((a, b) => Number(deployIds.has(b.id)) - Number(deployIds.has(a.id)) || createdMs(a) - createdMs(b));
       // #595: every Deploy card of this agent is published together, so the
       // batch gets one wake (its oldest card) and the other cards none.
       if (deployIds.size > 0 && (await this.wakeDeployBatch(agent)) === "queued") {
@@ -799,12 +875,12 @@ export class SyncEngine {
         if (!link) continue;
         if (["backlog", "blocked", "in review"].includes(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
         // Dispatch must not create a new Working entry above the global cap
-        // (#203): waking a Ready todo hand-ons it into Working. A task already
-        // in Working may always wake so the column drains; the exclusive
-        // agent (SysAdmin) and Deploy bypass the cap.
+        // (#203): waking a task outside Working hand-ons it into Working
+        // (dispatchFits). A task already in Working may always wake so the
+        // column drains; the exclusive agent (SysAdmin) and Deploy bypass it.
         if (maxWorking && agent.id !== gate?.id
           && normalizeName(link.baseSnapshot.stateName ?? "") !== "working"
-          && (await this.globalLiveOpen(agents, maxWorking + 1)) > maxWorking) {
+          && !(await this.dispatchFits(agents, agent, next, maxWorking))) {
           this.deps.ctx.logger.info("github dispatch held by working limit", { companyId: this.deps.companyId, agent: agent.name, externalKey: link.externalKey, issue: next.identifier ?? next.id, maxWorking });
           continue;
         }
@@ -838,6 +914,7 @@ export class SyncEngine {
     if (raw.node_id) this.projectCache.delete(raw.node_id);
     await this.loadProjectStates([entry]);
     this.stageWaiting = Number.POSITIVE_INFINITY;
+    this.workingSnapshot = null;
     const outcome = await this.applyEntry(entry, true, true);
     await this.flushDeployBatches();
     return outcome;

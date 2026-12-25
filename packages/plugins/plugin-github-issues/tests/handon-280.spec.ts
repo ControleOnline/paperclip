@@ -114,14 +114,17 @@ describe("dispatch respects maxWorking (#203)", () => {
     await env.sync();
     const dev = (await env.issues()).find((i) => i.title.includes("New feature"))!;
     expect(dev).toBeTruthy();
-    // Monitor due again: two live tasks, cap is 1. Dispatch must not hand-on
-    // the Ready Developer task into Working above the cap.
+    // Monitor due again: two live tasks, cap is 1. QA is ahead in the
+    // dispatch order and keeps the slot; dispatch must not hand-on the Ready
+    // Developer task into Working above the cap.
     await env.updateIssue(qa.id, { monitorNextCheckAt: new Date(Date.now() - 1000) });
     env.wake.mockClear();
     env.fake.addComment(2, "alice", "please look again");
     await env.sync();
-    const held = env.wake.mock.calls.filter((c) => (c[2] as { reason: string }).reason.startsWith("github_dispatch_poll:"));
-    expect(held).toHaveLength(0);
+    const held = env.wake.mock.calls
+      .filter((c) => (c[2] as { reason: string }).reason.startsWith("github_dispatch_poll:"))
+      .map((c) => c[0]);
+    expect(held).not.toContain(dev.id);
     // Already in Working, the same task may wake so the column drains.
     env.fake.setColumn(2, "Working");
     env.fake.addComment(2, "alice", "still waiting");

@@ -108,3 +108,87 @@ describe("lean admission", () => {
     expect(await env.issues()).toHaveLength(2);
   });
 });
+
+// #203 (owner spec, 2026-12-25): maxWorking counts the deduplicated union of
+// every card in the Working column (any internal status) and live todo /
+// in_progress tasks outside Working that can still enter it. Deploy never
+// counts, whatever routed it; the exclusive agent (SysAdmin) is outside.
+describe("maxWorking counts the Working column (#203)", () => {
+  const CAP = { maxWorking: 5, stageGate: "priority" };
+  const DAY = 86_400_000;
+
+  /** Imports cards [from..to] from Ready and moves them to Working. */
+  async function working(env: Awaited<ReturnType<typeof createEnv>>, from: number, to: number, labels: string[] = ["paperclip"]) {
+    for (let n = from; n <= to; n += 1) await ready(env, n, `Working ${n}`, labels);
+    await env.sync();
+    for (let n = from; n <= to; n += 1) env.fake.setColumn(n, "Working");
+    await env.sync();
+  }
+  const byTitle = async (env: Awaited<ReturnType<typeof createEnv>>, title: string) =>
+    (await env.issues()).find((i) => i.title.includes(title));
+
+  it("5 cards in Working, done/blocked/monitor included, defer a new admission", async () => {
+    const env = await createEnv({ ...BOARD, admission: CAP });
+    await working(env, 1, 5);
+    expect(await env.issues()).toHaveLength(5);
+    await env.updateIssue((await byTitle(env, "Working 1"))!.id, { status: "done" });
+    await env.updateIssue((await byTitle(env, "Working 2"))!.id, { status: "blocked" });
+    await env.updateIssue((await byTitle(env, "Working 3"))!.id, { monitorNextCheckAt: new Date(Date.now() + DAY) });
+    await ready(env, 6, "New task");
+    await env.sync();
+    expect(await byTitle(env, "New task")).toBeUndefined();
+  });
+
+  it("4 in Working + a Deploy card routed by label admit", async () => {
+    const env = await createEnv({ ...BOARD, admission: CAP });
+    await ready(env, 5, "Publish", ["paperclip", "agent:qa"]);
+    await working(env, 1, 4);
+    env.fake.setColumn(5, "Deploy");
+    await env.sync();
+    expect((await byTitle(env, "Publish"))!.status).toBe("todo");
+    await ready(env, 6, "New task");
+    await env.sync();
+    expect(await byTitle(env, "New task")).toBeTruthy();
+  });
+
+  it("4 in Working + Ready done/blocked/monitor admit", async () => {
+    const env = await createEnv({ ...BOARD, admission: CAP });
+    await working(env, 1, 4);
+    const patches: Record<string, unknown>[] = [{ status: "done" }, { status: "blocked" }, { monitorNextCheckAt: new Date(Date.now() + DAY) }];
+    for (const [index, patch] of patches.entries()) {
+      await ready(env, 5 + index, `Ready ${5 + index}`);
+      await env.sync();
+      const issue = await byTitle(env, `Ready ${5 + index}`);
+      expect(issue).toBeTruthy();
+      await env.updateIssue(issue!.id, patch);
+    }
+    await ready(env, 8, "New task");
+    await env.sync();
+    expect(await byTitle(env, "New task")).toBeTruthy();
+  });
+
+  it("4 in Working + 1 live Ready todo defer a new admission, and the Ready one is dispatched", async () => {
+    const env = await createEnv({ ...BOARD, admission: { ...CAP, dispatchOnPoll: true } });
+    await working(env, 1, 4, ["paperclip", "agent:qa"]);
+    env.wake.mockClear();
+    await ready(env, 5, "Ready task");
+    await ready(env, 6, "New task");
+    await env.sync();
+    const queued = await byTitle(env, "Ready task");
+    expect(queued).toBeTruthy();
+    expect(await byTitle(env, "New task")).toBeUndefined();
+    const dispatched = env.wake.mock.calls
+      .filter((c) => (c[2] as { reason: string }).reason.startsWith("github_dispatch_poll:"))
+      .map((c) => c[0]);
+    expect(dispatched).toContain(queued!.id);
+  });
+
+  it("the exclusive agent in Working does not hold the others", async () => {
+    const env = await createEnv({ ...BOARD, admission: { maxWorking: 1, stageGate: "priority", exclusiveAgent: "QA" } });
+    await working(env, 1, 1, ["paperclip", "agent:qa"]);
+    expect((await byTitle(env, "Working 1"))!.assigneeAgentId).toBe("agent-qa");
+    await ready(env, 2, "Developer task");
+    await env.sync();
+    expect(await byTitle(env, "Developer task")).toBeTruthy();
+  });
+});
