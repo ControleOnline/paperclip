@@ -75,6 +75,19 @@ it("lets a person correct an invalid device code without reloading", async () =>
   } finally { page.cleanup(); }
 });
 
+it("renders the device code flow in Brazilian Portuguese", async () => {
+  await i18n.changeLanguage("pt-BR");
+  vi.mocked(api.get).mockRejectedValueOnce(new Error("Invalid code"));
+  const page = setup(true);
+  try {
+    await vi.waitFor(() => expect(page.container.textContent).toContain("Não foi possível carregar esta solicitação de conexão."));
+    flushSync(() => page.button("Digitar outro código")!.click());
+    expect(page.container.querySelector("h1")?.textContent).toBe("Conectar seu assistente ao Paperclip");
+    expect(page.container.querySelector('label[for="device-code"]')?.textContent).toBe("Digite o código mostrado pelo seu assistente");
+    expect(page.container.querySelector('button[type="submit"]')?.textContent).toBe("Continuar");
+  } finally { page.cleanup(); await i18n.changeLanguage("en"); }
+});
+
 it.each([false, true])("lets Dot use the operator pairing capability without signing into a board account (dedicated=%s)", async dedicated => {
   Object.assign(route, { agentConnection: true, requiresSignIn: true });
   vi.mocked(api.post).mockImplementationOnce(async () => ({ company: { id: "company-one", name: "Dot Test Drive" }, agent: { id: "agent-one", name: "Dot" }, permissions: "Assigned work only", accessDuration: "Ongoing until revoked", pairingExpiresAt: new Date(Date.now() + 60000).toISOString() }) as never);

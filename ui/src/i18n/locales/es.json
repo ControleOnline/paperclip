@@ -52,7 +52,16 @@
     "loadError": "No se pudo cargar esta solicitud de conexión.",
     "retry": "Reintentar",
     "startNew": "Inicia una nueva conexión desde tu asistente.",
-    "signIn": "Iniciar sesión / Crear cuenta"
+    "signIn": "Iniciar sesión / Crear cuenta",
+    "deviceTitle": "Conectar tu asistente a Paperclip",
+    "deviceCodeLabel": "Introduce el código que muestra tu asistente",
+    "continue": "Continuar",
+    "differentCode": "Introducir otro código",
+    "deviceApprovedTitle": "Acceso aprobado",
+    "deviceApprovedBody": "Vuelve a tu asistente. Terminará de conectarse automáticamente.",
+    "deviceDeniedTitle": "Conexión rechazada",
+    "deviceDeniedBody": "No se concedió ningún acceso. Puedes iniciar una nueva conexión desde tu asistente.",
+    "backToPaperclip": "Volver a Paperclip"
   },
   "assistantConnections": {
     "title": "Conexiones de asistentes",
