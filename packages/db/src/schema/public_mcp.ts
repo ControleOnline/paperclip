@@ -32,11 +32,16 @@ export const mcpOauthGrants = pgTable("mcp_oauth_grants", {
   purpose: text("purpose").$type<"personal" | "agent">().notNull().default("personal"),
   agentId: uuid("agent_id").references(() => agents.id, { onDelete: "cascade" }),
   scopes: jsonb("scopes").$type<string[]>().notNull(),
-  // `single`: authority is exactly `company_id`. `memberships` (personal grants
-  // only): authority is every company the user is an active member of, resolved
-  // live on each call; `company_id` is then only the home company used for
-  // connection lifecycle records. Unknown values are treated as `single`.
+  // Deprecated (ControleOnline #167): superseded by `company_ids` and no longer
+  // read for authority. New rows always keep `single` so a previous release still
+  // running during a rolling deploy can only narrow access, never widen it.
   companyScope: text("company_scope").$type<"single" | "memberships">().notNull().default("single"),
+  // The companies the person explicitly selected at consent; the single source of
+  // truth for a personal grant's company authority. Each call must name one of
+  // them and still pass a live membership check. `company_id` stays the immutable
+  // lifecycle anchor (revocation index, audit) and may be removed from this list.
+  // An empty list (row written by an older release) means exactly `company_id`.
+  companyIds: jsonb("company_ids").$type<string[]>().notNull().default([]),
   revokedAt: timestamp("revoked_at", { withTimezone: true }),
 
 

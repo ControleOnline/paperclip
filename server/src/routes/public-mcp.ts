@@ -246,6 +246,13 @@ export function publicMcpManagementRoutes(oauth: PublicMcpOAuth, agentOAuth?: Pu
     if (!z.uuid().safeParse(req.params.id).success) throw new McpOAuthError("invalid_request", "Invalid connection ID.");
     await oauth.revokeConnection(String(req.params.id), req.actor.userId!); res.status(204).end();
   });
+  // Remove one organization from the signed-in person's own connection (#167).
+  // The grant lookup is keyed by the session user, so another person's connection
+  // is indistinguishable from a missing one. Removing the last one revokes it.
+  router.delete("/mcp/connections/:id/companies/:companyId", realUser, sameOrigin, async (req, res) => {
+    if (!z.uuid().safeParse(req.params.id).success || !z.uuid().safeParse(req.params.companyId).success) throw new McpOAuthError("invalid_request", "Invalid connection or organization ID.");
+    res.json(await oauth.removeConnectionCompany(String(req.params.id), req.actor.userId!, String(req.params.companyId)));
+  });
   router.use(["/mcp", "/dot-mcp"], oauthErrors);
   return router;
 }
