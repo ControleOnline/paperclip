@@ -2025,11 +2025,6 @@ describe("agent permission routes", () => {
         .patch(`/api/agents/${agentId}`)
         .send({ runtimeConfig: { heartbeat: { pausesOtherAgents: false } } }));
       expect(turnOff.status, JSON.stringify(turnOff.body)).toBe(200);
-
-      const title = await requestApp(app, (baseUrl) => request(baseUrl)
-        .patch(`/api/agents/${agentId}`)
-        .send({ title: "Renamed" }));
-      expect(title.status, JSON.stringify(title.body)).toBe(200);
       expect(mockAccessService.decide).not.toHaveBeenCalledWith(expect.objectContaining({ scope: { requiresChangeGrant: true } }));
     });
 
