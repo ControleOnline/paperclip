@@ -12,6 +12,8 @@ import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, rend
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
 import type { WebhookHint } from "./webhook.js";
+import { PackageGrouper } from "./package-grouper.js";
+import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 
 export interface EngineDeps {
@@ -379,9 +381,28 @@ export class SyncEngine {
 
   /** The issue body: a pointer to the GitHub issue, or the legacy full packet. */
   private async renderBody(task: ExternalTask, routedBy: RoutingDecision["ruleKind"], comments?: ExternalComment[]): Promise<string> {
-    if (this.pointer) return renderPointer(task);
+    const packageSection = await this.packageSection(task);
+    if (this.pointer) return renderPointer(task) + packageSection;
     const recent = this.recentHumanComments(comments ?? (await this.fetchComments(task)));
-    return renderPacket({ task, comments: recent, syncMode: this.deps.config.syncMode, runMode: this.deps.config.runMode, routedBy });
+    return renderPacket({ task, comments: recent, syncMode: this.deps.config.syncMode, runMode: this.deps.config.runMode, routedBy }) + packageSection;
+  }
+
+  /** #311 item 2: the children the parent's task carries, when executeAsOne is on. */
+  private async packageSection(task: ExternalTask): Promise<string> {
+    if (!this.deps.config.packages?.executeAsOne) return "";
+    const { repository, number } = task.envelope;
+    if (!repository || typeof number !== "number") return "";
+    let children: GitHubRawIssue[] = [];
+    try {
+      children = await this.deps.client.listSubIssues(repository, number);
+    } catch (error) {
+      this.health.warnings.push(`sub-issues of ${repository}#${number}: ${error instanceof Error ? error.message : String(error)}`);
+      return "";
+    }
+    const open = children.filter((c) => (c.state ?? "open") === "open");
+    if (open.length === 0) return "";
+    const lines = open.map((c) => `- ${repositoryOf(c, repository)}#${c.number} ${c.title ?? ""}`.trimEnd());
+    return ["", "", "## Pacote", "", "Esta task leva o pacote inteiro (paperclip#311): execute todas as filhas abaixo na mesma passada, cada uma no seu repositório.", "", ...lines].join("\n");
   }
 
   /** What the issue body depends on. A pointer body changes with the title only. */
@@ -472,6 +493,8 @@ export class SyncEngine {
       return stats;
     }
     entries = entries.filter((e) => this.inScope(e.repository));
+    // #311: loose issues with evident siblings enter as one package.
+    const packageHeld = await this.groupPackages(entries);
     // Highest priority first, so a free slot goes to it: the agent's place in
     // admission.stages, then admission.priority.
     const { priority, stages } = this.deps.config.admission;
@@ -491,6 +514,10 @@ export class SyncEngine {
     const passed = new Set<string>();
     for (const entry of entries) {
       seen.add(String(entry.raw.id));
+      if (packageHeld.has(entryKey(entry))) {
+        this.defer("package_pending", `${entry.repository}#${entry.raw.number}`);
+        continue;
+      }
       try {
         // A manual (full) sync revisits every linked issue; a scheduled one
         // only those GitHub changed since the last pass.
@@ -524,6 +551,94 @@ export class SyncEngine {
       if (this.health.status !== "paused") this.health.status = "healthy";
     }
     return stats;
+  }
+
+  private defer(reason: string, key: string): void {
+    const keys = this.deferred.get(reason) ?? [];
+    keys.push(key);
+    this.deferred.set(reason, keys);
+  }
+
+  /**
+   * #311: groups the loose issues that enter an open column (to import or
+   * promote) with their evident siblings. Returns the issues that wait for a
+   * parent (entryKey); they are not imported in this pass.
+   */
+  private async groupPackages(entries: RawEntry[]): Promise<Set<string>> {
+    const cfg = this.deps.config.packages;
+    if (!cfg || cfg.grouping === "off" || this.deps.config.syncMode === "observer") return new Set();
+    try {
+      const triggers: RawEntry[] = [];
+      for (const entry of entries) if (await this.isPackageTrigger(entry)) triggers.push(entry);
+      // Creating the parent writes to GitHub: without outbound, only alert.
+      const grouping = cfg.grouping === "create" && !outboundAllowed(this.deps.config) ? "alert" : cfg.grouping;
+      const grouper = new PackageGrouper({
+        ctx: this.deps.ctx,
+        pluginId: this.deps.pluginId,
+        companyId: this.deps.companyId,
+        owner: this.deps.config.owner,
+        config: { ...cfg, grouping },
+        client: this.deps.client,
+        warn: (message) => this.health.warnings.push(message),
+        now: () => this.deps.now(),
+      });
+      const result = await grouper.run(triggers, entries);
+      if (result.parents.length > 0) this.deps.ctx.logger.info("github packages created", { companyId: this.deps.companyId, parents: result.parents });
+      // Only what is not imported yet waits for the parent: a linked sibling
+      // keeps syncing (labels, columns), so a task in progress is not frozen.
+      const held = new Set<string>();
+      const byKey = new Map(entries.map((e) => [entryKey(e), e] as const));
+      for (const key of result.held) {
+        const member = byKey.get(key);
+        if (member && !(await this.links.get(this.normalize(member).externalId))) held.add(key);
+      }
+      return held;
+    } catch (error) {
+      this.health.warnings.push(`package grouping failed: ${error instanceof Error ? error.message : String(error)}`);
+      return new Set();
+    }
+  }
+
+  /** #311: a loose, not yet imported issue entering an open column (to import or promote). */
+  private async isPackageTrigger(entry: RawEntry): Promise<boolean> {
+    if (!isLoose(entry.raw)) return false;
+    const task = this.normalize(entry);
+    if (!this.isCandidate(task)) return false;
+    if (task.state.category !== "active" && !(await this.labelOpens(task))) return false;
+    return !(await this.links.get(task.externalId));
+  }
+
+  /**
+   * #311: the webhook path. A loose issue with evident siblings (series or the
+   * same title in another repository) is not imported alone: it waits for the
+   * next poll, which sees every repository and creates the parent. The webhook
+   * never creates a parent itself. A batch (same author, few minutes) is only a
+   * guess, so it goes on as before.
+   */
+  private async holdForPackage(entry: RawEntry): Promise<boolean> {
+    const cfg = this.deps.config.packages;
+    if (!cfg || cfg.grouping === "off" || this.deps.config.syncMode === "observer") return false;
+    try {
+      if (!(await this.isPackageTrigger(entry))) return false;
+      const pool: RawEntry[] = [entry];
+      const sameRepo = await this.deps.client.listIssues(entry.repository, { since: null, labels: this.deps.config.labels, state: "open" });
+      pool.push(...sameRepo.map((raw) => ({ raw, repository: repositoryOf(raw, entry.repository) })));
+      const phrase = (entry.raw.title ?? "").replace(/["\\]/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+      if (phrase.length > 0) {
+        const qualifier = this.deps.config.project?.ownerType === "user" ? "user" : "org";
+        const found = await this.deps.client.searchIssues(`"${phrase}" in:title is:issue is:open ${qualifier}:${this.deps.config.owner}`);
+        pool.push(...found.map((raw) => ({ raw, repository: repositoryOf(raw, null) })).filter((e) => e.repository && this.inScope(e.repository)));
+      }
+      const unique = [...new Map(pool.map((e) => [entryKey(e), e] as const)).values()];
+      const group = siblingsOf(entry, unique, cfg);
+      if (!group || group.kind === "batch") return false;
+      this.health.warnings.push(`packages: ${entryKey(entry)} waits for the next sync to enter with its ${group.members.length - 1} sibling(s)`);
+      return true;
+    } catch (error) {
+      // Without the lookup the issue enters as before; the poll still groups the rest.
+      this.health.warnings.push(`package lookup for ${entryKey(entry)} failed: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
   }
 
   /** ControleOnline fork (#262): one Backlog package to Ready when the board is idle; rule in backlog-promotion.ts. */
@@ -611,6 +726,11 @@ export class SyncEngine {
     if (task.state.category !== "active" && !(await this.labelOpens(task))
       && !this.isDeployRoute(task, resolveRoute(task, this.deps.config, await this.agentList()))) return "skipped";
     if (this.deps.config.syncMode === "observer") return "skipped";
+    // #311 item 2: with executeAsOne the parent's task carries the child.
+    if (this.deps.config.packages?.executeAsOne && entry.raw.parent_issue_url) {
+      this.defer("packaged_in_parent", task.externalKey ?? `${entry.repository}#${entry.raw.number}`);
+      return "skipped";
+    }
     // #268: a task without UI is classified on admission. Admission and routing
     // see the not-applicable label right away, so the task queues for its real
     // first stage instead of the last one (Design/UX). The label is written to
@@ -935,6 +1055,7 @@ export class SyncEngine {
     await this.loadProjectStates([entry]);
     this.stageWaiting = Number.POSITIVE_INFINITY;
     this.workingSnapshot = null;
+    if (await this.holdForPackage(entry)) return "skipped";
     const outcome = await this.applyEntry(entry, true, true);
     await this.flushDeployBatches();
     return outcome;

@@ -17,6 +17,10 @@ export interface FakeIssue {
   updated_at: string;
   created_at: string;
   pull_request?: boolean;
+  /** #311: login that opened the issue (absent = no user in the payload). */
+  author?: string;
+  /** #311: REST id of the parent, when the issue is a sub-issue. */
+  parentId?: number;
 }
 
 export interface FakeComment {
@@ -63,8 +67,9 @@ export class FakeGitHub {
     return new Date(this.now() + this.bump).toISOString();
   }
 
-  addIssue(input: { number: number; title: string; body?: string | null; labels?: string[]; assignees?: string[]; repo?: string; state?: "open" | "closed"; pullRequest?: boolean }): FakeIssue {
-    const id = 500000 + input.number;
+  addIssue(input: { number: number; title: string; body?: string | null; labels?: string[]; assignees?: string[]; repo?: string; state?: "open" | "closed"; pullRequest?: boolean; author?: string; createdAt?: string }): FakeIssue {
+    const natural = 500000 + input.number;
+    const id = this.issues.has(natural) ? 700000 + (this.seq += 1) : natural;
     const issue: FakeIssue = {
       id,
       node_id: `I_${id}`,
@@ -76,9 +81,10 @@ export class FakeGitHub {
       state_reason: null,
       labels: input.labels ?? [],
       assignees: input.assignees ?? [],
-      created_at: this.tick(),
+      created_at: input.createdAt ?? this.tick(),
       updated_at: this.tick(),
       ...(input.pullRequest ? { pull_request: true } : {}),
+      ...(input.author ? { author: input.author } : {}),
     };
     this.issues.set(id, issue);
     return issue;
@@ -143,8 +149,26 @@ export class FakeGitHub {
       created_at: issue.created_at,
       updated_at: issue.updated_at,
       ...(issue.pull_request ? { pull_request: { url: "x" } } : {}),
+      ...(issue.author ? { user: { login: issue.author } } : {}),
+      parent_issue_url: this.parentUrl(issue),
+      sub_issues_summary: { total: this.childrenOf(issue).length, completed: 0 },
     };
   }
+
+  childrenOf(issue: FakeIssue): FakeIssue[] {
+    return [...this.issues.values()].filter((i) => i.parentId === issue.id);
+  }
+
+  private parentUrl(issue: FakeIssue): string | null {
+    const parent = issue.parentId === undefined ? undefined : this.issues.get(issue.parentId);
+    return parent ? `${API}/repos/${parent.repo}/issues/${parent.number}` : null;
+  }
+
+  /** #311: queries sent to /search/issues. */
+  searches: string[] = [];
+
+  /** #311: issues created through the API (POST /repos/:repo/issues). */
+  createdIssues: FakeIssue[] = [];
 
   fetch = async (url: string, init?: RequestInit): Promise<Response> => {
     const method = init?.method ?? "GET";
@@ -174,6 +198,22 @@ export class FakeGitHub {
     }
     if (path === "/graphql" && method === "POST") return this.graphql(body as { query: string; variables: Record<string, unknown> }, json);
 
+    if (path === "/search/issues" && method === "GET") {
+      // #311: enough of the search syntax for the webhook sibling lookup.
+      const q = parsed.searchParams.get("q") ?? "";
+      const phrase = /"([^"]*)"/.exec(q)?.[1]?.toLowerCase() ?? "";
+      const repo = /repo:(\S+)/.exec(q)?.[1];
+      const author = /author:(\S+)/.exec(q)?.[1]?.toLowerCase();
+      this.searches.push(q);
+      const items = [...this.issues.values()]
+        .filter((i) => !i.pull_request && i.state === "open")
+        .filter((i) => !repo || i.repo === repo)
+        .filter((i) => !author || i.author?.toLowerCase() === author)
+        .filter((i) => !phrase || i.title.toLowerCase().includes(phrase))
+        .map((i) => this.render(i));
+      return json({ total_count: items.length, items });
+    }
+
     const repoOnly = /^\/repos\/([^/]+\/[^/]+)$/.exec(path);
     if (repoOnly && method === "GET") {
       const repo = decodeURIComponent(repoOnly[1] ?? "");
@@ -198,6 +238,29 @@ export class FakeGitHub {
       const next = new URL(url);
       next.searchParams.set("page", String(page + 1));
       return json(slice.map((i) => this.render(i)), 200, hasNext ? { link: `<${next.toString()}>; rel="next"` } : {});
+    }
+
+    if (list && method === "POST") {
+      const repo = decodeURIComponent(list[1] ?? "");
+      const number = Math.max(0, ...[...this.issues.values()].filter((i) => i.repo === repo).map((i) => i.number)) + 1;
+      const issue = this.addIssue({ number, repo, title: String(body.title), body: body.body ?? null, labels: (body.labels as string[] | undefined) ?? [], author: SERVICE_LOGIN });
+      this.createdIssues.push(issue);
+      return json(this.render(issue), 201);
+    }
+
+    const subs = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/sub_issues$/.exec(path);
+    if (subs) {
+      const repo = decodeURIComponent(subs[1] ?? "");
+      const parent = [...this.issues.values()].find((i) => i.repo === repo && i.number === Number(subs[2]));
+      if (!parent) return json({ message: "Not Found" }, 404);
+      if (method === "GET") return json(this.childrenOf(parent).map((i) => this.render(i)));
+      if (method === "POST") {
+        const child = this.issues.get(Number(body.sub_issue_id));
+        if (!child) return json({ message: "Validation Failed" }, 422);
+        if (child.parentId !== undefined) return json({ message: "Issue may only have one parent" }, 422);
+        child.parentId = parent.id;
+        return json(this.render(parent), 201);
+      }
     }
 
     const one = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)(\/comments|\/labels(?:\/([^/]+))?)?$/.exec(path);
