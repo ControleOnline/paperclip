@@ -1,0 +1,10 @@
+{
+  "branch": "rc/589",
+  "baseMaster": "61e8364b8f12e2e0b54f4bf9dc7cdf08a76777f1",
+  "baseNote": "base = payload in production (install.json sha 61e8364b8f, installed 2026-12-26T07:41Z). Governance repo: gates complete -> publish same round. controleonline tip also carries PR #346 (paperclip#203, QA pending) which is intentionally NOT included.",
+  "tasks": ["agents-brain-community#589"],
+  "composition": {
+    "agents-brain-community#589": "cherry-pick -x -m1 81cd588348 (PR #347 merge, reviewed head c7feba82d9; QA+Security accepted)"
+  },
+  "frozen": true
+}
