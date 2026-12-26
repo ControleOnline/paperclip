@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { normalizeName, type GitHubConnectorConfig } from "./config.js";
 import type { ExternalTask, RoutingRuleKind } from "./types.js";
-import { designPolicyOf } from "./design.js";
+import { DESIGN_RELEASE_ACCEPTED_LABEL, LEGACY_DESIGN_NOT_APPLICABLE_LABEL, designPolicyOf, designReleaseGateSatisfied } from "./design.js";
 
 export interface RoutableAgent {
   id: string;
@@ -140,15 +140,37 @@ export function parseCommand(body: string): CommentCommand | null {
   return null;
 }
 
-/** Every delivery gate accepted: design (or not applicable), developer, QA and Security. */
+/**
+ * Every delivery gate accepted: design, developer, QA and Security. The design
+ * gate is Design/UX's approval of the implemented screen (agent:design-ux:accepted)
+ * or not-applicable; the accepted prototype alone no longer counts
+ * (agents-brain-community#632/#647), so the plugin never hands a screen task to
+ * DevOps for an RC that DevOps must refuse.
+ */
 export function deliveryGatesReady(task: ExternalTask, config: GitHubConnectorConfig): boolean {
   const labels = task.labels.map((l) => normalizeName(l));
   const has = (l: string) => labels.includes(l);
-  const designOk = !has("agent:design-ux:prototype-rejected")
-    && (has(designPolicyOf(config).label) || has("agent:design-ux:not-applicable")
-      || has("agent:design-ux:prototype-accepted")
-      || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
-  return designOk && has("agent:developer:done") && has("agent:qa:accepted") && has("agent:security:accepted");
+  return designReleaseGateSatisfied(labels, designPolicyOf(config))
+    && has("agent:developer:done") && has("agent:qa:accepted") && has("agent:security:accepted");
+}
+
+/**
+ * QA and Security accepted a screen task that still waits for Design/UX to
+ * approve the implemented screen (agents-brain-community#647): the next owner is
+ * Design/UX, not DevOps. A rejection goes back to the Developer by its own label.
+ */
+export function designReleasePending(task: ExternalTask, config: GitHubConnectorConfig): boolean {
+  const labels = task.labels.map((l) => normalizeName(l));
+  const has = (l: string) => labels.includes(l);
+  const policy = designPolicyOf(config);
+  const rejected = has("agent:design-ux:rejected") || has("agent:design-ux:prototype-rejected")
+    || has("agent:design:prototype-rejected") || has("agent:ux:prototype-rejected");
+  const notApplicable = has(policy.label) || has(LEGACY_DESIGN_NOT_APPLICABLE_LABEL);
+  // A Developer/QA/Security stage still in progress (a fix being revalidated
+  // with stale accepted labels) keeps its owner.
+  const earlierStage = has("agent:developer") || has("agent:qa") || has("agent:security");
+  return !rejected && !notApplicable && !earlierStage && !has(DESIGN_RELEASE_ACCEPTED_LABEL)
+    && has("agent:developer:done") && has("agent:qa:accepted") && has("agent:security:accepted");
 }
 
 /**
@@ -253,6 +275,16 @@ export function resolveRoute(
     if (gatesReady && !humanColumn && !higherStage && !has("agent:devops:done") && issueStateKey(task) !== "closed") {
       const r = routeNamed(agents, "devops", usable, decide, "delivery_gates");
       if (r) return r;
+    }
+    // agents-brain-community#647: QA + Security accepted a screen task without
+    // agent:design-ux:accepted. Even if Security applied agent:devops, DevOps
+    // would refuse the RC (#632), so Design/UX reviews the implemented screen
+    // first. Its approval completes the gates and the block above hands the
+    // task to DevOps on the next sync, with no extra label needed.
+    if (!gatesReady && designReleasePending(task, config) && !humanColumn && !higherStage
+      && !has("agent:devops:done") && issueStateKey(task) !== "closed") {
+      const designUx = designUxAgent(agents);
+      if (designUx && usable(designUx.id, "design-ux release acceptance")) return decide(designUx.id, "agent_label");
     }
   }
 
