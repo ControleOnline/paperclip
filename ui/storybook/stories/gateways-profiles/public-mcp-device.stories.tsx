@@ -26,13 +26,13 @@ export const ReviewAccess: Story = {};
 export const SignIn: Story = { parameters: { fixture: { request: { requiresSignIn: true, companies: [] } } } };
 export const Expired: Story = { parameters: { fixture: { deviceExpired: true } } };
 export const Pending: Story = { parameters: { fixture: { pending: true } }, play: async ({ canvasElement }) => {
-  const c = within(canvasElement); await userEvent.click(await c.findByRole("radio", { name: "Acme Research" }));
-  await userEvent.click(c.getByRole("button", { name: "Connect organization" }));
+  const c = within(canvasElement); await userEvent.click(await c.findByRole("checkbox", { name: "Acme Research" }));
+  await userEvent.click(c.getByRole("button", { name: "Connect 1 organization" }));
   await expect(c.getByRole("button", { name: "Connecting…" })).toBeDisabled();
 } };
 export const Approved: Story = { play: async ({ canvasElement }) => {
-  const c = within(canvasElement); await userEvent.click(await c.findByRole("radio", { name: "Acme Research" }));
-  await userEvent.click(c.getByRole("button", { name: "Connect organization" }));
+  const c = within(canvasElement); await userEvent.click(await c.findByRole("checkbox", { name: "Acme Research" }));
+  await userEvent.click(c.getByRole("button", { name: "Connect 1 organization" }));
   await expect(await c.findByRole("heading", { name: "Access approved" })).toBeVisible();
 } };
 export const Denied: Story = { play: async ({ canvasElement }) => {

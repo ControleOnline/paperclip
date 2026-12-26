@@ -195,7 +195,7 @@ import {
 import { readContinuationAttempt } from "../recovery/index.js";
 import { allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
+import { AgentRunSlotsFull, assertAgentRunSlotFree, logHeldByPausingAgentRun } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -1826,6 +1826,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (isExternalChatWaitAuthorizationContention(error) || error instanceof RunAdmissionClosedDuringClaim)
                 return { kind: "stale" as const, run: null };
               if (error instanceof AgentRunSlotsFull) {
+                logHeldByPausingAgentRun(error, run);
                 if (slots) slots.full = true;
                 return { kind: "stale" as const, run: null };
               }
@@ -1916,6 +1917,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }).catch((error: unknown) => {
           if (error instanceof RunAdmissionClosedDuringClaim) return null;
           if (error instanceof AgentRunSlotsFull) {
+            logHeldByPausingAgentRun(error, run);
             if (slots) slots.full = true;
             return null;
           }

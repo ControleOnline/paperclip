@@ -324,7 +324,10 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
         await withEngine(ctx, companyId, async (engine) => {
           engine.health.lastWebhookAt = now().toISOString();
           engine.health.webhookVerified = verified;
-          return engine.applyHint(hint);
+          const outcome = await engine.applyHint(hint);
+          // #262: a card leaving the last watched column can free the board (never throws).
+          await engine.promoteBacklog();
+          return outcome;
         });
       }
     },

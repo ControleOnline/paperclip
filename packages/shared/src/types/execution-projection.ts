@@ -43,6 +43,16 @@ export interface ExecutionAgentQueue {
   queuedCount: number;
 }
 
+/**
+ * The running run that holds a queued, never-started run: its agent pauses the
+ * other agents of the company while it runs (runtimeConfig.heartbeat.pausesOtherAgents).
+ */
+export interface ExecutionPausedBy {
+  runId: string;
+  agentId: string;
+  agentName: string;
+}
+
 /** Presentation of existing execution records, not a second task status machine. */
 export interface ExecutionProjection {
   /** The board can Stop this run now: any queued or running run, or a failed native run whose retry is still pending. */
@@ -72,6 +82,8 @@ export interface ExecutionProjection {
   successorRunId: string | null;
   /** Set when phase is "queued" because the agent's concurrency limit is full (cause "agent_at_capacity"). */
   agentQueue?: ExecutionAgentQueue | null;
+  /** Set when phase is "queued" because another agent pauses the others (cause "held_by_pausing_agent_run"). */
+  pausedBy?: ExecutionPausedBy | null;
 }
 
 /** These incidents require an explicit reconciliation, never a generic Retry. */

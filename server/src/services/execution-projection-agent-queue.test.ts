@@ -119,6 +119,43 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     });
   });
 
+  it("names the running agent that pauses the others on every other agent's queued run (paperclip#203)", async () => {
+    const f = await fixture({ maxConcurrentRuns: 3, running: 0 });
+    const waitingRunId = await f.queue({ priority: "high", createdMinutesAgo: 5 });
+    const incidentAgentId = randomUUID(), incidentRunId = randomUUID(), incidentQueuedRunId = randomUUID();
+    await db.insert(agents).values({ id: incidentAgentId, companyId: f.companyId, name: "Responder", adapterType: "claude_local",
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 2, pausesOtherAgents: true } } });
+    // Without a running pausing run the queued run is plainly queued.
+    expect((await executionProjectionsForRuns(db, f.companyId, [waitingRunId], now)).get(waitingRunId)).toMatchObject({
+      label: "Queued", cause: null,
+    });
+
+    await db.insert(heartbeatRuns).values([
+      { id: incidentRunId, companyId: f.companyId, agentId: incidentAgentId, status: "running", startedAt: minutesAgo(2), createdAt: minutesAgo(2) },
+      { id: incidentQueuedRunId, companyId: f.companyId, agentId: incidentAgentId, status: "queued", createdAt: minutesAgo(1) },
+    ]);
+    const projections = await executionProjectionsForRuns(db, f.companyId, [waitingRunId, incidentQueuedRunId], now);
+    expect(projections.get(waitingRunId)).toMatchObject({
+      phase: "queued",
+      label: "Paused while Responder runs",
+      cause: "held_by_pausing_agent_run",
+      pausedBy: { runId: incidentRunId, agentId: incidentAgentId, agentName: "Responder" },
+    });
+    // The pausing agent's own queued run is not held by itself.
+    expect(projections.get(incidentQueuedRunId)?.cause).not.toBe("held_by_pausing_agent_run");
+
+    // Another company is not paused.
+    const other = await fixture({ maxConcurrentRuns: 3, running: 0 });
+    const otherRunId = await other.queue({ priority: "high", createdMinutesAgo: 5 });
+    expect((await executionProjectionsForRuns(db, other.companyId, [otherRunId], now)).get(otherRunId)?.cause).toBeNull();
+
+    // Once the pausing run ends, the hold is gone.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: now }).where(eq(heartbeatRuns.id, incidentRunId));
+    expect((await executionProjectionsForRuns(db, f.companyId, [waitingRunId], now)).get(waitingRunId)).toMatchObject({
+      label: "Queued", cause: null,
+    });
+  });
+
   it("leaves out queued runs that a preview worktree's cutoff keeps from starting", async () => {
     const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
     const copiedOld = await f.queue({ priority: "critical", createdMinutesAgo: 120 });

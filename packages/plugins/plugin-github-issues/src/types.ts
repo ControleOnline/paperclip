@@ -22,6 +22,7 @@ export type RoutingRuleKind =
   | "label"
   | "agent_label"
   | "delivery_gates"
+  | "release_hold"
   | "project_column"
   | "state"
   | "user_mapping"
