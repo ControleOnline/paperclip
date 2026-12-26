@@ -2,6 +2,20 @@ import type { ErrorCategory } from "./types.js";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
+/**
+ * agents-brain-community#589: a GitHub App installation token lasts one hour.
+ * A client built once per sync kept the token it started with, so a sync that
+ * began close to the token's expiry got 401 halfway (hourly, always at the
+ * same minute). A source is asked for the token on every request, and after a
+ * 401 it is told to drop that token so the request is retried once with a
+ * fresh one.
+ */
+export interface TokenSource {
+  get(): Promise<string>;
+  /** Drops the cached token; the next get() exchanges a new one. */
+  invalidate(rejected: string): void;
+}
+
 export interface GitHubRawUser {
   login?: string;
   id?: number;
@@ -101,12 +115,18 @@ export class GitHubClient {
 
   constructor(
     apiBaseUrl: string,
-    private readonly token: string,
+    token: string | TokenSource,
     private readonly fetchImpl: FetchLike,
     private readonly sleep: (ms: number) => Promise<void> = defaultSleep,
   ) {
     this.base = apiBaseUrl.replace(/\/+$/, "");
+    this.tokens = typeof token === "string" ? { get: async () => token, invalidate: () => {} } : token;
+    this.refreshable = typeof token !== "string";
   }
+
+  private readonly tokens: TokenSource;
+  /** Only a refreshable source (App auth) retries a 401; a fixed token cannot change. */
+  private readonly refreshable: boolean;
 
   /**
    * ControleOnline fork (#266): the host's plugin fetch never follows
@@ -149,17 +169,33 @@ export class GitHubClient {
   }
 
   private async sendWithRetry(method: string, url: string, body?: unknown): Promise<Response> {
+    let reauthenticated = false;
     for (let retries = 0; ; retries += 1) {
       const canRetry = method === "GET" && retries < MAX_TRANSIENT_READ_RETRIES;
       let response: Response;
+      let token: string;
       try {
-        response = await this.sendOnce(method, url, body);
+        token = await this.tokens.get();
+      } catch (error) {
+        if (error instanceof GitHubError) throw error;
+        throw new GitHubError("provider_auth", `Paperclip could not get a GitHub token: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      try {
+        response = await this.sendOnce(method, url, token, body);
       } catch (error) {
         if (canRetry && error instanceof GitHubError && error.category === "provider_request") {
           await this.sleep(TRANSIENT_RETRY_BASE_MS * 2 ** retries);
           continue;
         }
         throw error;
+      }
+      // #589: GitHub refuses a 401 request before acting on it, so any method
+      // is safe to send again, once, with a newly exchanged token.
+      if (response.status === 401 && this.refreshable && !reauthenticated) {
+        reauthenticated = true;
+        this.tokens.invalidate(token);
+        retries -= 1;
+        continue;
       }
       if (canRetry && response.status >= 500) {
         await this.sleep(TRANSIENT_RETRY_BASE_MS * 2 ** retries);
@@ -169,13 +205,13 @@ export class GitHubClient {
     }
   }
 
-  private async sendOnce(method: string, url: string, body?: unknown): Promise<Response> {
+  private async sendOnce(method: string, url: string, token: string, body?: unknown): Promise<Response> {
     let response: Response;
     try {
       response = await this.fetchImpl(url, {
         method,
         headers: {
-          Authorization: `Bearer ${this.token}`,
+          Authorization: `Bearer ${token}`,
           Accept: "application/vnd.github+json",
           "X-GitHub-Api-Version": "2022-11-28",
           "User-Agent": "paperclip-github-issues",
