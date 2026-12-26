@@ -53,6 +53,11 @@ const PRODUCTION_LABEL = "agent:devops:production";
 // re-route and reopen treat it as work for the rule's agent.
 const DEPLOY_COLUMNS = new Set(["deploy", "deploy hlg"]);
 /** Creation time in ms; String(Date) does not sort chronologically. */
+/** Labels and GitHub assignees: what a person changes on the issue (abc#630). */
+function signalFingerprint(task: ExternalTask): string {
+  return hash(JSON.stringify([[...task.labels].sort(), task.assignees.map((a) => normalizeName(a.externalUserId)).sort()]));
+}
+
 /** True for a dispatch fingerprint stored before abc#630 (five fields). */
 function legacyDispatchFingerprint(value: string | null | undefined): boolean {
   if (!value) return false;
@@ -1152,6 +1157,7 @@ export class SyncEngine {
         paperclipStatus: issue.status,
       },
       lastExternalRevision: task.revision,
+      signalFingerprint: signalFingerprint(task),
       lastPaperclipFingerprint: null,
       lastInboundAt: now,
       lastOutboundAt: null,
@@ -1293,7 +1299,7 @@ export class SyncEngine {
     link.baseSnapshot.stateCategory = task.state.category;
     recordSeenHumans(this.deps.config, link, task);
     link.lastExternalRevision = task.revision;
-    link.signalFingerprint = hash(JSON.stringify([[...task.labels].sort(), task.assignees.map((a) => normalizeName(a.externalUserId)).sort()]));
+    link.signalFingerprint = signalFingerprint(task);
     link.lastInboundAt = now;
     link.externalKey = task.externalKey;
     link.externalUrl = task.url;
