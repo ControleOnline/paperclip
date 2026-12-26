@@ -223,7 +223,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         from unnest(${idParam}) as requested(id)
         cross join lateral (
           select r.id, r.status, r.agent_id as "agentId", r.runtime_mode as "runtimeMode", r.error_code as "errorCode",
-            r.finished_at as "finishedAt", coalesce(r.started_at, r.created_at) as "startedAt", r.scheduled_retry_at as "scheduledRetryAt",
+            r.finished_at as "finishedAt",
+            -- A run can carry a started_at older than its own row (agents-brain-community#630: started 20:31:24,
+            -- created 20:31:31). The writes that created it land in that gap; anchoring on the later of the two
+            -- keeps them from reading as a change made after the run looked at the task.
+            greatest(r.started_at, r.created_at) as "startedAt", r.scheduled_retry_at as "scheduledRetryAt",
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType') as "resultJson"
@@ -625,6 +629,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // mirror the task to the outside and are not a change to it. Counting them kept the loop alive: the
     // slot release moved the task to todo, the plugin projected that, and the sweep woke the agent again
     // (agents-brain-community#590). Inbound plugin changes are logged as issue.* actions and still count.
+    // Activity that names the run itself in details.runId (the plugin's issue.assignment_wakeup_requested
+    // for this very run) is the wake that started it, not a change after it (agents-brain-community#630).
     const changed =rowsOf<{ id: string }>(await database.execute(sql`
       select c.id from jsonb_to_recordset(${JSON.stringify(candidates)}::jsonb) as c(id text, since timestamptz, run_id text, agent_id text)
       where exists (
@@ -635,6 +641,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           select 1 from activity_log a
           where a.company_id = ${companyId} and a.entity_type = 'issue' and a.entity_id = c.id and a.created_at >= c.since
             and a.actor_type <> 'system' and coalesce(a.agent_id::text, '') <> c.agent_id and coalesce(a.run_id::text, '') <> c.run_id
+            and coalesce(a.details->>'runId', '') <> c.run_id
             and not (a.actor_type = 'plugin' and a.action not like 'issue.%'))`));
     const changedIds = new Set(changed.map(row => row.id));
     return new Set(candidates.filter(row => !changedIds.has(row.id)).map(row => row.id));
