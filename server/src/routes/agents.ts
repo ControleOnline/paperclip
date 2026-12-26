@@ -2024,6 +2024,41 @@ export function agentRoutes(
     if (previousRaw !== nextRaw) assertInstanceAdmin(req);
   }
 
+  // Run-admission privileges (#203): `pausesOtherAgents` holds every other agent of
+  // the company while this agent runs, and both flags skip the instance run limit.
+  // An agent must never grant them to itself (or to a hire) through the `allow_self`
+  // config path, so turning one on needs the protected change grant
+  // (board or `agents:configure`). Turning a flag off stays a plain config edit.
+  const RUN_ADMISSION_PRIVILEGE_KEYS = ["pausesOtherAgents", "outsideInstanceRunLimit"] as const;
+
+  function enabledRunAdmissionPrivileges(nextRuntimeConfig: unknown, previousRuntimeConfig?: unknown): string[] {
+    const next = asRecord(asRecord(nextRuntimeConfig)?.heartbeat) ?? {};
+    const previous = asRecord(asRecord(previousRuntimeConfig)?.heartbeat) ?? {};
+    return RUN_ADMISSION_PRIVILEGE_KEYS.filter((key) => next[key] === true && previous[key] !== true);
+  }
+
+  async function assertCanGrantRunAdmissionPrivileges(
+    req: Request,
+    target: { companyId: string; agentId: string },
+    nextRuntimeConfig: unknown,
+    previousRuntimeConfig?: unknown,
+  ): Promise<void> {
+    if (req.actor.type !== "agent") return;
+    const enabled = enabledRunAdmissionPrivileges(nextRuntimeConfig, previousRuntimeConfig);
+    if (enabled.length === 0) return;
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "agent_config:update",
+      resource: { type: "agent", companyId: target.companyId, agentId: target.agentId },
+      scope: { requiresChangeGrant: true },
+    });
+    if (decision.allowed) return;
+    throw forbidden(
+      `Turning on runtimeConfig.heartbeat.${enabled.join(" / ")} requires board access or the agents:configure grant.`,
+      authorizationDeniedDetails(decision),
+    );
+  }
+
   async function assertAgentDefaultEnvironmentSelection(
     companyId: string,
     environmentId: string | null | undefined,
@@ -4376,6 +4411,12 @@ export function agentRoutes(
       rollbackConfig.runtimeConfig,
       existing.runtimeConfig,
     );
+    await assertCanGrantRunAdmissionPrivileges(
+      req,
+      { companyId: existing.companyId, agentId: existing.id },
+      rollbackConfig.runtimeConfig,
+      existing.runtimeConfig,
+    );
     const rollbackAdapterType = assertKnownAdapterType(
       typeof rollbackConfig.adapterType === "string"
         ? rollbackConfig.adapterType
@@ -4582,6 +4623,7 @@ export function agentRoutes(
     const hiredAgentId = setupAgentId ?? randomUUID();
     const requestedHireConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
+    await assertCanGrantRunAdmissionPrivileges(req, { companyId, agentId: hiredAgentId }, hireInput.runtimeConfig);
     assertNoAgentAdapterConfigMutation(req, requestedHireConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, hireInput.adapterType ?? "process", requestedHireConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, hireInput.adapterType ?? "process", Object.keys(requestedHireConfig).length > 0);
@@ -4938,6 +4980,7 @@ export function agentRoutes(
     const agentId = setupId ?? randomUUID();
     const requestedCreateConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, createInput.runtimeConfig);
+    await assertCanGrantRunAdmissionPrivileges(req, { companyId, agentId }, createInput.runtimeConfig);
     assertNoAgentAdapterConfigMutation(req, requestedCreateConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, createInput.adapterType ?? "process", requestedCreateConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, createInput.adapterType ?? "process", Object.keys(requestedCreateConfig).length > 0);
@@ -5704,6 +5747,12 @@ export function agentRoutes(
         existing.runtimeConfig,
       );
       requestedRuntimeConfig = req.actor.source === "mcp_oauth" ? { ...existing.runtimeConfig, ...runtimeConfig } : runtimeConfig;
+      await assertCanGrantRunAdmissionPrivileges(
+        req,
+        { companyId: existing.companyId, agentId: existing.id },
+        requestedRuntimeConfig,
+        existing.runtimeConfig,
+      );
     }
     const touchesAdapterConfiguration =
       hasOwn(patchData, "adapterType") ||

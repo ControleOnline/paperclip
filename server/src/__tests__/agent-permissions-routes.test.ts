@@ -1958,6 +1958,94 @@ describe("agent permission routes", () => {
     expect(mockAgentService.updateAndTransition).toHaveBeenCalledWith(agentId, "resume", expect.anything(), expect.anything());
   });
 
+  describe("run-admission privileges (#203)", () => {
+    const denyChangeGrant = () => mockAccessService.decide.mockImplementation(
+      async (input: { action?: string; scope?: { requiresChangeGrant?: boolean } }) => {
+        const allowed = !input.scope?.requiresChangeGrant;
+        return {
+          allowed,
+          action: input.action,
+          reason: allowed ? "allow_self" : "deny_missing_consent",
+          explanation: allowed ? "Allowed because the actor is updating its own agent configuration." : "Change grant required.",
+        };
+      },
+    );
+    const selfAgentApp = () => createApp({ type: "agent", agentId, companyId, source: "agent_key", runId: "run-1" });
+
+    it.each(["pausesOtherAgents", "outsideInstanceRunLimit"])("rejects an agent turning on %s for itself without a change grant", async (key) => {
+      denyChangeGrant();
+      const res = await requestApp(selfAgentApp(), (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ runtimeConfig: { heartbeat: { [key]: true } } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toContain(key);
+      expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+        action: "agent_config:update",
+        resource: expect.objectContaining({ agentId }),
+        scope: { requiresChangeGrant: true },
+      }));
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it("lets an agent with the agents:configure change grant turn on pausesOtherAgents", async () => {
+      const res = await requestApp(selfAgentApp(), (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ runtimeConfig: { heartbeat: { pausesOtherAgents: true } } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({ scope: { requiresChangeGrant: true } }));
+      expect(mockAgentService.update).toHaveBeenCalled();
+    });
+
+    it("lets the board turn on pausesOtherAgents", async () => {
+      denyChangeGrant();
+      const app = createApp({ type: "board", userId: "board-user", source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] });
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ runtimeConfig: { heartbeat: { pausesOtherAgents: true } } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAgentService.update).toHaveBeenCalled();
+    });
+
+    it("keeps self-edits that do not turn a privilege on under allow_self", async () => {
+      denyChangeGrant();
+      mockAgentService.getById.mockResolvedValue({
+        ...baseAgent,
+        runtimeConfig: { heartbeat: { pausesOtherAgents: true, outsideInstanceRunLimit: true } },
+      });
+      const app = selfAgentApp();
+      const keep = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ runtimeConfig: { heartbeat: { pausesOtherAgents: true, outsideInstanceRunLimit: true, intervalSec: 600 } } }));
+      expect(keep.status, JSON.stringify(keep.body)).toBe(200);
+
+      const turnOff = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ runtimeConfig: { heartbeat: { pausesOtherAgents: false } } }));
+      expect(turnOff.status, JSON.stringify(turnOff.body)).toBe(200);
+
+      const title = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ title: "Renamed" }));
+      expect(title.status, JSON.stringify(title.body)).toBe(200);
+      expect(mockAccessService.decide).not.toHaveBeenCalledWith(expect.objectContaining({ scope: { requiresChangeGrant: true } }));
+    });
+
+    it.each(["agents", "agent-hires"])("rejects an agent creating a privileged agent without a change grant via %s", async (route) => {
+      denyChangeGrant();
+      mockAccessService.hasPermission.mockResolvedValue(true);
+      const res = await requestApp(selfAgentApp(), (baseUrl) => request(baseUrl)
+        .post(`/api/companies/${companyId}/${route}`)
+        .send({ name: "Pane", role: "engineer", adapterType: "process", runtimeConfig: { heartbeat: { pausesOtherAgents: true } } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toContain("pausesOtherAgents");
+      expect(mockAgentService.create).not.toHaveBeenCalled();
+    });
+  });
+
   it("keeps the invalid-org-chain resume guard on PATCH status idle", async () => {
     mockAgentService.getById.mockResolvedValue({
       ...baseAgent,
