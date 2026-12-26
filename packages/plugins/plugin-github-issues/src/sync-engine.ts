@@ -44,6 +44,8 @@ const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
 const LABEL_ROUTES = new Set(["label", "agent_label", "delivery_gates"]);
 // Statuses a label route activates to todo; a finished round is reopened.
 const LABEL_ACTIVATES = new Set(["backlog", "blocked"]);
+/** Statuses a gates-complete task can be stranded in with the wrong agent (paperclip#348). */
+const GATES_STRAY_STATUSES = new Set(["todo", "in_progress", "in_review", "backlog"]);
 // paperclip#285: statuses a deleted GitHub issue cancels (no work running or in review).
 const CANCEL_ON_DELETE = new Set(["backlog", "todo", "blocked"]);
 // agents-brain-community#571: the last of the six delivery tags. A closed
@@ -1545,6 +1547,12 @@ export class SyncEngine {
     if (route.fingerprint === link.routing.fingerprint && this.pendingLabelHandoff(link, issue, route) && !this.hasActiveRun(issue)) {
       return this.applyLabelRoute(link, issue, task, route);
     }
+    // paperclip#348 rule: gates complete in an operational column route to
+    // DevOps on every pass until the state changes. No stored decision or
+    // fingerprint may consume it: a task left with another agent (in_review,
+    // todo, an in_progress with no run) after the decision was recorded as
+    // DevOps never reached DevOps before.
+    if (this.gatesStray(issue, route)) return this.applyLabelRoute(link, issue, task, route);
     // CON-1500: the label's agent already holds the task (handed off in
     // Paperclip). Record the decision as applied so the link is skipped as
     // unchanged again instead of a full pass on every poll.
@@ -1643,7 +1651,24 @@ export class SyncEngine {
     if (link.routing.ruleKind === "comment_command") return false;
     if (NOT_WORKING_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? ""))) return false;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
-    return LABEL_ROUTES.has(route.ruleKind) && Boolean(route.agentId) && route.agentId !== link.routing.agentId;
+    if (LABEL_ROUTES.has(route.ruleKind) && Boolean(route.agentId) && route.agentId !== link.routing.agentId) return true;
+    // paperclip#348: the hand-off is a function of the state, not of a label
+    // event. Gates complete with the task elsewhere is outstanding on every
+    // poll (one Paperclip read, only for gates-complete cards).
+    if (route.ruleKind !== "delivery_gates" || !link.issueId) return false;
+    const issue = await this.issue(link.issueId, true);
+    return Boolean(issue && this.gatesStray(issue, route));
+  }
+
+  /**
+   * paperclip#348: every delivery gate is accepted (route delivery_gates), but
+   * the task is still with another agent and nothing runs it. A person's task,
+   * a blocked/finished task and a task with a live run are left alone.
+   */
+  private gatesStray(issue: Issue, route: RoutingDecision): boolean {
+    return route.ruleKind === "delivery_gates" && Boolean(route.agentId)
+      && issue.assigneeAgentId !== route.agentId && !issue.assigneeUserId
+      && GATES_STRAY_STATUSES.has(issue.status) && !this.hasActiveRun(issue);
   }
 
   private hasActiveRun(issue: Issue): boolean {
