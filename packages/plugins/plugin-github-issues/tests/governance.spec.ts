@@ -16,7 +16,7 @@ const BOARD = {
     { name: "Done", semantics: "done", movedBy: ["cto"] },
   ],
   repositories: "owner",
-  admission: { maxOpenPerAgent: 1, priority: ["p0", "critico"], exclusiveAgent: "SysAdmin" },
+  admission: { maxOpenPerAgent: 1, maxWorking: 5, priority: ["p0", "critico"], exclusiveAgent: "SysAdmin", stageGate: "priority", dispatchOnPoll: true },
 };
 
 const PANEL = {
@@ -35,7 +35,7 @@ describe("governance board (#45)", () => {
     expect(values.reopenStatuses).toEqual(["deploy"]);
     expect(values.humanWorkStatuses).toEqual(["working"]);
     expect(values.repositories).toEqual([]);
-    expect(values.admission).toEqual({ maxOpenPerAgent: 1, priority: ["p0", "critico"], exclusiveAgent: "SysAdmin", stages: [], stageGate: "pipeline", dispatchOnPoll: false });
+    expect(values.admission).toEqual({ maxOpenPerAgent: 1, maxWorking: 5, priority: ["p0", "critico"], exclusiveAgent: "SysAdmin", stages: [], stageGate: "priority", dispatchOnPoll: true });
     expect(parseBoard({ columns: [{ name: "Ready", semantics: "todo" }] }).board).toBeNull();
   });
 
@@ -57,6 +57,14 @@ describe("governance board (#45)", () => {
     // A panel value equal to the board is not a divergence.
     const equal = { ...raw, openStatuses: ["Working", "Ready"] };
     expect(applyGovernance(parseConfig(equal).config, board, equal, []).warnings.join(" ")).not.toContain("openStatuses");
+  });
+
+  it("lets the panel Simultaneous tasks field win over the board immediately (#203)", () => {
+    const raw = baseConfig({ ...PANEL, admission: { maxWorking: 4 } });
+    const applied = applyGovernance(parseConfig(raw).config, parseBoard(BOARD).board!, raw, []);
+    expect(applied.config.admission.maxWorking).toBe(4);
+    expect(applied.config.admission.maxOpenPerAgent).toBe(1);
+    expect(applied.config.admission.stageGate).toBe("priority");
   });
 
   it("shows the governance source in the panel", () => {

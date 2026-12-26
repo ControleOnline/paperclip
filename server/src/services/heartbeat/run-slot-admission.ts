@@ -1,4 +1,4 @@
-import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, heartbeatRuns, pluginConfig, plugins, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, asc, eq, notInArray, sql } from "drizzle-orm";
 import { logger } from "../../middleware/logger.js";
@@ -91,7 +91,7 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
     const pausing = await findPausingAgentRun(tx, run.companyId, replaced);
     if (pausing) throw new HeldByPausingAgentRun(run.agentId, pausing.runId, pausing.agentId);
   }
-  const hostLimit = instanceMaxConcurrentRuns();
+  const hostLimit = await configuredInstanceMaxConcurrentRuns(tx, run.companyId);
   if (hostLimit === null) return;
   // An agent outside the instance limit (an incident responder, the board
   // supervisor) starts at once and its runs leave the others' slots alone.
@@ -103,6 +103,32 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
       sql`not (${outsideInstanceRunLimitSql()} or ${pausesOtherAgentsSql()})`));
   const hostCount = Number(hostRunning?.count ?? 0);
   if (hostCount >= hostLimit) throw new AgentRunSlotsFull(run.agentId, hostCount, hostLimit);
+}
+
+export function parseConfiguredMaxWorking(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 50 ? value : null;
+}
+
+/**
+ * #203: the GitHub Issues plugin panel field Admission -> Simultaneous tasks
+ * (`admission.maxWorking`) is the live instance run limit for that company.
+ * It is read from plugin_config on every run-slot admission, so saving the
+ * field applies immediately with no restart and no hidden env bottleneck.
+ * `PAPERCLIP_MAX_CONCURRENT_RUNS` is only a fallback when the field is absent.
+ */
+export async function configuredInstanceMaxConcurrentRuns(
+  tx: Pick<Db, "select">,
+  companyId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<number | null> {
+  const [row] = await tx.select({ configJson: pluginConfig.configJson }).from(pluginConfig)
+    .innerJoin(plugins, eq(plugins.id, pluginConfig.pluginId))
+    .where(and(eq(pluginConfig.companyId, companyId), eq(plugins.pluginKey, "paperclip.github-issues")));
+  const config = row?.configJson as Record<string, unknown> | undefined;
+  const admission = config?.admission && typeof config.admission === "object" && !Array.isArray(config.admission)
+    ? config.admission as Record<string, unknown>
+    : undefined;
+  return parseConfiguredMaxWorking(admission?.maxWorking) ?? instanceMaxConcurrentRuns(env);
 }
 
 /**
