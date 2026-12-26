@@ -78,9 +78,10 @@ describe("package grouping in the sync (#311)", () => {
   // QA #311 bloqueio 1: the webhook path must not import a loose sibling alone.
   it("a webhook holds a loose issue with a sibling for the poll, which groups both", async () => {
     const env = await createEnv(base);
+    await env.sync();
     env.fake.addIssue({ number: 1, repo: "acme/app", title: "Renomear referências" });
     const gh = env.fake.addIssue({ number: 2, repo: "acme/web", title: "Renomear referências" });
-    const event = JSON.stringify({ action: "opened", issue: gh, repository: { name: "web", owner: { login: "acme" } }, organization: { login: "acme" } });
+    const event = JSON.stringify({ action: "opened", issue: { number: gh.number }, repository: { full_name: "acme/web", owner: { login: "acme" } } });
     await env.plugin.definition.onWebhook!({ endpointKey: "github", headers: { "X-GitHub-Event": "issues" }, rawBody: event, requestId: "w1" });
     expect(env.fake.searches.some((q) => q.includes("org:acme"))).toBe(true);
     expect(await env.issues()).toHaveLength(0);
@@ -93,8 +94,9 @@ describe("package grouping in the sync (#311)", () => {
 
   it("a webhook still imports a loose issue without siblings at once", async () => {
     const env = await createEnv(base);
+    await env.sync();
     const gh = env.fake.addIssue({ number: 1, repo: "acme/app", title: "Tarefa única" });
-    const event = JSON.stringify({ action: "opened", issue: gh, repository: { name: "app", owner: { login: "acme" } }, organization: { login: "acme" } });
+    const event = JSON.stringify({ action: "opened", issue: { number: gh.number }, repository: { full_name: "acme/app", owner: { login: "acme" } } });
     await env.plugin.definition.onWebhook!({ endpointKey: "github", headers: { "X-GitHub-Event": "issues" }, rawBody: event, requestId: "w1" });
     expect(await env.issues()).toHaveLength(1);
   });
