@@ -1,10 +1,10 @@
 {
-  "branch": "rc/589",
-  "baseMaster": "61e8364b8f12e2e0b54f4bf9dc7cdf08a76777f1",
-  "baseNote": "base = payload in production (install.json sha 61e8364b8f, installed 2026-12-26T07:41Z). Governance repo: gates complete -> publish same round. controleonline tip also carries PR #346 (paperclip#203, QA pending) which is intentionally NOT included.",
-  "tasks": ["agents-brain-community#589"],
+  "branch": "rc/647",
+  "baseMaster": "939a617f8b827e58086ceac63481863290f22aad",
+  "baseNote": "base = payload in production (install.json sha 939a617f8b = rc/589, installed 2026-12-26T16:51Z). Governance repo: gates complete -> publish same round. controleonline tip also carries PR #346 (paperclip#203, Security pending) which is intentionally NOT included.",
+  "tasks": ["agents-brain-community#647"],
   "composition": {
-    "agents-brain-community#589": "cherry-pick -x -m1 81cd588348 (PR #347 merge, reviewed head c7feba82d9; QA+Security accepted)"
+    "agents-brain-community#647": "cherry-pick -x -m1 1373e8104e (PR #349 merge, reviewed head 3533d1cd15; QA+Security accepted, design-nao-aplicavel)"
   },
   "frozen": true
 }
