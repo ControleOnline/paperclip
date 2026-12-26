@@ -72,6 +72,9 @@ function legacyDispatchFingerprint(value: string | null | undefined): boolean {
 
 /** Creation time in ms; String(Date) does not sort chronologically. */
 const createdMs = (issue: { createdAt: Date | string }) => new Date(issue.createdAt).getTime();
+/** A todo parked on a future monitor waits; it is not live work (#203, paperclip#348). */
+export const isParkedOnMonitor = (issue: Pick<Issue, "status" | "monitorNextCheckAt">, now = Date.now()) =>
+  issue.status === "todo" && !!issue.monitorNextCheckAt && new Date(issue.monitorNextCheckAt).getTime() > now;
 /** Columns whose live tasks never occupy the global maxWorking cap (#203). */
 const NOT_WORKING_COLUMNS = new Set([...DEPLOY_COLUMNS, "backlog", "blocked", "in review", "done"]);
 /** Longest reuse of the Working-column snapshot inside one pass. */
@@ -791,7 +794,7 @@ export class SyncEngine {
     // the agent queue or the global Working cap while it waits (#203).
     const now = Date.now();
     const todo = (await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "todo", limit: Math.max(limit, 100) }))
-      .filter((i) => !(i.monitorNextCheckAt && new Date(i.monitorNextCheckAt).getTime() > now))
+      .filter((i) => !isParkedOnMonitor(i, now))
       .slice(0, limit);
     if (todo.length >= limit) return todo;
     const inProgress = await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "in_progress", limit });
@@ -848,6 +851,15 @@ export class SyncEngine {
         if (normalizeName(link.baseSnapshot.stateName ?? "") === "working") ids.add(link.issueId);
       }
     }
+    // paperclip#348: a todo parked on a future monitor is not live work, so it
+    // occupies neither the cap nor the queue, even with its card in Working.
+    // A tracker card waiting on its sub-issues used to hold a slot those
+    // sub-issues needed to enter Working: a deadlock.
+    const now = Date.now();
+    for (const id of [...ids]) {
+      const issue = await this.issue(id, true);
+      if (issue && isParkedOnMonitor(issue, now)) ids.delete(id);
+    }
     this.workingSnapshot = ids;
     this.workingSnapshotAt = Date.now();
     return ids;
@@ -856,8 +868,9 @@ export class SyncEngine {
   /**
    * Occupancy of the global maxWorking cap (#203), the deduplicated union of:
    * (a) every card whose stored column is Working, whatever its internal
-   *     status (done, blocked, todo parked on a monitor): it occupies the
-   *     visible column until the projection/hand-off moves it out;
+   *     status (done, blocked): it occupies the visible column until the
+   *     projection/hand-off moves it out. A todo parked on a future monitor
+   *     is the exception: it waits, so it holds no slot (paperclip#348);
    * (b) a live todo/in_progress task outside Working that can still wake into
    *     Working. Deploy / Deploy HLG (any ruleKind), Backlog, Blocked,
    *     In Review and Done never count; a Ready done/blocked/parked task is
