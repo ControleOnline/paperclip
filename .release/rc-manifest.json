@@ -1,10 +1,11 @@
 {
-  "branch": "rc/311",
+  "branch": "rc/311-630",
   "baseMaster": "f760bc5f97eb71fd10e8a9a63f1e11a786436112",
-  "baseNote": "base = payload in production (install.json sha f760bc5f97 = rc/647, installed 2026-12-26T20:54Z). Governance repo: gates complete -> publish same round. controleonline tip also carries PR #346 (paperclip#203, no Design/UX gate label) which is intentionally NOT included.",
-  "tasks": ["ControleOnline/paperclip#311"],
+  "baseNote": "base = payload in production (install.json sha f760bc5f97 = rc/647, installed 2026-12-26T20:54Z), carried through rc/311 tip c777e2aacc so installing this RC never drops paperclip#311 (built in parallel on the same base). Governance repo: gates complete -> publish same round. controleonline tip also carries PR #346 (paperclip#203), intentionally NOT included.",
+  "tasks": ["ControleOnline/paperclip#311", "agents-brain-community#630"],
   "composition": {
-    "ControleOnline/paperclip#311": "cherry-pick -x -m1 055341c5d3 (PR #321 merge, reviewed head 746a5c43d7; QA+Security+Design/UX accepted)"
+    "ControleOnline/paperclip#311": "rc/311 as frozen: cherry-pick -x -m1 055341c5d3 (PR #321 merge, reviewed head 746a5c43d7; QA+Security+Design/UX accepted)",
+    "agents-brain-community#630": "cherry-pick -x -m1 f1a56f8815 (PR #351 merge, reviewed head 26c4f8a8be; QA+Security accepted, design-nao-aplicavel)"
   },
   "frozen": true
 }
