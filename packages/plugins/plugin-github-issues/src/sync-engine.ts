@@ -53,6 +53,17 @@ const PRODUCTION_LABEL = "agent:devops:production";
 // re-route and reopen treat it as work for the rule's agent.
 const DEPLOY_COLUMNS = new Set(["deploy", "deploy hlg"]);
 /** Creation time in ms; String(Date) does not sort chronologically. */
+/** True for a dispatch fingerprint stored before abc#630 (five fields). */
+function legacyDispatchFingerprint(value: string | null | undefined): boolean {
+  if (!value) return false;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) && parsed.length === 5;
+  } catch {
+    return false;
+  }
+}
+
 const createdMs = (issue: { createdAt: Date | string }) => new Date(issue.createdAt).getTime();
 /** Columns whose live tasks never occupy the global maxWorking cap (#203). */
 const NOT_WORKING_COLUMNS = new Set([...DEPLOY_COLUMNS, "backlog", "blocked", "in review", "done"]);
@@ -831,16 +842,23 @@ export class SyncEngine {
    * never dispatched.
    */
   /**
-   * What the dispatch wake would tell the agent (#275): the GitHub revision
-   * (updated_at and column), column name, imported comment count, the routing
-   * fingerprint (sorted labels, project status) and the assignee.
+   * What the dispatch wake would tell the agent (#275): labels and GitHub
+   * assignees (signalFingerprint), column, human comment count and the
+   * Paperclip assignee.
+   *
+   * abc#630: only signals a person can cause count. GitHub updated_at moves
+   * with the plugin's own notes and every Ready<->Working hand-on the plugin
+   * writes when a run starts or ends, so including it (or the raw column, or
+   * echo comments) re-woke the same agent every poll with "nothing new".
+   * Ready and Working are one token for the same reason; Deploy, In Review
+   * and the other columns still count as a change.
    */
   private dispatchFingerprint(link: TaskLink, issue: Issue): string {
+    const column = normalizeName(link.baseSnapshot.stateName ?? "");
     return JSON.stringify([
-      link.lastExternalRevision ?? null,
-      link.baseSnapshot.stateName ?? null,
-      link.importedCommentIds.length,
-      link.routing.fingerprint,
+      link.signalFingerprint ?? link.routing.fingerprint,
+      column === "ready" || column === "working" ? "active" : column,
+      link.humanCommentCount ?? 0,
       issue.assigneeAgentId ?? null,
     ]);
   }
@@ -908,6 +926,14 @@ export class SyncEngine {
         // dispatch wake: the agent would only run empty (#275).
         const fingerprint = this.dispatchFingerprint(link, next);
         if (link.lastDispatchFingerprint === fingerprint) continue;
+        // abc#630: a link already woken under the old 5-field fingerprint
+        // adopts the new one without a wake, so the upgrade does not re-wake
+        // every queued task once.
+        if (legacyDispatchFingerprint(link.lastDispatchFingerprint)) {
+          link.lastDispatchFingerprint = fingerprint;
+          await this.links.save(link);
+          continue;
+        }
         this.deps.ctx.logger.info("github dispatch wake", { companyId: this.deps.companyId, agent: agent.name, externalKey: link.externalKey, issue: next.identifier ?? next.id });
         const queued = await this.wake(link, next, `github_dispatch_poll:${new Date(next.updatedAt).toISOString()}`);
         if (queued) link.lastDispatchFingerprint = fingerprint;
@@ -1267,6 +1293,7 @@ export class SyncEngine {
     link.baseSnapshot.stateCategory = task.state.category;
     recordSeenHumans(this.deps.config, link, task);
     link.lastExternalRevision = task.revision;
+    link.signalFingerprint = hash(JSON.stringify([[...task.labels].sort(), task.assignees.map((a) => normalizeName(a.externalUserId)).sort()]));
     link.lastInboundAt = now;
     link.externalKey = task.externalKey;
     link.externalUrl = task.url;
@@ -1284,6 +1311,7 @@ export class SyncEngine {
       if (link.importedCommentIds.includes(comment.externalCommentId)) continue;
       link.importedCommentIds.push(comment.externalCommentId);
       if (this.isEcho(comment)) continue;
+      link.humanCommentCount = (link.humanCommentCount ?? 0) + 1;
       const command = parseCommand(comment.body);
       if (command) {
         await this.handleCommand(link, issue, task, command, comment);

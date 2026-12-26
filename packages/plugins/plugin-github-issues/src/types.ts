@@ -172,6 +172,14 @@ export interface TaskLink {
   statusDetail: string | null;
   routing: { ruleKind: RoutingRuleKind; agentId: string; fingerprint: string };
   importedCommentIds: string[];
+  /**
+   * Comments by people (no echo of the plugin, no bot, no shared agent
+   * credential) imported so far. The dispatch fingerprint counts these, not
+   * importedCommentIds, so the plugin's own notes never re-wake (abc#630).
+   */
+  humanCommentCount?: number;
+  /** Labels and GitHub assignees at the last inbound pass, hashed; no column (abc#630). */
+  signalFingerprint?: string | null;
   outboundKeys: string[];
   conflicts: ConflictEntry[];
   transitions: Array<{ at: string; from: LinkStatus; to: LinkStatus; cause: string }>;
