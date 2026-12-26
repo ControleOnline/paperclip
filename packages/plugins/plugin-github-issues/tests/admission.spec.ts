@@ -127,13 +127,44 @@ describe("maxWorking counts the Working column (#203)", () => {
   const byTitle = async (env: Awaited<ReturnType<typeof createEnv>>, title: string) =>
     (await env.issues()).find((i) => i.title.includes(title));
 
-  it("5 cards in Working, done/blocked/monitor included, defer a new admission", async () => {
+  it("5 cards in Working, done/blocked included, defer a new admission", async () => {
     const env = await createEnv({ ...BOARD, admission: CAP });
     await working(env, 1, 5);
     expect(await env.issues()).toHaveLength(5);
     await env.updateIssue((await byTitle(env, "Working 1"))!.id, { status: "done" });
     await env.updateIssue((await byTitle(env, "Working 2"))!.id, { status: "blocked" });
-    await env.updateIssue((await byTitle(env, "Working 3"))!.id, { monitorNextCheckAt: new Date(Date.now() + DAY) });
+    await ready(env, 6, "New task");
+    await env.sync();
+    expect(await byTitle(env, "New task")).toBeUndefined();
+  });
+
+  // paperclip#348 rule: a todo parked on a future monitor occupies neither the
+  // cap nor the queue. Live deadlock of 2026-12-26: a tracker card (ui-products#80)
+  // parked in Working waiting on its sub-issues held the slot they needed.
+  it("a Working card parked on a future monitor frees its slot for a Ready sub-issue", async () => {
+    const env = await createEnv({ ...BOARD, wakeDebounceSeconds: 0, admission: { ...CAP, dispatchOnPoll: true } });
+    await working(env, 1, 5);
+    const tracker = (await byTitle(env, "Working 1"))!;
+    await env.updateIssue(tracker.id, { status: "todo", monitorNextCheckAt: new Date(Date.now() + DAY) });
+    await ready(env, 6, "Sub-issue");
+    env.wake.mockClear();
+    await env.sync();
+    const sub = await byTitle(env, "Sub-issue");
+    expect(sub).toBeTruthy();
+    // The parked tracker is not woken; the sub-issue is.
+    const woken = env.wake.mock.calls.map((c) => c[0]);
+    expect(woken).not.toContain(tracker.id);
+    await ready(env, 7, "Second new task");
+    await env.sync();
+    // Back at the cap (4 live in Working + the sub-issue): no further admission.
+    expect(await byTitle(env, "Second new task")).toBeUndefined();
+  });
+
+  it("the parked card holds a slot again once its monitor is due", async () => {
+    const env = await createEnv({ ...BOARD, admission: CAP });
+    await working(env, 1, 5);
+    const tracker = (await byTitle(env, "Working 1"))!;
+    await env.updateIssue(tracker.id, { status: "todo", monitorNextCheckAt: new Date(Date.now() - 1000) });
     await ready(env, 6, "New task");
     await env.sync();
     expect(await byTitle(env, "New task")).toBeUndefined();
