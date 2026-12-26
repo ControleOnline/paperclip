@@ -1,7 +1,8 @@
 import { createVerify, generateKeyPairSync } from "node:crypto";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearSecretCache, createAppJwt, createGitHubClient, resolveInstallationToken } from "../src/auth.js";
 import { parseConfig } from "../src/config.js";
+import { GitHubClient } from "../src/github-client.js";
 
 // The plugin signs in as the GitHub App installed on the organization, so its
 // reads and writes use the App's own rate limit instead of a user's.
@@ -106,5 +107,69 @@ describe("GitHub App auth", () => {
     const ctx = { secrets: { resolve: async () => pem } } as never;
     const fetchImpl = vi.fn(async (url: string) => (url.endsWith("/app") ? Response.json({ slug: "x" }) : new Response("", { status: 404 })));
     await expect(resolveInstallationToken(ctx, "co-1", config().config, fetchImpl)).rejects.toMatchObject({ category: "provider_auth" });
+  });
+  // agents-brain-community#589: the hourly sync failed with 401 halfway because
+  // the client kept the installation token it was built with.
+  describe("installation token during a long sync", () => {
+    afterEach(() => vi.useRealTimers());
+
+    function repoGitHub(rejected: Set<string>) {
+      let minted = 0;
+      const calls: Array<{ method: string; path: string; auth: string }> = [];
+      const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        const auth = String((init?.headers as Record<string, string>).Authorization);
+        const path = new URL(url).pathname;
+        calls.push({ method, path, auth });
+        if (path === "/app") return Response.json({ slug: "acme-bot" });
+        if (path === "/orgs/acme/installation") return Response.json({ id: 777 });
+        if (path === "/app/installations/777/access_tokens") {
+          minted += 1;
+          return Response.json({ token: `ghs_${minted}`, expires_at: new Date(Date.now() + 60 * 60_000).toISOString() }, { status: 201 });
+        }
+        if (rejected.has(auth.replace("Bearer ", ""))) return new Response("Bad credentials", { status: 401 });
+        if (path === "/repos/acme/web/issues/1") return Response.json({ id: 1, number: 1 });
+        if (path === "/graphql") return Response.json({ data: { ok: true } });
+        return new Response("not found", { status: 404 });
+      });
+      return { calls, fetchImpl, tokensUsed: () => calls.filter((c) => !c.path.startsWith("/app") && !c.path.startsWith("/orgs")).map((c) => c.auth) };
+    }
+
+    it("renews the token mid-sync instead of reusing the one it started with", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.UTC(2026, 11, 21, 18, 0, 0));
+      const ctx = { secrets: { resolve: async () => pem }, connections: {} } as never;
+      const gh = repoGitHub(new Set());
+      const client = await createGitHubClient(ctx, "co-1", config().config, gh.fetchImpl);
+      await client.getIssue("acme/web", 1);
+      vi.setSystemTime(Date.UTC(2026, 11, 21, 18, 56, 0)); // inside the refresh margin
+      await client.getIssue("acme/web", 1);
+      expect(gh.tokensUsed()).toEqual(["Bearer ghs_1", "Bearer ghs_2"]);
+    });
+
+    it("retries a 401 once with a newly exchanged token, for reads and GraphQL writes", async () => {
+      const rejected = new Set(["ghs_1"]);
+      const ctx = { secrets: { resolve: async () => pem }, connections: {} } as never;
+      const gh = repoGitHub(rejected);
+      const client = await createGitHubClient(ctx, "co-1", config().config, gh.fetchImpl);
+      expect(await client.getIssue("acme/web", 1)).toMatchObject({ number: 1 });
+      expect(await client.graphql("mutation { x }", {})).toEqual({ ok: true });
+      expect(gh.tokensUsed()).toEqual(["Bearer ghs_1", "Bearer ghs_2", "Bearer ghs_2"]);
+    });
+
+    it("gives up after one renewal when GitHub keeps refusing", async () => {
+      const ctx = { secrets: { resolve: async () => pem }, connections: {} } as never;
+      const gh = repoGitHub(new Set(["ghs_1", "ghs_2", "ghs_3"]));
+      const client = await createGitHubClient(ctx, "co-1", config().config, gh.fetchImpl);
+      await expect(client.getIssue("acme/web", 1)).rejects.toMatchObject({ category: "provider_auth", status: 401 });
+      expect(gh.tokensUsed()).toEqual(["Bearer ghs_1", "Bearer ghs_2"]);
+    });
+
+    it("does not retry a 401 for a fixed token", async () => {
+      const fetchImpl = vi.fn(async () => new Response("Bad credentials", { status: 401 }));
+      const client = new GitHubClient("https://api.github.test", "pat", fetchImpl, async () => {});
+      await expect(client.getIssue("acme/web", 1)).rejects.toMatchObject({ category: "provider_auth" });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    });
   });
 });
