@@ -38,7 +38,7 @@ export function baseConfig(overrides: Record<string, unknown> = {}): Record<stri
   };
 }
 
-export async function createEnv(configOverrides: Record<string, unknown> = {}) {
+export async function createEnv(configOverrides: Record<string, unknown> = {}, extraAgents: typeof AGENTS = []) {
   let now = Date.parse("2026-12-04T12:00:00.000Z");
   const clock = {
     now: () => new Date(now),
@@ -50,7 +50,7 @@ export async function createEnv(configOverrides: Record<string, unknown> = {}) {
   const harness = createTestHarness({ manifest, config: baseConfig(configOverrides) });
   harness.seed({
     companies: [{ id: COMPANY, name: "Acme" } as never],
-    agents: AGENTS.map((a) => ({ ...a, companyId: COMPANY }) as never),
+    agents: [...AGENTS, ...extraAgents].map((a) => ({ ...a, companyId: COMPANY }) as never),
   });
   const plugin = createGitHubIssuesPlugin({ fetch: (u, i) => fake.fetch(u, i), now: clock.now });
   await plugin.definition.setup(harness.ctx);
