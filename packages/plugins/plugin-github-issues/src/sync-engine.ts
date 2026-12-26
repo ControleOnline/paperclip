@@ -52,7 +52,6 @@ const PRODUCTION_LABEL = "agent:devops:production";
 // authorization to publish now. It is exempt from admission, and dispatch,
 // re-route and reopen treat it as work for the rule's agent.
 const DEPLOY_COLUMNS = new Set(["deploy", "deploy hlg"]);
-/** Creation time in ms; String(Date) does not sort chronologically. */
 /** Labels and GitHub assignees: what a person changes on the issue (abc#630). */
 function signalFingerprint(task: ExternalTask): string {
   return hash(JSON.stringify([[...task.labels].sort(), task.assignees.map((a) => normalizeName(a.externalUserId)).sort()]));
@@ -69,6 +68,7 @@ function legacyDispatchFingerprint(value: string | null | undefined): boolean {
   }
 }
 
+/** Creation time in ms; String(Date) does not sort chronologically. */
 const createdMs = (issue: { createdAt: Date | string }) => new Date(issue.createdAt).getTime();
 /** Columns whose live tasks never occupy the global maxWorking cap (#203). */
 const NOT_WORKING_COLUMNS = new Set([...DEPLOY_COLUMNS, "backlog", "blocked", "in review", "done"]);
