@@ -1338,6 +1338,10 @@ function sanitizeImportedAgentRuntimeConfig(runtimeConfig: unknown) {
   delete next.modelProfiles;
   const heartbeat = isPlainRecord(next.heartbeat) ? { ...next.heartbeat } : {};
   heartbeat.enabled = false;
+  // Run-admission privileges (#203) are granted only through the guarded agent
+  // configuration route, never by a portable bundle.
+  delete heartbeat.pausesOtherAgents;
+  delete heartbeat.outsideInstanceRunLimit;
   if (parseFiniteNumberLike(heartbeat.maxConcurrentRuns) == null) {
     heartbeat.maxConcurrentRuns = AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
   }
