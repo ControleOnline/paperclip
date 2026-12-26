@@ -140,6 +140,35 @@ export function parseCommand(body: string): CommentCommand | null {
   return null;
 }
 
+/** Every delivery gate accepted: design (or not applicable), developer, QA and Security. */
+export function deliveryGatesReady(task: ExternalTask, config: GitHubConnectorConfig): boolean {
+  const labels = task.labels.map((l) => normalizeName(l));
+  const has = (l: string) => labels.includes(l);
+  const designOk = !has("agent:design-ux:prototype-rejected")
+    && (has(designPolicyOf(config).label) || has("agent:design-ux:not-applicable")
+      || has("agent:design-ux:prototype-accepted")
+      || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
+  return designOk && has("agent:developer:done") && has("agent:qa:accepted") && has("agent:security:accepted");
+}
+
+/**
+ * True while an open issue waits in a frozen RC (agents-brain-community#538):
+ * an rc/* label, every delivery gate accepted and no stage label.
+ */
+export function releaseHold(task: ExternalTask, config: GitHubConnectorConfig, agents: RoutableAgent[]): boolean {
+  if (issueStateKey(task) === "closed") return false;
+  const labels = task.labels.map((l) => normalizeName(l));
+  if (!labels.some((l) => l.startsWith("rc/"))) return false;
+  if (!deliveryGatesReady(task, config)) return false;
+  const prefix = config.agentLabelPrefix;
+  if (prefix && labels.some((l) => {
+    if (!l.startsWith(prefix)) return false;
+    const name = l.slice(prefix.length);
+    return Boolean(name) && !name.includes(":") && findAgentForLabelName(agents, name) !== null;
+  })) return false;
+  return true;
+}
+
 export function resolveRoute(
   task: ExternalTask,
   config: GitHubConnectorConfig,
@@ -164,11 +193,42 @@ export function resolveRoute(
     return true;
   };
   const decide = (agentId: string, ruleKind: RoutingRuleKind): RoutingDecision => ({ agentId, ruleKind, unresolved: false, warnings, fingerprint });
+  // The project_column rule configured for the open issue's current column
+  // (Deploy HLG / Deploy = human authorization). Shared by the release hold
+  // (paperclip#288) and the post-delivery repository branch (#570).
+  const currentColumnRoute = (): RoutingDecision | null => {
+    const column = normalizeName(task.envelope.projectColumn ?? "");
+    if (!column || stateKey === "closed") return null;
+    for (const rule of config.routingRules.filter((r) => r.enabled && r.kind === "project_column")) {
+      if (normalizeName(rule.match) === column && usable(rule.agentId, `project_column ${rule.match}`)) return decide(rule.agentId, "project_column");
+    }
+    return null;
+  };
 
   if (commandAgentName) {
     const agent = findAgentForLabelName(agents, commandAgentName);
     if (agent && usable(agent.id, "comment_command")) return decide(agent.id, "comment_command");
     if (!agent) warnings.push(`comment_command names unknown agent "${commandAgentName}"`);
+  }
+
+  // Release hold (agents-brain-community#538, paperclip#288): once DevOps
+  // froze the RC it removes agent:devops, so the issue keeps only decision
+  // labels plus rc/*. That is homologation, not new work: without this hold
+  // the repository rule (api-* -> Developer) or the delivery gates called an
+  // agent with nothing to do and the owner looped on empty runs. The hold
+  // lasts until a stage label (agent:<role>) or a missing gate appears, or a
+  // project-column rule configured for the current column (Deploy HLG) claims
+  // the issue. A comment command, handled above, still wins.
+  {
+    if (releaseHold(task, config, agents)) {
+      // A column rule (Deploy HLG -> DevOps) is an explicit human request and
+      // claims the held issue, same precedence as agents-brain-community#570.
+      const columnRoute = currentColumnRoute();
+      if (columnRoute) return columnRoute;
+      const devops = findAgentByName(agents, "devops");
+      const owner = devops && !UNAVAILABLE.has(devops.status) ? devops.id : null;
+      return { agentId: owner, ruleKind: "release_hold", unresolved: false, warnings, fingerprint };
+    }
   }
 
   // Delivery gates (#272): when every applicable gate is accepted
@@ -188,11 +248,7 @@ export function resolveRoute(
     const has = (l: string) => labels.includes(l);
     const column = normalizeName(task.envelope.projectColumn ?? "");
     const humanColumn = ["backlog", "blocked", "in review", "deploy", "deploy hlg", "done"].includes(column);
-    const designOk = !has("agent:design-ux:prototype-rejected")
-      && (has(designPolicyOf(config).label) || has("agent:design-ux:not-applicable")
-        || has("agent:design-ux:prototype-accepted")
-        || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
-    const gatesReady = designOk && has("agent:developer:done") && has("agent:qa:accepted") && has("agent:security:accepted");
+    const gatesReady = deliveryGatesReady(task, config);
     const higherStage = has("agent:sysadmin") || has("agent:cto");
     if (gatesReady && !humanColumn && !higherStage && !has("agent:devops:done") && issueStateKey(task) !== "closed") {
       const r = routeNamed(agents, "devops", usable, decide, "delivery_gates");
@@ -242,12 +298,8 @@ export function resolveRoute(
       // out of Deploy, undoing the human authorization (paperclip#233).
       // In Review stays a human column here (#272); DevOps keeps its stage
       // label there until production instead.
-      const column = normalizeName(task.envelope.projectColumn ?? "");
-      if (column && issueStateKey(task) !== "closed") {
-        for (const rule of config.routingRules.filter((r) => r.enabled && r.kind === "project_column")) {
-          if (normalizeName(rule.match) === column && usable(rule.agentId, `project_column ${rule.match}`)) return decide(rule.agentId, "project_column");
-        }
-      }
+      const columnRoute = currentColumnRoute();
+      if (columnRoute) return columnRoute;
       for (const rule of repositoryRules) {
         if (usable(rule.agentId, `repository ${rule.match}`)) return decide(rule.agentId, "repository");
       }

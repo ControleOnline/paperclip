@@ -69,6 +69,7 @@ const manifest: PaperclipPluginManifestV1 = {
       { text: "→ {routing.deliveryAgent|agent|or:Developer}", when: { field: "openStatuses", empty: true } },
       "review by {routing.reviewerAgent|agent}",
       "{routing.rules|count} routing rules",
+      "{admission.maxWorking} simultaneous tasks",
       "reopen on {reopenStatuses|join}",
       { text: "board from {governance.repository}", when: { field: "governance.repository", notEmpty: true } },
     ],
@@ -222,7 +223,7 @@ const manifest: PaperclipPluginManifestV1 = {
           overrides: {
             type: "array",
             title: "Overrides",
-            items: { type: "string", enum: ["openStatuses", "reopenStatuses", "humanWorkStatuses", "repositories", "admission"] },
+            items: { type: "string", enum: ["openStatuses", "reopenStatuses", "humanWorkStatuses", "repositories", "admission", "backlogPromotion"] },
             description: "Fields that keep the panel value instead of the board's. The health shows a warning while they diverge.",
           },
         },
@@ -253,10 +254,11 @@ const manifest: PaperclipPluginManifestV1 = {
       admission: {
         type: "object",
         title: "Admission",
-        description: "What enters the orchestrator and in which order. Tasks not admitted stay in GitHub and are tried again on the next poll.",
+        description: "What enters the orchestrator and in which order. Tasks not admitted stay in GitHub and are tried again on the next poll. Simultaneous tasks is the live operator limit: saving it applies immediately, without restart.",
         "x-paperclip-section": "import",
         properties: {
           maxOpenPerAgent: { type: "integer", minimum: 1, title: "Open tasks per agent", description: "Most open (todo + in progress) imported tasks per agent. Empty = no limit." },
+          maxWorking: { type: "integer", minimum: 1, maximum: 50, default: 5, title: "Simultaneous tasks", description: "Most live imported tasks across all agents, and the instance run limit derived from this field. Deploy and the exclusive agent bypass the admission cap. Saving applies immediately on the next admission, with no restart and no code deploy. Empty = no global limit." },
           priority: { type: "array", items: { type: "string" }, title: "Priority", description: "Labels or title words, highest first, e.g. agent:sysadmin, critical, governanca." },
           exclusiveAgent: { type: "string", title: "Exclusive agent", description: "While this agent (name or ID) has a task in progress, no other agent receives a new task." },
           stages: { type: "array", items: { type: "string" }, title: "Stages", description: "Agents (names or IDs), highest priority first, e.g. SysAdmin, CTO, DevOps, Security, QA, Developer, Design/UX." },
@@ -306,6 +308,19 @@ const manifest: PaperclipPluginManifestV1 = {
           batchMinSize: { type: "number", default: 3, minimum: 2, maximum: 100, title: "Fewest issues in a batch" },
           alertAgentId: { type: "string", title: "Agent who receives the alerts", description: "Usually the Manager. Empty = the alerts stay in the connector health only.", "x-paperclip-widget": "agent-picker" },
           executeAsOne: { type: "boolean", default: false, title: "Run the package as one task", description: "The parent's task carries every child to one agent in one pass, and the children get no task of their own. Changes how many tasks admission counts: turn on only by the owner's order." },
+        },
+      },
+      backlogPromotion: {
+        type: "object",
+        title: "Promote a package from the backlog",
+        description: "When every watched column is empty and no agent is running, the connector moves one package from the backlog column to the queue column and comments on each card. A package is a GitHub parent issue with all its sub-issues (any size); an issue with neither is a package of one. Whichever issue is picked, parent or sub-issue, the whole package moves. The first repositories go first, then the admission priority, then the oldest issue. Needs a write-capable sync mode and Projects write permission.",
+        "x-paperclip-section": "import",
+        properties: {
+          enabled: { type: "boolean", title: "Enabled", default: false },
+          fromStatus: { type: "string", title: "Backlog column", default: "Backlog", "x-paperclip-suggestions": { fromFields: ["/project/columns"] } },
+          toStatus: { type: "string", title: "Column it moves to", default: "Ready", "x-paperclip-suggestions": { fromFields: ["/project/columns"] } },
+          watchStatuses: { type: "array", items: { type: "string", "x-paperclip-suggestions": { fromFields: ["/project/columns"] } }, title: "Columns that must be empty", default: ["Ready", "Working"] },
+          firstRepositories: { type: "array", items: { type: "string" }, title: "Repositories promoted first", description: "owner/name (wildcards allowed), highest first, e.g. the governance and internal tools repositories." },
         },
       },
       agentLogins: {

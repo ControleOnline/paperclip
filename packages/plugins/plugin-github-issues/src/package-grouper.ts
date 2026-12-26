@@ -21,6 +21,8 @@ import {
 const STATE_NAMESPACE = "github-issues";
 const ALERT_STATE_KEY = "packages:loose_siblings";
 const FINISHED = new Set<Issue["status"]>(["done", "cancelled"]);
+/** After a parent got no child, the group only alerts for this long before trying again. */
+const FAILED_RETRY_MS = 24 * 3_600_000;
 
 export interface GrouperDeps {
   ctx: Pick<PluginContext, "issues" | "state" | "activity" | "logger">;
@@ -28,8 +30,9 @@ export interface GrouperDeps {
   companyId: string;
   owner: string;
   config: PackagesConfig | undefined;
-  client: Pick<GitHubClient, "createIssue" | "addSubIssue">;
+  client: Pick<GitHubClient, "createIssue" | "addSubIssue" | "closeIssue">;
   warn: (message: string) => void;
+  now: () => Date;
 }
 
 export interface GroupingResult {
@@ -77,7 +80,7 @@ export class PackageGrouper {
         batches.push(group);
         continue;
       }
-      if (this.cfg.grouping === "alert" || result.parents.length >= this.cfg.maxParentsPerPass) {
+      if (this.cfg.grouping === "alert" || result.parents.length >= this.cfg.maxParentsPerPass || (await this.recentlyFailed(group))) {
         // "Em vez de seguir sozinha": the loose issue waits for its parent.
         alerts.push(group);
         for (const member of group.members) result.held.add(entryKey(member));
@@ -114,6 +117,17 @@ export class PackageGrouper {
         this.deps.warn(`sub-issue ${entryKey(member)} → ${parentRef} failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    if (attached.length === 0) {
+      // No child attached (permission, 422): close the empty parent and remember
+      // the group, so the next passes alert instead of opening one more parent.
+      await this.deps.ctx.state.set(this.failedScope(group), this.deps.now().toISOString());
+      try {
+        await this.deps.client.closeIssue(repository, parent.number);
+      } catch (error) {
+        this.deps.warn(`closing empty parent ${parentRef} failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      throw new Error(`no sub-issue attached to ${parentRef}; parent closed`);
+    }
     const message = `Grouped ${attached.length} GitHub issues (${reasonOf(group.kind)}) under ${parentRef}`;
     this.deps.ctx.logger.info("github package grouped", { companyId: this.deps.companyId, parent: parentRef, kind: group.kind, children: attached });
     try {
@@ -126,6 +140,16 @@ export class PackageGrouper {
       this.deps.ctx.logger.warn("github activity log failed", { error: String(error) });
     }
     return parentRef;
+  }
+
+  private failedScope(group: SiblingGroup) {
+    return { scopeKind: "company" as const, scopeId: this.deps.companyId, namespace: STATE_NAMESPACE, stateKey: `packages:failed:${group.key}` };
+  }
+
+  private async recentlyFailed(group: SiblingGroup): Promise<boolean> {
+    const at = await this.deps.ctx.state.get(this.failedScope(group));
+    const t = typeof at === "string" ? Date.parse(at) : Number.NaN;
+    return !Number.isNaN(t) && this.deps.now().getTime() - t < FAILED_RETRY_MS;
   }
 
   /** The Manager. Without one the alert stays in the connector health (never the owner's inbox). */

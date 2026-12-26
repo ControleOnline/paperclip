@@ -40,6 +40,13 @@ export interface InstanceGeneralSettings {
    * Kubernetes sandbox provider and denies local/ssh execution.
    */
   executionMode?: InstanceExecutionMode;
+  /**
+   * Host command guard for local agent sessions. Absent/`true` = on: dependency
+   * installs, builds, typecheck, lint and test suites are refused in agent
+   * shells and validation goes to CI. `false` turns it off for hosts sized for
+   * builds.
+   */
+  hostCommandGuard?: boolean;
 }
 
 export interface InstanceExperimentalSettings {

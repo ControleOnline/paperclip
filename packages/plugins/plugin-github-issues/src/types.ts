@@ -22,6 +22,7 @@ export type RoutingRuleKind =
   | "label"
   | "agent_label"
   | "delivery_gates"
+  | "release_hold"
   | "project_column"
   | "state"
   | "user_mapping"
@@ -152,6 +153,10 @@ export interface TaskLink {
   lastOutboundAt: string | null;
   lastReconcileAt: string | null;
   lastWakeAt: string | null;
+  /** Fingerprint of the GitHub side at the last dispatch wake; dispatch skips an unchanged task (#275). */
+  lastDispatchFingerprint?: string | null;
+  /** #595: the release column (normalized) this card was last routed from; cleared when it leaves. */
+  deployRouted?: string | null;
   expectedExternalState: string | null;
   status: LinkStatus;
   statusBeforePause: LinkStatus | null;
@@ -193,4 +198,6 @@ export interface ConnectorHealth {
   reconcileCursor: number;
   warnings: string[];
   errors: SyncError[];
+  /** #595: last Deploy batch wake per agent (fingerprint of the card set woken). */
+  deployBatches?: Record<string, { fingerprint: string; leadIssueId?: string; issueIds: string[]; wokenAt: string }>;
 }

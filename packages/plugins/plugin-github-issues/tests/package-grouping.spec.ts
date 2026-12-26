@@ -75,6 +75,64 @@ describe("package grouping in the sync (#311)", () => {
     expect(env.fake.createdIssues).toHaveLength(1);
   });
 
+  // QA #311 bloqueio 1: the webhook path must not import a loose sibling alone.
+  it("a webhook holds a loose issue with a sibling for the poll, which groups both", async () => {
+    const env = await createEnv(base);
+    env.fake.addIssue({ number: 1, repo: "acme/app", title: "Renomear referências" });
+    const gh = env.fake.addIssue({ number: 2, repo: "acme/web", title: "Renomear referências" });
+    const event = JSON.stringify({ action: "opened", issue: gh, repository: { name: "web", owner: { login: "acme" } }, organization: { login: "acme" } });
+    await env.plugin.definition.onWebhook!({ endpointKey: "github", headers: { "X-GitHub-Event": "issues" }, rawBody: event, requestId: "w1" });
+    expect(env.fake.searches.some((q) => q.includes("org:acme"))).toBe(true);
+    expect(await env.issues()).toHaveLength(0);
+    expect(env.fake.createdIssues).toHaveLength(0);
+    await env.sync();
+    expect(env.fake.createdIssues).toHaveLength(1);
+    expect(env.fake.childrenOf(env.fake.createdIssues[0]!)).toHaveLength(2);
+    expect(await env.issues()).toHaveLength(2);
+  });
+
+  it("a webhook still imports a loose issue without siblings at once", async () => {
+    const env = await createEnv(base);
+    const gh = env.fake.addIssue({ number: 1, repo: "acme/app", title: "Tarefa única" });
+    const event = JSON.stringify({ action: "opened", issue: gh, repository: { name: "app", owner: { login: "acme" } }, organization: { login: "acme" } });
+    await env.plugin.definition.onWebhook!({ endpointKey: "github", headers: { "X-GitHub-Event": "issues" }, rawBody: event, requestId: "w1" });
+    expect(await env.issues()).toHaveLength(1);
+  });
+
+  // QA #311 bloqueio 2: an imported task keeps syncing while its new sibling waits.
+  it("in alert mode a linked sibling keeps syncing; only the new one waits", async () => {
+    const env = await createEnv({ ...base, importBody: "full", packages: { grouping: "alert", alertAgentId: "agent-triage" } });
+    env.fake.addIssue({ number: 1, repo: "acme/app", title: "Mesma tarefa", body: "Escopo inicial" });
+    await env.sync();
+    const [a] = await env.issues();
+    expect(a!.title).toContain("acme/app#1");
+    env.fake.addIssue({ number: 2, repo: "acme/web", title: "Mesma tarefa" });
+    env.fake.touch(1, { body: "Escopo novo" }, "acme/app");
+    await env.sync();
+    const issues = await env.issues();
+    expect(issues.find((i) => i.id === a!.id)?.description).toContain("Escopo novo");
+    expect(issues.some((i) => i.title.includes("acme/web#2"))).toBe(false);
+    const alert = issues.find((i) => i.assigneeAgentId === "agent-triage");
+    expect(alert?.description).toContain("acme/web#2");
+  });
+
+  it("closes a parent that got no child and only alerts on the next passes", async () => {
+    const env = await createEnv({ ...base, packages: { alertAgentId: "agent-triage" } });
+    env.fake.addIssue({ number: 1, repo: "acme/app", title: "Mesma tarefa" });
+    env.fake.addIssue({ number: 2, repo: "acme/web", title: "Mesma tarefa" });
+    const holder = env.fake.addIssue({ number: 9, repo: "acme/other", title: "Outro pai" });
+    // Both already have a parent on GitHub that the pass does not see: every attach fails.
+    const realFetch = env.fake.fetch;
+    env.fake.fetch = async (url, init) => (/\/sub_issues$/.test(new URL(url).pathname) && init?.method === "POST" ? new Response(JSON.stringify({ message: "Validation Failed" }), { status: 422 }) : realFetch(url, init));
+    void holder;
+    await env.sync();
+    expect(env.fake.createdIssues).toHaveLength(1);
+    expect(env.fake.createdIssues[0]!.state).toBe("closed");
+    await env.sync();
+    expect(env.fake.createdIssues).toHaveLength(1);
+    expect((await env.issues()).map((i) => i.assigneeAgentId)).toEqual(["agent-triage"]);
+  });
+
   it("puts the parent in the configured repository", async () => {
     const env = await createEnv({ ...base, packages: { parentRepository: "web" } });
     env.fake.addIssue({ number: 1, repo: "acme/app", title: "Mesma tarefa" });

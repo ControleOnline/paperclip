@@ -3242,6 +3242,23 @@ export function heartbeatService(
       } else {
         delete context.paperclipScratch;
       }
+      if (!executionTarget || executionTarget.kind === "local") {
+        // Local adapters share the orchestrator host. The server always sets
+        // this key from the instance setting (absent = on), overriding any
+        // agent config value, so an agent cannot turn the host command guard
+        // off by itself. A settings read error keeps the guard on.
+        const hostCommandGuardEnabled = await instanceSettings
+          .getGeneral()
+          .then((general) => general.hostCommandGuard !== false)
+          .catch(() => true);
+        runtimeConfig = {
+          ...runtimeConfig,
+          env: {
+            ...parseObject(runtimeConfig.env),
+            PAPERCLIP_HOST_COMMAND_GUARD: hostCommandGuardEnabled ? "on" : "off",
+          },
+        };
+      }
       if (issueId && (!executionTarget || executionTarget.kind === "local")) {
         await recordLegacyCaseHandoffCleanupIntent(db, { runId: run.id, issueId, controllerBootId: legacyControllerBootId, scratch: runScratch });
       }
