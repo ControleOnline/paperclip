@@ -840,17 +840,38 @@ export class SyncEngine {
    * once per Ready candidate and the link store has no column filter. A card
    * that moves during the pass stays counted once (see workingOccupancy).
    */
+  /**
+   * paperclip#348: whether a finished task's card already left the board, so
+   * its stored Working column is stale. The inbound poll does not read closed
+   * issues again, and the hand-off that moves a card to Done does not rewrite
+   * the stored column, so a closed (or deleted) issue kept its Working slot for
+   * good. Asked only for done/cancelled tasks still stored in Working; a done
+   * task whose issue is still open keeps its slot until its card moves.
+   */
+  private async leftBoard(link: TaskLink | undefined): Promise<boolean> {
+    if (!link) return false;
+    if (link.baseSnapshot.stateCategory === "terminal") return true;
+    if (link.expectedExternalState && normalizeName(link.expectedExternalState) === "closed") return true;
+    const raw = await this.deps.client.getIssue(link.repository, link.number).catch(() => undefined);
+    if (raw === undefined) return false;
+    return raw === null || raw.state === "closed";
+  }
+
   private async workingIssueIds(exclusiveId: string | null): Promise<Set<string>> {
     // The age bound covers any path that reaches admission without a reset.
     if (this.workingSnapshot && Date.now() - this.workingSnapshotAt < WORKING_SNAPSHOT_MS) return this.workingSnapshot;
     const ids = new Set<string>();
+    const linkOf = new Map<string, TaskLink>();
     for (let offset = 0, page = 0; page < 100; page += 1, offset += 1000) {
       const links = await this.links.list(1000, offset);
       if (links.length === 0) break;
       for (const link of links) {
         if (!link.issueId || link.status === "unlinked") continue;
         if (exclusiveId && link.routing.agentId === exclusiveId) continue;
-        if (normalizeName(link.baseSnapshot.stateName ?? "") === "working") ids.add(link.issueId);
+        if (normalizeName(link.baseSnapshot.stateName ?? "") === "working") {
+          ids.add(link.issueId);
+          linkOf.set(link.issueId, link);
+        }
       }
     }
     // paperclip#348: a todo parked on a future monitor is not live work, so it
@@ -861,6 +882,7 @@ export class SyncEngine {
     for (const id of [...ids]) {
       const issue = await this.issue(id, true);
       if (issue && isParkedOnMonitor(issue, now)) ids.delete(id);
+      else if (issue && (issue.status === "done" || issue.status === "cancelled") && (await this.leftBoard(linkOf.get(id)))) ids.delete(id);
     }
     this.workingSnapshot = ids;
     this.workingSnapshotAt = Date.now();
@@ -872,7 +894,8 @@ export class SyncEngine {
    * (a) every card whose stored column is Working, whatever its internal
    *     status (done, blocked): it occupies the visible column until the
    *     projection/hand-off moves it out. A todo parked on a future monitor
-   *     is the exception: it waits, so it holds no slot (paperclip#348);
+   *     is the exception: it waits, so it holds no slot (paperclip#348); so
+   *     is a done/cancelled task whose issue is closed or gone (leftBoard);
    * (b) a live todo/in_progress task outside Working that can still wake into
    *     Working. Deploy / Deploy HLG (any ruleKind), Backlog, Blocked,
    *     In Review and Done never count; a Ready done/blocked/parked task is

@@ -160,6 +160,36 @@ describe("maxWorking counts the Working column (#203)", () => {
     expect(await byTitle(env, "Second new task")).toBeUndefined();
   });
 
+  // paperclip#348 rule: a card the board already moved out of Working (task
+  // done, issue closed, card in Done) frees its slot even when the closed issue
+  // never comes back through the inbound poll. Live deadlock of 2026-12-26:
+  // abc#630, abc#647 and paperclip#311 were Done in GitHub but their stored
+  // column stayed Working and filled the cap of 5.
+  it("a done task whose closed card left Working frees its slot", async () => {
+    const env = await createEnv({ ...BOARD, admission: CAP });
+    await working(env, 1, 5);
+    const finished = (await byTitle(env, "Working 1"))!;
+    await env.updateIssue(finished.id, { status: "done" });
+    env.fake.touch(1, { state: "closed", state_reason: "completed" });
+    env.fake.setColumn(1, "Done");
+    await env.sync();
+    await ready(env, 6, "New task");
+    await env.sync();
+    expect(await byTitle(env, "New task")).toBeTruthy();
+  });
+
+  it("a cancelled task frees its Working slot even if its card is gone", async () => {
+    const env = await createEnv({ ...BOARD, admission: CAP });
+    await working(env, 1, 5);
+    const dropped = (await byTitle(env, "Working 1"))!;
+    await env.updateIssue(dropped.id, { status: "cancelled" });
+    env.fake.remove(1);
+    await env.sync();
+    await ready(env, 6, "New task");
+    await env.sync();
+    expect(await byTitle(env, "New task")).toBeTruthy();
+  });
+
   it("the parked card holds a slot again once its monitor is due", async () => {
     const env = await createEnv({ ...BOARD, admission: CAP });
     await working(env, 1, 5);
