@@ -3642,6 +3642,12 @@ describe("company portability", () => {
       runtimeConfig: {
         ...((agent.runtimeConfig ?? {}) as Record<string, unknown>),
         debug: { providerTrace: "raw", retainedDebugSetting: true },
+        heartbeat: {
+          ...((((agent.runtimeConfig ?? {}) as Record<string, unknown>).heartbeat ?? {}) as Record<string, unknown>),
+          // Run-admission privileges (#203) must never travel through a bundle.
+          pausesOtherAgents: true,
+          outsideInstanceRunLimit: true,
+        },
       },
     })));
     agentSvc.list.mockClear();
@@ -3686,6 +3692,8 @@ describe("company portability", () => {
       | Record<string, unknown>
       | undefined;
     expect(createdRuntimeConfig?.debug).not.toHaveProperty("providerTrace");
+    expect(createdRuntimeConfig?.heartbeat).not.toHaveProperty("pausesOtherAgents");
+    expect(createdRuntimeConfig?.heartbeat).not.toHaveProperty("outsideInstanceRunLimit");
   });
 
   it("imports only selected files and leaves unchecked company metadata alone", async () => {
