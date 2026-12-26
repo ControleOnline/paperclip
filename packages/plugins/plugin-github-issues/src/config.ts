@@ -2,6 +2,7 @@ import type { ImportBody, ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } fro
 import { parseGovernanceSource, type GovernanceSource } from "./governance.js";
 import { parseDesignPolicy, type DesignPolicy } from "./design.js";
 import { parseWatchdog, type WatchdogConfig } from "./watchdog.js";
+import { parsePackages, type PackagesConfig } from "./packaging.js";
 import { parseBacklogPromotion, type BacklogPromotionConfig } from "./backlog-promotion.js";
 
 export interface SecretRef {
@@ -188,6 +189,11 @@ export interface GitHubConnectorConfig {
    * the hours (N) set per instance. Optional: absent = defaults.
    */
   watchdog?: WatchdogConfig;
+  /**
+   * ControleOnline fork (#311): loose issues with evident siblings are grouped
+   * under a parent issue. Optional: absent = defaults.
+   */
+  packages?: PackagesConfig;
 }
 
 export interface ParsedConfig {
@@ -454,6 +460,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     governance: parseGovernanceSource(input.governance, owner, warnings),
     design: parseDesignPolicy(input.design),
     watchdog: parseWatchdog(input.watchdog),
+    packages: parsePackages(input.packages),
   };
 
   const rawAdmission = obj(input.admission);
