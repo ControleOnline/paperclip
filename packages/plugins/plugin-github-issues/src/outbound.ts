@@ -89,6 +89,14 @@ export class OutboundEngine {
     if (!mapping.column) return true;
     const current = normalizeName(link.baseSnapshot.stateName ?? "");
     if (OutboundEngine.HUMAN_COLUMNS.has(current)) return true;
+    // abc#630 / owner rule: once Working, a card stays Working until In
+    // Review, and In Review (put there by DevOps or a person) never goes back
+    // to Ready/Working by write-back. No configured transition (fromColumns
+    // included) can undo either, so a run ending (in_progress -> todo) no
+    // longer bounces the card Working -> Ready.
+    const targetName = normalizeName(mapping.column);
+    if (current === "working" && targetName === "ready") return true;
+    if (current === "in review" && (targetName === "ready" || targetName === "working")) return true;
     // #280: a hand-on/hand-off names the columns it may start from, so a
     // worker picking the task up again moves it back to Working from Deploy
     // HLG/Deploy, while In Review (human approval) stays untouched.

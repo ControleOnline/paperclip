@@ -470,6 +470,50 @@ describePostgres("assigned-work invariant sweep", () => {
     expect(await sweep.checkIssue({ companyId: f.companyId, issueId: crashed })).toMatchObject({ outcome: "repaired" });
   }, 60_000);
 
+  it("the routing writes that created a run are not a change after it, even when its started_at is older than its row (abc#630)", async () => {
+    const f = await seedCompany();
+    // Shape seen on CON-1556: run started_at 20:31:24, created_at 20:31:31; the plugin's label routing
+    // (assignee patch, status, routing note, wake request for this run) landed between the two.
+    const startedAt = new Date(Date.now() - HOUR);
+    const createdAt = new Date(startedAt.getTime() + 7_000);
+    const shape = { status: "succeeded", errorCode: null, livenessState: "completed", startedAt, createdAt,
+      finishedAt: new Date(startedAt.getTime() + 84_000) };
+    const plugin = { actorType: "plugin", actorId: "github-issues", entityType: "issue" } as const;
+    const routed = await f.issue({ status: "todo" });
+    const routedRun = await f.run(routed, shape);
+    await db.insert(activityLog).values([
+      { companyId: f.companyId, ...plugin, action: "issue.updated", entityId: routed, details: { patch: { assigneeAgentId: f.agentId } },
+        createdAt: new Date(startedAt.getTime() + 6_200) },
+      { companyId: f.companyId, ...plugin, action: "issue.updated", entityId: routed, details: { patch: { status: "todo" } },
+        createdAt: new Date(startedAt.getTime() + 6_400) },
+      // The wake request for this very run is logged just after its row exists.
+      { companyId: f.companyId, ...plugin, action: "issue.assignment_wakeup_requested", entityId: routed,
+        details: { runId: routedRun.id, reason: "github_label_routed" }, createdAt: new Date(createdAt.getTime() + 800) },
+    ]);
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: routed,
+      body: "GitHub labels route this issue to QA.", createdAt: new Date(startedAt.getTime() + 6_300) } as never);
+    // The same shape with a real change after the run's row still continues the task.
+    const later = await f.issue({ status: "todo" });
+    await f.run(later, shape);
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: later, authorUserId: "local-board",
+      body: "One more thing.", createdAt: new Date(createdAt.getTime() + 30_000) } as never);
+    // A wake request for some other run is not this run's own wake.
+    const other = await f.issue({ status: "todo" });
+    await f.run(other, shape);
+    await db.insert(activityLog).values({ companyId: f.companyId, ...plugin, action: "issue.assignment_wakeup_requested",
+      entityId: other, details: { runId: "00000000-0000-4000-8000-000000000000" }, createdAt: new Date(createdAt.getTime() + 30_000) });
+
+    const queue = wakeQueue();
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: routed }))
+      .toMatchObject({ outcome: "waiting_no_change", retryAt: null, verdict: { kind: "violation", reason: "no_pending_path" } });
+    expect(queue.calls).toHaveLength(0);
+    for (const id of [later, other]) {
+      expect(await sweep.checkIssue({ companyId: f.companyId, issueId: id })).toMatchObject({ outcome: "repaired" });
+    }
+    expect(queue.calls.map(call => call.issueId).sort()).toEqual([later, other].sort());
+  }, 60_000);
+
   it("a refused or later-declined continuation stays a violation, says so, and is tried again under the cap", async () => {
     const f = await seedCompany();
     const issueId = await f.issue();
