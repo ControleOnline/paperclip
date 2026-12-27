@@ -358,6 +358,7 @@ import {
   startAdapterExecutionTargetPaperclipBridge,
 } from "@paperclipai/adapter-utils/execution-target";
 import { agentInstructionWorkingCopyService } from "./agent-instruction-working-copies.js";
+import { createSilentRunStop } from "./heartbeat/silent-run-stop.js";
 
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -1771,6 +1772,11 @@ export function heartbeatService(
       issueCreatedAtGte: await getWorktreeExecutionCutoff(),
     });
   }
+
+  const stopSilentRuns = createSilentRunStop(db, {
+    buildRunOutputSilence: (run, now) => recovery.buildRunOutputSilence(run, now),
+    cancelRun: (runId, reason, options) => cancelRunInternal(runId, reason, options),
+  });
 
   async function reconcileTaskWatchdogs(opts?: Parameters<typeof taskWatchdogs.reconcileTaskWatchdogs>[0]) {
     return taskWatchdogs.reconcileTaskWatchdogs({
@@ -4742,7 +4748,11 @@ export function heartbeatService(
         async () => !(await getSchedulingSuppression(true)).suppressed),
     registerActiveRunSilenceWork: (coordinator: Parameters<typeof recovery.registerActiveRunSilenceWork>[0], canRun: () => boolean) =>
       recovery.registerActiveRunSilenceWork(coordinator, () => canRun() && readTaskDrain(new Date()) === null,
-        async scope => recovery.scanSilentActiveRuns({ ...scope, issueCreatedAtGte: await getWorktreeExecutionCutoff() }),
+        async scope => {
+          // #305: a run silent past the stop limit frees its slot before the watchdog files its evaluation.
+          await stopSilentRuns({ companyId: scope?.companyId, runId: scope?.runId }).catch((err: unknown) => logger.warn({ err }, "silent run stop pass failed"));
+          return recovery.scanSilentActiveRuns({ ...scope, issueCreatedAtGte: await getWorktreeExecutionCutoff() });
+        },
         async () => !(await getSchedulingSuppression(true)).suppressed),
     registerDeferredReceiptWork: (coordinator: Parameters<typeof registerDeferredReceiptWork>[1], canRun: () => boolean) =>
       registerDeferredReceiptWork(db, coordinator, {

@@ -49,7 +49,7 @@ const MODEL_UNAVAILABLE_RE =
  * credentials, or a missing command. Retrying the same option fails the same way.
  */
 const OPTION_BROKEN_RE =
-  /\b40[13]\b|unauthori[sz]ed|forbidden|invalid (?:or expired )?(?:credentials?|api[\s_-]?key|token|x-api-key)|(?:expired|missing) (?:credentials?|api[\s_-]?key|token)|authentication (?:failed|required|error)|not (?:logged|signed) in|command not found|spawn \S+ ENOENT/i;
+  /\b40[13]\b|unauthori[sz]ed|forbidden|invalid (?:or expired )?(?:credentials?|api[\s_-]?key|token|x-api-key)|api[\s_-]?key[\s_]+not[\s_]+valid|api_key_invalid|(?:expired|missing) (?:credentials?|api[\s_-]?key|token)|authentication (?:failed|required|error)|not (?:logged|signed) in|command not found|spawn \S+ ENOENT/i;
 
 /** Whether a failed run shows its model option cannot run at all (#91). */
 export function isBrokenOptionFailure(input: { errorCode?: string | null; errorMessage?: string | null }): boolean {
