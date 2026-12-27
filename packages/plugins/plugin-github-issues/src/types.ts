@@ -157,6 +157,8 @@ export interface TaskLink {
   lastDispatchFingerprint?: string | null;
   /** #595: the release column (normalized) this card was last routed from; cleared when it leaves. */
   deployRouted?: string | null;
+  /** paperclip#348: issue id already returned once from a finished round left in Working with no stage label. */
+  strandedReopened?: string | null;
   expectedExternalState: string | null;
   status: LinkStatus;
   statusBeforePause: LinkStatus | null;
