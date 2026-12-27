@@ -15,6 +15,8 @@ import type { WebhookHint } from "./webhook.js";
 import { PackageGrouper } from "./package-grouper.js";
 import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
+import { parkedOnMonitor, type BoardState } from "./board-machine.js";
+import { agentRoles, boardConfigFromConnector, boardStateFromRead, shadowReport } from "./board-shadow.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -76,7 +78,9 @@ function legacyDispatchFingerprint(value: string | null | undefined): boolean {
 const createdMs = (issue: { createdAt: Date | string }) => new Date(issue.createdAt).getTime();
 /** A todo parked on a future monitor waits; it is not live work (#203, paperclip#348). */
 export const isParkedOnMonitor = (issue: Pick<Issue, "status" | "monitorNextCheckAt">, now = Date.now()) =>
-  issue.status === "todo" && !!issue.monitorNextCheckAt && new Date(issue.monitorNextCheckAt).getTime() > now;
+  parkedOnMonitor(issue.status, issue.monitorNextCheckAt, now);
+/** Most divergences/violations listed in one board-machine shadow log line. */
+const SHADOW_LOG_LIMIT = 10;
 /** Columns whose live tasks never occupy the global maxWorking cap (#203). */
 const NOT_WORKING_COLUMNS = new Set([...DEPLOY_COLUMNS, "backlog", "blocked", "in review", "done"]);
 /** Longest reuse of the Working-column snapshot inside one pass. */
@@ -514,6 +518,8 @@ export class SyncEngine {
       return stats;
     }
     entries = entries.filter((e) => this.inScope(e.repository));
+    // paperclip#348 shadow mode: the read state before this pass acts.
+    const shadowBefore = await this.boardShadowState(entries, false);
     // #311: loose issues with evident siblings enter as one package.
     const packageHeld = await this.groupPackages(entries);
     // Highest priority first, so a free slot goes to it: the agent's place in
@@ -566,12 +572,83 @@ export class SyncEngine {
     this.health.lastPollAt = this.nowIso();
     stats.reconciled = await this.reconcile(passed);
     await this.promoteBacklog();
+    await this.runBoardShadow(entries, shadowBefore);
     if (stats.errors === 0) {
       // A clean sync clears the error the last failure left behind, as the Jira connector does.
       this.health.lastError = null;
       if (this.health.status !== "paused") this.health.status = "healthy";
     }
     return stats;
+  }
+
+  /**
+   * paperclip#348 shadow mode: the board as the pure decision machine sees it.
+   * Read-only (links, Paperclip tasks by origin, the project cache this pass
+   * already loaded); it bypasses the engine's caches so it cannot change what
+   * the pass decides. Returns null on any failure: the shadow never breaks a sync.
+   */
+  private async boardShadowState(entries: RawEntry[], after: boolean): Promise<BoardState | null> {
+    if (!this.deps.config.project) return null;
+    try {
+      const links = new Map<string, TaskLink>();
+      for (let offset = 0, page = 0; page < 100; page += 1, offset += 1000) {
+        const batch = await this.links.list(1000, offset);
+        if (batch.length === 0) break;
+        for (const link of batch) if (link.status !== "unlinked" && link.issueId) links.set(link.externalTaskId, link);
+      }
+      const issues = new Map<string, Issue>();
+      const PAGE = 500;
+      for (let offset = 0; offset < 100 * PAGE; offset += PAGE) {
+        const batch = await this.deps.ctx.issues.list({ companyId: this.deps.companyId, originKind: this.originKind, limit: PAGE, offset });
+        for (const issue of batch) issues.set(issue.id, issue);
+        if (batch.length < PAGE) break;
+      }
+      // Links matched to an issue the connector did not create (manual_link).
+      let extra = 0;
+      for (const link of links.values()) {
+        if (issues.has(link.issueId) || extra >= 200) continue;
+        extra += 1;
+        const issue = await this.deps.ctx.issues.get(link.issueId, this.deps.companyId);
+        if (issue) issues.set(issue.id, issue);
+      }
+      const agents = await this.shadowAgents();
+      return boardStateFromRead({
+        now: this.nowIso(),
+        config: this.deps.config,
+        tasks: entries.map((entry) => this.normalize(entry)),
+        links,
+        issues,
+        roles: agentRoles(agents),
+        pendingMoves: after,
+      });
+    } catch (error) {
+      this.deps.ctx.logger.warn("[plugin] board-machine shadow read failed", { companyId: this.deps.companyId, error: errorOf(error).message });
+      return null;
+    }
+  }
+
+  /** Agents read for the shadow only: the engine's agent cache is left as the pass fills it. */
+  private async shadowAgents(): Promise<RoutableAgent[]> {
+    const agents = await this.deps.ctx.agents.list({ companyId: this.deps.companyId, limit: 500 });
+    return agents.map((a) => ({ id: a.id, name: a.name, urlKey: a.urlKey, role: (a as { role?: string | null }).role ?? null, status: a.status }));
+  }
+
+  /**
+   * paperclip#348 shadow mode: decideBoard() on the state read before the
+   * pass, compared with the state after it, and the invariants of what the
+   * plugin did, named by rule. Logged only; nothing is applied.
+   */
+  private async runBoardShadow(entries: RawEntry[], before: BoardState | null): Promise<void> {
+    if (!before) return;
+    try {
+      const after = await this.boardShadowState(entries, true);
+      if (!after) return;
+      const agents = await this.shadowAgents();
+      const report = shadowReport(before, after, boardConfigFromConnector(this.deps.config, agents), SHADOW_LOG_LIMIT);
+      this.deps.ctx.logger.info("[plugin] board-machine shadow", { companyId: this.deps.companyId, ...report });
+    } catch (error) {
+      this.deps.ctx.logger.warn("[plugin] board-machine shadow failed", { companyId: this.deps.companyId, error: errorOf(error).message });
+    }
   }
 
   private defer(reason: string, key: string): void {
