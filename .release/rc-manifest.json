@@ -1,13 +1,13 @@
 {
-  "branch": "rc/348-3-192",
-  "baseMaster": "f0a5ca57e2c167ea46d2b266f27b53f5fece4580",
-  "stackedOn": "rc/348-3 (85db2733ddbcec28ccdc986aad7e7034e944590b, payload built, install pending via pc-deploy-gap-85db)",
-  "baseNote": "Stacked on rc/348-3 so installing this RC keeps #312/#305/#313, rc/348-2 and #348. Never install rc/348-3 after rc/348-3-192. Governance repo: gates complete -> publish same round. Other controleonline merges intentionally NOT included.",
+  "branch": "rc/319",
+  "baseMaster": "fdffc261373d76cca6f2ccc23fe7d1900ab6a476",
+  "stackedOn": "rc/348-3-192 (fdffc261373d76cca6f2ccc23fe7d1900ab6a476, installed 2026-12-27T09:29:43Z per install.json)",
+  "baseNote": "Cut on the installed payload SHA so installing this RC keeps everything already in production. Governance repo: gates complete -> publish same round. Other controleonline merges intentionally NOT included.",
   "tasks": [
-    "ControleOnline/paperclip#192"
+    "ControleOnline/paperclip#319"
   ],
   "composition": {
-    "ControleOnline/paperclip#192 (PR #357)": "cherry-pick -x -m1 8fd3a544730cc2fae594b84d391d6091ff023185 (MCP OAuth refresh for personal clients, sanitized 401 causes, access_failing alert, 503 on internal failure)"
+    "ControleOnline/paperclip#319 (PR #325)": "cherry-pick -x -m1 fd2cec412a72229d372c395a480e95799692627d (blocked without attribution younger than 10s is settling, so the requesting run is not counted as blocked_with_live_run)"
   },
   "frozen": true
 }
