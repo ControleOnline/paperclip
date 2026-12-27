@@ -56,6 +56,7 @@ import { DUPLEX_CHANNEL_LOST_ERROR_CODE } from "../bridge-transport-contract.js"
 import {
   classifyToolDefinitionFailure,
   formatTerminalSessionFailure,
+  isInvalidProviderCredentialText,
   sanitizeTerminalSessionFailure,
   typedSessionFailureClientCapabilities,
   typedTerminalTurnResult,
@@ -5698,7 +5699,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               : toolStalled
                 ? (stalledTool ? ACPX_TOOL_STALLED_ERROR_CODE : ACPX_TURN_STALLED_ERROR_CODE)
                 : terminal.status === "failed"
-                  ? classifiedFailure?.errorCode ?? "acpx_turn_failed"
+                  ? classifiedFailure?.errorCode
+                    ?? (isInvalidProviderCredentialText(errorMessage) ? "acpx_auth_required" : "acpx_turn_failed")
                   : null,
           ...(classifiedFailure?.errorFamily ? { errorFamily: classifiedFailure.errorFamily } : {}),
           ...(classifiedFailure?.retryNotBefore ? { retryNotBefore: classifiedFailure.retryNotBefore } : {}),
