@@ -1576,6 +1576,7 @@ export class SyncEngine {
     // todo, an in_progress with no run) after the decision was recorded as
     // DevOps never reached DevOps before.
     if (this.gatesStray(issue, route)) return this.applyLabelRoute(link, issue, task, route);
+    if (this.finishedStranded(link, issue, task, route)) return this.reopenStranded(link, issue, task, route);
     // CON-1500: the label's agent already holds the task (handed off in
     // Paperclip). Record the decision as applied so the link is skipped as
     // unchanged again instead of a full pass on every poll.
@@ -1690,6 +1691,13 @@ export class SyncEngine {
     // paperclip#348: the hand-off is a function of the state, not of a label
     // event. Gates complete with the task elsewhere is outstanding on every
     // poll (one Paperclip read, only for gates-complete cards).
+    // paperclip#348 (CON-1558): a finished round left in Working on the
+    // default route holds a slot with nobody to run it (one read, only for
+    // default-route cards in Working).
+    if (DEFAULT_ROUTES.has(route.ruleKind) && link.issueId && normalizeName(task.envelope.projectColumn ?? "") === "working") {
+      const issue = await this.issue(link.issueId, true);
+      return Boolean(issue && this.finishedStranded(link, issue, task, route));
+    }
     if (route.ruleKind !== "delivery_gates" || !link.issueId) return false;
     const issue = await this.issue(link.issueId, true);
     return Boolean(issue && this.gatesStray(issue, route));
@@ -1704,6 +1712,37 @@ export class SyncEngine {
     return route.ruleKind === "delivery_gates" && Boolean(route.agentId)
       && issue.assigneeAgentId !== route.agentId && !issue.assigneeUserId
       && GATES_STRAY_STATUSES.has(issue.status) && !this.hasActiveRun(issue);
+  }
+
+  /**
+   * paperclip#348 (CON-1558): the card is in Working, no stage label routes it
+   * (default route), and the task is done with nothing running it, so it holds
+   * a Working slot forever. Returned to todo once per task: a second finished
+   * round with no hand-off is left for supervision instead of looping.
+   */
+  private finishedStranded(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): boolean {
+    return this.deps.config.runMode === "symphony_compatible"
+      && DEFAULT_ROUTES.has(route.ruleKind) && Boolean(route.agentId)
+      && normalizeName(task.envelope.projectColumn ?? "") === "working" && task.state.category !== "terminal"
+      && issue.status === "done" && !issue.assigneeUserId && !this.hasActiveRun(issue)
+      && link.strandedReopened !== issue.id;
+  }
+
+  private async reopenStranded(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): Promise<Issue> {
+    const agentId = route.agentId!;
+    const name = (await this.agentList()).find((a) => a.id === agentId)?.name ?? agentId;
+    link.strandedReopened = issue.id;
+    link.routing = { ...link.routing, ruleKind: route.ruleKind, agentId };
+    const patch: Parameters<PluginContext["issues"]["update"]>[1] = { status: "todo" };
+    if (issue.assigneeAgentId !== agentId) {
+      patch.assigneeAgentId = agentId;
+      patch.reviewerAgentId = await this.reviewerFor(agentId);
+    }
+    await this.comment(issue.id, `GitHub ${link.externalKey} is still in "${task.envelope.projectColumn}" with no stage label and this task is done, so it held a Working slot with nobody to run it. It returns to todo for ${name}: continue the delivery and hand off with the next stage label (agent:qa, for example), or close the GitHub issue when the work is already in production.`);
+    const updated = await this.updateIssue(issue.id, patch);
+    link.baseSnapshot.paperclipStatus = "todo";
+    await this.wake(link, updated, "github_label_routed");
+    return updated;
   }
 
   private hasActiveRun(issue: Issue): boolean {
