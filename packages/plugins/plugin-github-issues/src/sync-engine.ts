@@ -1648,6 +1648,18 @@ export class SyncEngine {
       updated = await this.updateIssue(updated.id, { status: "todo" });
       link.baseSnapshot.paperclipStatus = "todo";
     }
+    // paperclip#348 (CON-1558): the last stage label was removed (Design/UX
+    // accepted a task with no screen, say) and the default route takes over.
+    // A finished round on a card still in an open column (Working, Ready)
+    // would hold a Working slot with nobody to run it: waking a done task
+    // queues nothing. The open column is the trigger, so the task goes back
+    // to todo for the default agent. Not a rejection, so no reopen notice.
+    if (!activate && symphony && DEFAULT_ROUTES.has(route.ruleKind) && FINISHED.has(updated.status)
+      && task.state.category === "active") {
+      await this.comment(updated.id, `GitHub ${link.externalKey} has no stage label left and is still in "${task.envelope.projectColumn}", so the task returns to todo for ${name}. Continue the delivery and hand off with the next stage label (agent:qa, for example).`);
+      updated = await this.updateIssue(updated.id, { status: "todo" });
+      link.baseSnapshot.paperclipStatus = "todo";
+    }
     if (!activate) {
       await this.wake(link, updated, "github_label_routed");
       return updated;

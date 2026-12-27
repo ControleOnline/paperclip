@@ -74,6 +74,38 @@ describe("label routing wakes agents (#131)", () => {
     expect(wakesOf(env, issue.id)).toHaveLength(1);
   });
 
+  // paperclip#348 (CON-1558): Design/UX finished (done) and removed its label
+  // with the card still in Working. Waking a done task queues nothing, so the
+  // card held a Working slot forever. An open column returns it to todo.
+  it("returns a finished task to todo for the default route when the last label goes and the card is in an open column", async () => {
+    const env = await createEnv({ ...symphony, openStatuses: ["open"] });
+    env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "dev"] });
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.updateIssue(issue.id, { status: "done" });
+    env.wake.mockClear();
+    env.fake.touch(1, { labels: ["paperclip"] });
+    await env.sync();
+    const after = (await env.issues())[0]!;
+    expect(after.assigneeAgentId).toBe("agent-triage");
+    expect(after.status).toBe("todo");
+    expect(wakesOf(env, issue.id)).toHaveLength(1);
+    const notes = (await env.comments(issue.id)).map((c) => c.body).join("\n");
+    expect(notes).toContain("no stage label left");
+    expect(notes).not.toContain("rejeitada");
+  });
+
+  it("leaves a finished task done when the last label goes and the card is not in an open column", async () => {
+    const env = await createEnv(symphony);
+    env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip", "dev"] });
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.updateIssue(issue.id, { status: "done" });
+    env.fake.touch(1, { labels: ["paperclip"] });
+    await env.sync();
+    expect((await env.issues())[0]!.status).toBe("done");
+  });
+
   it("wakes once when a label and the issue state change in the same event", async () => {
     const env = await createEnv({ ...symphony, wakeDebounceSeconds: 0, openStatuses: ["open"] });
     env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip"], state: "closed" });
