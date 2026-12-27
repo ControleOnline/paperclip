@@ -1,13 +1,13 @@
 {
-  "branch": "rc/348-3",
+  "branch": "rc/348-3-192",
   "baseMaster": "f0a5ca57e2c167ea46d2b266f27b53f5fece4580",
-  "baseNote": "base = payload in production (rc/312-305-313, f0a5ca57e2c1, installed 2026-12-26T23:12 BRT). Keeps #312/#305/#313 and rc/348-2 (#351/#352/#353/#354). Governance repo: gates complete -> publish same round. Other controleonline merges intentionally NOT included.",
+  "stackedOn": "rc/348-3 (85db2733ddbcec28ccdc986aad7e7034e944590b, payload built, install pending via pc-deploy-gap-85db)",
+  "baseNote": "Stacked on rc/348-3 so installing this RC keeps #312/#305/#313, rc/348-2 and #348. Never install rc/348-3 after rc/348-3-192. Governance repo: gates complete -> publish same round. Other controleonline merges intentionally NOT included.",
   "tasks": [
-    "ControleOnline/paperclip#348"
+    "ControleOnline/paperclip#192"
   ],
   "composition": {
-    "ControleOnline/paperclip#348 (PR #356)": "cherry-pick -x -m1 abe4ed70ea (done in a frozen RC projects to In Review, not Done)",
-    "ControleOnline/paperclip#348 (PR #355)": "cherry-pick -x -m1 901748b7bc (in_progress task parked on a monitor is not an orphan)"
+    "ControleOnline/paperclip#192 (PR #357)": "cherry-pick -x -m1 8fd3a544730cc2fae594b84d391d6091ff023185 (MCP OAuth refresh for personal clients, sanitized 401 causes, access_failing alert, 503 on internal failure)"
   },
   "frozen": true
 }
