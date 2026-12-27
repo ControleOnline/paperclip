@@ -2,6 +2,8 @@ import type { ImportBody, ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } fro
 import { parseGovernanceSource, type GovernanceSource } from "./governance.js";
 import { parseDesignPolicy, type DesignPolicy } from "./design.js";
 import { parseWatchdog, type WatchdogConfig } from "./watchdog.js";
+import { parsePackages, type PackagesConfig } from "./packaging.js";
+import { parseBacklogPromotion, type BacklogPromotionConfig } from "./backlog-promotion.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -22,6 +24,8 @@ export interface StateMappingEntry {
 export interface AdmissionConfig {
   /** Most open (todo + in_progress) imported tasks per agent; null = no limit. */
   maxOpenPerAgent: number | null;
+  /** Most live imported tasks across all agents; null = no global limit. Deploy and the exclusive agent bypass it. */
+  maxWorking: number | null;
   /** Labels or title words, highest priority first; a task takes the rank of its first match. */
   priority: string[];
   /** Agent (name or ID) whose active task stops every new admission to other agents. */
@@ -163,6 +167,7 @@ export interface GitHubConnectorConfig {
   /** GitHub logins the agents act as. They are not treated as human assignees. */
   agentLogins: string[];
   admission: AdmissionConfig;
+  backlogPromotion: BacklogPromotionConfig;
   allowAutoClose: boolean;
   wakeDebounceSeconds: number;
   reconcileBatchSize: number;
@@ -184,6 +189,11 @@ export interface GitHubConnectorConfig {
    * the hours (N) set per instance. Optional: absent = defaults.
    */
   watchdog?: WatchdogConfig;
+  /**
+   * ControleOnline fork (#311): loose issues with evident siblings are grouped
+   * under a parent issue. Optional: absent = defaults.
+   */
+  packages?: PackagesConfig;
 }
 
 export interface ParsedConfig {
@@ -207,7 +217,7 @@ function idStr(value: unknown): string | null {
   return optStr(value);
 }
 
-function optStr(value: unknown): string | null {
+export function optStr(value: unknown): string | null {
   const v = str(value);
   return v.length > 0 ? v : null;
 }
@@ -215,8 +225,10 @@ function optStr(value: unknown): string | null {
 function parseAdmission(value: unknown): AdmissionConfig {
   const raw = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
   const max = raw.maxOpenPerAgent;
+  const maxWorking = raw.maxWorking;
   return {
     maxOpenPerAgent: typeof max === "number" && Number.isInteger(max) && max > 0 ? max : null,
+    maxWorking: typeof maxWorking === "number" && Number.isInteger(maxWorking) && maxWorking > 0 ? maxWorking : null,
     priority: strings(raw.priority).map(normalizeName),
     exclusiveAgent: optStr(raw.exclusiveAgent),
     stages: strings(raw.stages),
@@ -247,7 +259,7 @@ function records(value: unknown): Record<string, unknown>[] {
   return value.filter((v): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v));
 }
 
-function strings(value: unknown): string[] {
+export function strings(value: unknown): string[] {
   const list = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
   return [...new Set(list.map(str).filter((v) => v.length > 0))];
 }
@@ -431,6 +443,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     humanWorkStatuses: input.humanWorkStatuses === undefined ? ["working"] : strings(input.humanWorkStatuses).map(normalizeName),
     agentLogins: strings(input.agentLogins).map(normalizeName),
     admission: parseAdmission(input.admission),
+    backlogPromotion: parseBacklogPromotion(input.backlogPromotion, owner),
     allowAutoClose: bool(input.allowAutoClose, false),
     wakeDebounceSeconds: num(input.wakeDebounceSeconds, 60, 0, 3600),
     reconcileBatchSize: num(input.reconcileBatchSize, 25, 1, 100),
@@ -447,8 +460,16 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     governance: parseGovernanceSource(input.governance, owner, warnings),
     design: parseDesignPolicy(input.design),
     watchdog: parseWatchdog(input.watchdog),
+    packages: parsePackages(input.packages),
   };
 
+  const rawAdmission = obj(input.admission);
+  if (rawAdmission.maxWorking !== undefined && rawAdmission.maxWorking !== null && rawAdmission.maxWorking !== "") {
+    const value = rawAdmission.maxWorking;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 50) {
+      errors.push("admission.maxWorking (Simultaneous tasks) must be an integer from 1 to 50, or empty for no global limit");
+    }
+  }
   if (config.enabled) {
     if (!config.owner || !NAME.test(config.owner)) errors.push("owner (GitHub organization or user) is required");
     if (config.authMode === "token" && !config.token) errors.push("token must reference the company secret that holds a GitHub token");

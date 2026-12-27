@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, applyPendingMigrations, closeRegisteredClients, companies, createDb } from "@paperclipai/db";
+import { agents, applyPendingMigrations, closeRegisteredClients, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
-  applyModelFallbackAfterFailure, hasNextModelOption, isBrokenOptionFailure, modelSwitchedSince, restorePrimaryModelIfDue,
+  applyModelFallbackAfterFailure, hasNextModelOption, isBrokenOptionFailure, modelSwitchedSince, restoreDueModelFallbacks,
+  restorePrimaryModelIfDue,
   shouldSwitchModelAfterFailure,
 } from "../services/model-fallback.js";
 
@@ -45,6 +46,8 @@ describe("model fallback trigger", () => {
 
   it.each([
     ["401 Invalid or expired credentials", "adapter_failed", true],
+    // #305: Google answers an invalid key with HTTP 400, not 401.
+    ['{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}', "acpx_turn_failed", true],
     ["Error: spawn grok ENOENT", null, true],
     [null, "grok_auth_required", true],
     ["You have exhausted your daily quota on this model.", "provider_quota", false],
@@ -154,6 +157,74 @@ const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPos
       modelFallback: { options: [{ model: "gemini-flash-lite-latest" }] } } }).where(eq(agents.id, agent.id));
     agent = await load();
     expect(hasNextModelOption(agent, t0)).toBe(true);
+  });
+
+  it("stays on the fallback until a weekly reset, unless another agent on the account succeeds (#313)", async () => {
+    const { companyId, load } = await seed({ modelFallback: { restoreAfterMinutes: 360,
+      options: [{ model: "gemini-flash-lite-latest" }] } });
+    const peerId = randomUUID();
+    await db.insert(agents).values({ id: peerId, companyId, name: "Dev", role: "engineer", adapterType: "gemini_local",
+      adapterConfig: { model: "gemini-flash-latest" }, runtimeConfig: {} });
+    const t0 = new Date("2026-12-21T07:57:00Z");
+    const resetAt = new Date("2026-12-25T11:00:00Z");
+    await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...quota,
+      errorMessage: "You've hit your weekly limit · resets Dec 25, 8am (America/Sao_Paulo)", resetAt, now: t0 });
+    let agent = await load();
+    expect((agent.runtimeConfig as { modelFallbackState?: { restoreAt?: string } }).modelFallbackState?.restoreAt)
+      .toBe(resetAt.toISOString());
+
+    // Six hours later the weekly limit still holds: no return to the primary.
+    const sixHours = new Date(t0.getTime() + 6 * 60 * 60_000 + 60_000);
+    expect(await restorePrimaryModelIfDue(db, agent, sixHours)).toBe(false);
+    expect(await restoreDueModelFallbacks(db, sixHours)).toBe(0);
+
+    // A peer run admitted before the switch does not prove the allowance is back.
+    await db.insert(heartbeatRuns).values({ companyId, agentId: peerId, status: "succeeded",
+      startedAt: new Date(t0.getTime() - 60_000), finishedAt: new Date(t0.getTime() + 60_000) });
+    expect(await restorePrimaryModelIfDue(db, await load(), sixHours)).toBe(false);
+
+    // A peer on the primary adapter succeeds after the switch: the allowance is back.
+    await db.insert(heartbeatRuns).values({ companyId, agentId: peerId, status: "succeeded",
+      startedAt: new Date(t0.getTime() + 2 * 60 * 60_000), finishedAt: new Date(t0.getTime() + 2 * 60 * 60_000 + 60_000) });
+    expect(await restoreDueModelFallbacks(db, sixHours)).toBe(1);
+    agent = await load();
+    expect(agent.adapterConfig).toEqual({ model: "gemini-flash-latest", cwd: "/work" });
+    expect((agent.runtimeConfig as Record<string, unknown>).modelFallbackState).toBeUndefined();
+  });
+
+  it("ignores peer runs made on the peer's own fallback once the peer is restored (#313)", async () => {
+    const policy = { restoreAfterMinutes: 360, options: [{ model: "gemini-flash-lite-latest" }] };
+    const { companyId, load } = await seed({ modelFallback: policy });
+    const peerId = randomUUID();
+    await db.insert(agents).values({ id: peerId, companyId, name: "Dev", role: "engineer", adapterType: "gemini_local",
+      adapterConfig: { model: "gemini-flash-latest" }, runtimeConfig: { modelFallback: policy } });
+    const loadPeer = async () => (await db.select().from(agents).where(eq(agents.id, peerId)))[0]!;
+    const t0 = new Date("2026-12-21T07:57:00Z");
+    const resetAt = new Date("2026-12-25T11:00:00Z");
+    await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...quota,
+      errorMessage: "You've hit your weekly limit · resets Dec 25, 8am (America/Sao_Paulo)", resetAt, now: t0 });
+
+    // The peer falls back too, without a parseable reset: it returns after 6 h.
+    const t1 = new Date(t0.getTime() + 60_000);
+    await applyModelFallbackAfterFailure(db, { agent: await loadPeer(), runId: randomUUID(), ...quota, now: t1 });
+    expect((await loadPeer()).adapterConfig).toMatchObject({ model: "gemini-flash-lite-latest" });
+    // The peer succeeds on its fallback model, not on the exhausted primary.
+    await db.insert(heartbeatRuns).values({ companyId, agentId: peerId, status: "succeeded",
+      startedAt: new Date(t0.getTime() + 2 * 60 * 60_000), finishedAt: new Date(t0.getTime() + 2 * 60 * 60_000 + 60_000) });
+    const sixHours = new Date(t1.getTime() + 6 * 60 * 60_000 + 60_000);
+    expect(await restoreDueModelFallbacks(db, sixHours)).toBe(1);
+    expect((await loadPeer()).adapterConfig).toMatchObject({ model: "gemini-flash-latest" });
+
+    // That run predates the peer's restore, so it does not prove the primary allowance is back.
+    expect(await restoreDueModelFallbacks(db, sixHours)).toBe(0);
+    expect(await restorePrimaryModelIfDue(db, await load(), sixHours)).toBe(false);
+    expect((await load()).adapterConfig).toMatchObject({ model: "gemini-flash-lite-latest" });
+
+    // A run the peer starts on the primary after its restore is proof.
+    const later = new Date(Date.now() + 60_000);
+    await db.insert(heartbeatRuns).values({ companyId, agentId: peerId, status: "succeeded",
+      startedAt: later, finishedAt: new Date(later.getTime() + 60_000) });
+    expect(await restorePrimaryModelIfDue(db, await load(), new Date(later.getTime() + 2 * 60_000))).toBe(true);
   });
 
   it("leaves an agent without a fallback list unchanged", async () => {

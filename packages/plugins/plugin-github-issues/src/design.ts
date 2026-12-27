@@ -145,8 +145,8 @@ export function withDesignLabel<T extends Pick<ExternalTask, "labels">>(task: T,
 
 /**
  * The delivery gates as labels (agents-brain-community#318/#520). The design gate
- * passes with the accepted prototype or with not-applicable, and a rejected
- * prototype blocks it. The flow (QA → Security → DevOps RC → In Review/Deploy,
+ * passes with agent:design-ux:accepted (#632) or with not-applicable, and a
+ * rejection blocks it. The flow (QA → Security → DevOps RC → In Review/Deploy,
  * which are human) is unchanged: this is the check, not a column move.
  */
 export interface DeliveryGates {
@@ -168,16 +168,34 @@ export function designGateSatisfied(labels: string[], policy: DesignPolicy = DEF
     || (set.has("agent:design:prototype-accepted") && set.has("agent:ux:prototype-accepted"));
 }
 
+/** Design/UX's approval of the implemented screen (agents-brain-community#632). */
+export const DESIGN_RELEASE_ACCEPTED_LABEL = "agent:design-ux:accepted";
+
+/**
+ * The design gate before an RC (agents-brain-community#632/#647). The accepted
+ * prototype only releases the Developer; a screen task enters an RC or staging
+ * only after Design/UX accepts the implemented screen (agent:design-ux:accepted).
+ * A task without UI passes with not-applicable. A rejection (prototype or
+ * implemented screen) blocks it. Same rule as the CTO staging promotion script.
+ */
+export function designReleaseGateSatisfied(labels: string[], policy: DesignPolicy = DEFAULT_DESIGN_POLICY): boolean {
+  const set = new Set(labels.map((l) => normalizeName(l)));
+  const rejected = set.has("agent:design-ux:prototype-rejected") || set.has("agent:design:prototype-rejected")
+    || set.has("agent:ux:prototype-rejected") || set.has("agent:design-ux:rejected");
+  if (rejected) return false;
+  return set.has(policy.label) || set.has(LEGACY_DESIGN_NOT_APPLICABLE_LABEL) || set.has(DESIGN_RELEASE_ACCEPTED_LABEL);
+}
+
 export function deliveryGates(labels: string[], policy: DesignPolicy = DEFAULT_DESIGN_POLICY): DeliveryGates {
   const set = new Set(labels.map((l) => normalizeName(l)));
   const gates = {
-    design: designGateSatisfied(labels, policy),
+    design: designReleaseGateSatisfied(labels, policy),
     developerDone: set.has("agent:developer:done"),
     qaAccepted: set.has("agent:qa:accepted"),
     securityAccepted: set.has("agent:security:accepted"),
   };
   const names: Record<keyof typeof gates, string> = {
-    design: `agent:design-ux:prototype-accepted | ${policy.label}`,
+    design: `${DESIGN_RELEASE_ACCEPTED_LABEL} | ${policy.label}`,
     developerDone: "agent:developer:done",
     qaAccepted: "agent:qa:accepted",
     securityAccepted: "agent:security:accepted",

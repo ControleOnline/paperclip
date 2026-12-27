@@ -1,3 +1,4 @@
+import { parseBacklogPromotion, type BacklogPromotionConfig } from "./backlog-promotion.js";
 import { normalizeName, OPEN_ISSUE_KEY, type AdmissionConfig, type GitHubConnectorConfig } from "./config.js";
 
 /**
@@ -13,7 +14,7 @@ export const BOARD_SEMANTICS = ["backlog", "queue", "in_progress", "review", "de
 export type BoardSemantics = (typeof BOARD_SEMANTICS)[number];
 
 /** Panel fields that the governance board can provide. */
-export const GOVERNED_FIELDS = ["openStatuses", "reopenStatuses", "humanWorkStatuses", "repositories", "admission"] as const;
+export const GOVERNED_FIELDS = ["openStatuses", "reopenStatuses", "humanWorkStatuses", "repositories", "admission", "backlogPromotion"] as const;
 export type GovernedField = (typeof GOVERNED_FIELDS)[number];
 
 export interface GovernanceSource {
@@ -39,6 +40,8 @@ export interface GovernanceBoard {
   /** null = every repository of the owner. */
   repositories: string[] | null;
   admission: AdmissionConfig | null;
+  /** Raw backlogPromotion block (#262); null = the board does not declare it. */
+  backlogPromotion: Record<string, unknown> | null;
 }
 
 export interface ParsedBoard {
@@ -79,8 +82,10 @@ export function parseBoard(raw: unknown): ParsedBoard {
   if (input.admission !== undefined) {
     const a = obj(input.admission);
     const max = a.maxOpenPerAgent;
+    const maxWorking = a.maxWorking;
     admission = {
       maxOpenPerAgent: typeof max === "number" && Number.isInteger(max) && max > 0 ? max : null,
+      maxWorking: typeof maxWorking === "number" && Number.isInteger(maxWorking) && maxWorking > 0 ? maxWorking : null,
       priority: list(a.priority).map(normalizeName),
       exclusiveAgent: typeof a.exclusiveAgent === "string" && a.exclusiveAgent.trim() ? a.exclusiveAgent.trim() : null,
       stages: list(a.stages),
@@ -88,11 +93,30 @@ export function parseBoard(raw: unknown): ParsedBoard {
       dispatchOnPoll: a.dispatchOnPoll === true,
     };
   }
-  return { board: errors.length === 0 ? { columns, repositories, admission } : null, errors };
+  const backlogPromotion = input.backlogPromotion === undefined ? null : obj(input.backlogPromotion);
+  return { board: errors.length === 0 ? { columns, repositories, admission, backlogPromotion } : null, errors };
 }
 
 function names(board: GovernanceBoard, ...semantics: BoardSemantics[]): string[] {
   return board.columns.filter((c) => semantics.includes(c.semantics)).map((c) => normalizeName(c.name));
+}
+
+/**
+ * #262: the board's backlogPromotion block says whether and in which order;
+ * the columns come from the semantics: backlog -> first queue column, and the
+ * queue, in_progress and review columns must be empty.
+ */
+function boardPromotion(board: GovernanceBoard, owner: string): BacklogPromotionConfig {
+  const declared = board.backlogPromotion ?? {};
+  const from = names(board, "backlog")[0];
+  const to = names(board, "queue")[0];
+  const watch = names(board, "queue", "in_progress");
+  return parseBacklogPromotion({
+    ...declared,
+    ...(from ? { fromStatus: from } : {}),
+    ...(to ? { toStatus: to } : {}),
+    ...(watch.length ? { watchStatuses: watch } : {}),
+  }, owner);
 }
 
 /**
@@ -107,7 +131,8 @@ export function boardValues(board: GovernanceBoard, owner: string): Pick<GitHubC
     reopenStatuses: names(board, "deploy"),
     humanWorkStatuses: names(board, "in_progress"),
     repositories: (board.repositories ?? []).map((r) => (r.includes("/") ? r : `${owner}/${r}`)),
-    admission: board.admission ?? { maxOpenPerAgent: null, priority: [], exclusiveAgent: null, stages: [], stageGate: "pipeline", dispatchOnPoll: false },
+    admission: board.admission ?? { maxOpenPerAgent: null, maxWorking: null, priority: [], exclusiveAgent: null, stages: [], stageGate: "pipeline", dispatchOnPoll: false },
+    backlogPromotion: boardPromotion(board, owner),
   };
   return values;
 }
@@ -141,8 +166,9 @@ export function applyGovernance(
   const next: GitHubConnectorConfig = { ...config };
   for (const field of GOVERNED_FIELDS) {
     if (field === "admission" && !board.admission) continue;
+    if (field === "backlogPromotion" && !board.backlogPromotion) continue;
     // The panel's legacy migrations and defaults are not a manual choice.
-    const panelSet = field === "admission" ? rawPanel.admission !== undefined : Array.isArray(rawPanel[field]) && (rawPanel[field] as unknown[]).length > 0;
+    const panelSet = field === "admission" || field === "backlogPromotion" ? rawPanel[field] !== undefined : Array.isArray(rawPanel[field]) && (rawPanel[field] as unknown[]).length > 0;
     const diverges = panelSet && !same(config[field], governed[field]);
     if (overrides.includes(field)) {
       if (diverges) warnings.push(`governance: panel override of ${field} (${show(config[field])}) diverges from the governance board (${show(governed[field])})`);
@@ -150,6 +176,14 @@ export function applyGovernance(
     }
     if (diverges) warnings.push(`governance: panel ${field} (${show(config[field])}) is ignored; the governance board sets ${show(governed[field])}`);
     (next as unknown as Record<string, unknown>)[field] = governed[field];
+  }
+  // #203: Simultaneous tasks is an operator field in the plugin panel. When
+  // explicitly set there it wins over board.json, so changing 1 -> 5 in the
+  // panel applies on the next admission without editing governance or code.
+  const panelAdmission = obj(rawPanel.admission);
+  const panelMaxWorking = panelAdmission.maxWorking;
+  if (typeof panelMaxWorking === "number" && Number.isInteger(panelMaxWorking) && panelMaxWorking >= 1 && panelMaxWorking <= 50) {
+    next.admission = { ...next.admission, maxWorking: panelMaxWorking };
   }
   if (!next.openStatuses.length) next.openStatuses = [OPEN_ISSUE_KEY];
   return { config: next, warnings };
