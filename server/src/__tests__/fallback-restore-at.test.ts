@@ -15,9 +15,12 @@ describe("fallbackRestoreAt (#247)", () => {
     expect(fallbackRestoreAt({ now, restoreAfterMinutes: 360, resetAt })).toEqual(resetAt);
   });
 
-  it("never waits longer than restoreAfterMinutes", () => {
-    const resetAt = new Date("2026-12-20T00:00:00.000Z");
-    expect(fallbackRestoreAt({ now, restoreAfterMinutes: 60, resetAt }).toISOString()).toBe("2026-12-18T16:32:46.965Z");
+  it("keeps a weekly limit's reported reset instead of restoreAfterMinutes (#313)", () => {
+    const resetAt = new Date("2026-12-25T11:00:00.000Z");
+    expect(fallbackRestoreAt({ now, restoreAfterMinutes: 360, resetAt })).toEqual(resetAt);
+    const at = fallbackRestoreAt({ now, restoreAfterMinutes: 360,
+      errorMessage: "ACP agent reported a terminal limit failure.\nYou've hit your weekly limit · resets Dec 25, 8am (America/Sao_Paulo)" });
+    expect(at.toISOString()).toBe("2026-12-25T11:00:00.000Z");
   });
 
   it("falls back to restoreAfterMinutes when no reset is stated", () => {
