@@ -21,6 +21,7 @@ import { boardAuthService } from "../board-auth.js";
 import { logActivity } from "../activity-log.js";
 import { createClientMetadataResolver, mcpRedirectMatches, validMcpRedirect as validRedirect, type MetadataFetch } from "./client-metadata.js";
 import { assertConsentSelection, connectionCompanyRemoval, consentCompanyIds, liveSelectedCompanies, mcpGrantCompanyIds, type ConsentInput, type McpCompany } from "./company-selection.js";
+import { classifyMcpAccessFailure, createMcpAccessFailureMonitor, needsPersonalRefreshScope, type McpAccessFailure } from "./access-health.js";
 import { beginMuseCodeExchange, decideMuseCodeExchange, observeMuseCodeBinding, publishMuseCodeActivities, recordMuseCodeRejection, recordMuseCodeSuccess, type MuseCodeExchangeCheck, type MuseCodeExchangeObservation } from "./muse-oauth-diagnostics.js";
 
 const minute = 60_000;
@@ -31,6 +32,8 @@ export const hashMcpSecret = (value: string) => createHash("sha256").update(valu
 const secret = (prefix: string) => prefix + randomBytes(32).toString("base64url");
 
 export class McpOAuthError extends Error {
+  /** Sanitized rejection cause for logs and alerts (#192); never sent to the client. */
+  diagnostic?: McpAccessFailure;
   constructor(readonly code: string, message: string, readonly status = 400) { super(message); }
 }
 export class PublicMcpDisabledError extends McpOAuthError {
@@ -436,9 +439,22 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         .from(mcpOauthTokens).innerJoin(mcpOauthGrants, eq(mcpOauthTokens.grantId, mcpOauthGrants.id))
         .where(and(eq(mcpOauthTokens.tokenHash, hashMcpSecret(token)), eq(mcpOauthTokens.kind, "access"),
           gt(mcpOauthTokens.expiresAt, new Date()), isNull(mcpOauthGrants.revokedAt)));
-      if (!row) throw new McpOAuthError("invalid_token", "Connect Paperclip again.", 401);
+      if (!row) {
+        const rejected = new McpOAuthError("invalid_token", "Connect Paperclip again.", 401);
+        // Best effort: a failing classification must not change the 401 outcome.
+        rejected.diagnostic = await classifyMcpAccessFailure(db, hashMcpSecret(token), config.resource).catch(() => undefined);
+        throw rejected;
+      }
       try { return { ...await principalForGrant(row.grant), accessTokenId: row.token.id }; }
-      catch (error) { if (museAgentConnection && !(error instanceof McpOAuthError) && !(error instanceof HttpError && [401,403,404,410].includes(error.status))) throw error; throw new McpOAuthError("invalid_token", "Paperclip access is no longer available.", 401); }
+      catch (error) {
+        // Internal failures (database, network) are not authorization decisions.
+        // Personal connections surface them as server errors so clients retry
+        // instead of discarding a valid token (#192). Dot keeps its contract.
+        if ((museAgentConnection || !agentConnection) && !(error instanceof McpOAuthError) && !(error instanceof HttpError && [401,403,404,410].includes(error.status))) throw error;
+        const rejected = new McpOAuthError("invalid_token", "Paperclip access is no longer available.", 401);
+        rejected.diagnostic = { cause: "principal_unavailable", grant: { id: row.grant.id, companyId: row.grant.companyId, userId: row.grant.userId, scopes: row.grant.scopes } };
+        throw rejected;
+      }
   }
 
   const authenticateAccess=(token:string)=>authenticateToken(token);
@@ -453,8 +469,12 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     if(grant)await logActivity(db,{companyId:grant.companyId,actorType:"user",actorId:userId,action:"mcp.connection_revoked",entityType:"mcp_connection",entityId:grant.id,details:{clientId:grant.clientId}});
   }
 
+  const accessFailureMonitor = createMcpAccessFailureMonitor(db);
+
   return {
     config, mode, issuer, isEnabled, assertEnabled,
+    /** Sanitized log plus deduplicated activity alert for repeated rejections (#192). */
+    recordAccessFailure: (failure: McpAccessFailure) => accessFailureMonitor(failure, config.resource),
     async ownsRequest(id: string) {
       const [row] = await db.select({ resource: mcpOauthRequests.resource }).from(mcpOauthRequests).where(eq(mcpOauthRequests.id, id));
       return row?.resource === config.resource;
@@ -472,6 +492,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       if (!scopes.includes(requiredScope) || scopes.some(s => !(scopesSupported as readonly string[]).includes(s))) throw new McpOAuthError("invalid_scope", "Unsupported Paperclip scope.");
       const client = await resolveClient(p.data.client_id, source);
       if (!client?.grantTypes.includes(DEVICE_GRANT)) throw new McpOAuthError("unauthorized_client", "Register a device authorization client.");
+      if (needsPersonalRefreshScope(scopes, client.grantTypes, !agentConnection)) scopes.push("offline_access");
       const mintAuthority=consumeMcpDeviceMintContext(context,config.resource);
       const deviceCode = secret("pcmcp_device_");
       const alphabet = "BCDFGHJKLMNPQRSTVWXYZ23456789";
@@ -550,6 +571,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       if (!client || !client.grantTypes.includes("authorization_code") || !mcpRedirectMatches(client.redirectUris, p.redirect_uri, client.native)) {
         throw new McpOAuthError("invalid_request", "Unknown client or redirect URI.");
       }
+      if (needsPersonalRefreshScope(scopes, client.grantTypes, !agentConnection)) scopes.push("offline_access");
       const id = secret("pcmcp_request_");
       if (museAgentConnection) {
         if (!p.pairing_ticket) throw new McpOAuthError("invalid_request", "A one-use Muse pairing ticket is required.");

@@ -483,6 +483,68 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     await expect(oauth.authenticate(next.access_token)).rejects.toThrow();
   });
 
+  it("issues rotating refresh to personal clients without offline_access and survives a restart (#192)", async () => {
+    const f = await fixture();
+    const client = await oauth.register({ client_name: "Assistant without offline_access", redirect_uris: [redirectUri] }, randomUUID());
+    // The 2026-12-13 client asked only for the challenge scopes, never offline_access.
+    const id = (await oauth.authorize({ client_id: client.client_id, redirect_uri: redirectUri, resource: config.resource, scope: "paperclip:read paperclip:write paperclip:configure", response_type: "code", code_challenge: challenge, code_challenge_method: "S256" })).split("/").at(-1)!;
+    expect((await oauth.describeRequest(id, f.actor, null)).offlineAccess).toBe(true);
+    const consent = await oauth.consent(id, f.actor, { decision: "approve", companyIds: [f.company.id], allowWrites: true, allowConfiguration: true });
+    const first = await oauth.token({ grant_type: "authorization_code", client_id: client.client_id, redirect_uri: redirectUri, resource: config.resource, code: new URL(consent.redirectUrl).searchParams.get("code"), code_verifier: verifier });
+    expect(first.refresh_token).toBeTruthy();
+    expect(first.scope.split(" ")).toEqual(expect.arrayContaining(["paperclip:read", "paperclip:write", "paperclip:configure", "offline_access"]));
+    // A new service instance stands in for a restart, deploy or rollback: state is in Postgres only.
+    const restarted = createPublicMcpOAuth(db, config);
+    await db.update(mcpOauthTokens).set({ expiresAt: new Date(0) }).where(eq(mcpOauthTokens.tokenHash, hashMcpSecret(first.access_token)));
+    await expect(restarted.authenticate(first.access_token)).rejects.toMatchObject({ status: 401, diagnostic: { cause: "token_expired" } });
+    const refresh = { grant_type: "refresh_token", client_id: client.client_id, resource: config.resource, refresh_token: first.refresh_token };
+    await expect(restarted.token({ ...refresh, scope: "paperclip:read" })).rejects.toMatchObject({ code: "invalid_scope" });
+    const second = await restarted.token(refresh);
+    expect((await restarted.authenticate(second.access_token)).company.id).toBe(f.company.id);
+    // Replay of the rotated refresh token revokes the grant, and the cause is explicit.
+    await expect(restarted.token(refresh)).rejects.toMatchObject({ code: "invalid_grant" });
+    await expect(restarted.authenticate(second.access_token)).rejects.toMatchObject({ diagnostic: { cause: "grant_revoked" } });
+    await expect(restarted.authenticate("pcmcp_at_never_issued")).rejects.toMatchObject({ status: 401, diagnostic: { cause: "token_unknown" } });
+    // A client that never registered the refresh grant keeps its explicit scopes.
+    const noRefresh = await oauth.register({ client_name: "Code only", redirect_uris: [redirectUri], grant_types: ["authorization_code"] }, randomUUID());
+    const plainId = (await oauth.authorize({ client_id: noRefresh.client_id, redirect_uri: redirectUri, resource: config.resource, scope: "paperclip:read", response_type: "code", code_challenge: challenge, code_challenge_method: "S256" })).split("/").at(-1)!;
+    expect((await oauth.describeRequest(plainId, f.actor, null)).offlineAccess).toBe(false);
+  });
+
+  it("explains expired grants without refresh and alerts once on repeated rejection (#192)", async () => {
+    const f = await fixture();
+    const [grant] = await db.select().from(mcpOauthGrants).innerJoin(mcpOauthTokens, eq(mcpOauthTokens.grantId, mcpOauthGrants.id)).where(eq(mcpOauthTokens.tokenHash, hashMcpSecret(f.tokens.access_token)));
+    await db.update(mcpOauthGrants).set({ scopes: ["paperclip:read"] }).where(eq(mcpOauthGrants.id, grant!.mcp_oauth_grants.id));
+    await db.update(mcpOauthTokens).set({ expiresAt: new Date(0) }).where(eq(mcpOauthTokens.tokenHash, hashMcpSecret(f.tokens.access_token)));
+    const failure = await oauth.authenticate(f.tokens.access_token).catch(error => error as McpOAuthError);
+    expect(failure.diagnostic).toMatchObject({ cause: "token_expired_no_refresh", grant: { id: grant!.mcp_oauth_grants.id, companyId: f.company.id } });
+    expect(JSON.stringify(failure.diagnostic)).not.toContain(f.tokens.access_token);
+    const alerts = () => db.select().from(activityLog).where(and(eq(activityLog.entityId, grant!.mcp_oauth_grants.id), eq(activityLog.action, "mcp.connection_access_failing")));
+    expect(await oauth.recordAccessFailure(failure.diagnostic!)).toBe(false);
+    expect(await oauth.recordAccessFailure(failure.diagnostic!)).toBe(false);
+    expect(await oauth.recordAccessFailure(failure.diagnostic!)).toBe(true);
+    // Deduplicated in the database: a restarted service does not alert again in the window.
+    const restarted = createPublicMcpOAuth(db, config);
+    for (let i = 0; i < 3; i++) await restarted.recordAccessFailure(failure.diagnostic!);
+    const rows = await alerts();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.details).toMatchObject({ cause: "token_expired_no_refresh", nextStep: expect.stringContaining("Reconnect once") });
+  });
+
+  it("answers 503 instead of 401 when token validation fails internally (#192)", async () => {
+    const f = await fixture();
+    const app = express(); app.use(express.json());
+    app.use(publicMcpIngressRoutes(oauth, createPublicMcpExecutor(db, oauth, vi.fn())));
+    const challengeHeader = (await request(app).post("/mcp/paperclip").send({})).headers["www-authenticate"];
+    expect(challengeHeader).toContain("offline_access");
+    const spy = vi.spyOn(oauth, "authenticate").mockRejectedValueOnce(new Error("connection terminated"));
+    try {
+      const response = await request(app).post("/mcp/paperclip").set("Authorization", `Bearer ${f.tokens.access_token}`).send({});
+      expect(response.status).toBe(503);
+      expect(response.body).toEqual({ error: "temporarily_unavailable" });
+    } finally { spy.mockRestore(); }
+  });
+
   it.each([new Date(0), null])("rejects personal refresh tokens with invalid expiry %s", async expiresAt => {
     const f = await fixture();
     const [stored] = await db.select().from(mcpOauthTokens).where(eq(mcpOauthTokens.tokenHash, hashMcpSecret(f.tokens.refresh_token!)));
