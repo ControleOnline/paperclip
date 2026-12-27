@@ -1,16 +1,12 @@
 {
-  "branch": "rc/348-2",
-  "baseMaster": "f760bc5f97eb71fd10e8a9a63f1e11a786436112",
-  "baseNote": "base = payload in production (rc/647, f760bc5f97). Built on frozen rc/311 (c777e2aacc). Governance repo: gates complete -> publish same round. controleonline tip also carries PR #346 (paperclip#203, no Design/UX gate label), intentionally NOT included. rc.2 = rc/348 (ca6bd6bd71, in production) + PR #354.",
+  "branch": "rc/312",
+  "baseMaster": "ac5ab4963e8f89024c638410c7515a117c17ba75",
+  "baseNote": "base = payload in production (rc/348-2, ac5ab4963e, install.json 2026-12-26T23:30Z). Governance repo: gates complete -> publish same round. controleonline tip carries other merges (e.g. PR #346 / paperclip#203) intentionally NOT included.",
   "tasks": [
-    "ControleOnline/paperclip#311",
-    "ControleOnline/agents-brain-community#630",
-    "ControleOnline/paperclip#348"
+    "ControleOnline/paperclip#312"
   ],
   "composition": {
-    "ControleOnline/paperclip#311": "rc/311 c777e2aacc (cherry-pick -x -m1 055341c5d3, PR #321)",
-    "ControleOnline/agents-brain-community#630": "cherry-pick -x -m1 f1a56f8815 (PR #351 merge)",
-    "ControleOnline/paperclip#348": "cherry-pick -x -m1 f155007714 (PR #352 merge, parked Working holds no slot) + cherry-pick -x e9cddf4e29 (PR #353 head, gates complete reach DevOps every pass) + cherry-pick -x 75b2d8fcd512ee5751a72679e22377baf04589d5 (PR #354 head, closed/deleted cards stop holding a Working slot)"
+    "ControleOnline/paperclip#312": "cherry-pick -x -m1 9725422a546f790c727a4defe2d84b603a7511df (PR #322 merge, head fb93eecee1 reviewed by QA/Security)"
   },
   "frozen": true
 }
