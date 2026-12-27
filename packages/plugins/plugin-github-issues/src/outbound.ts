@@ -7,6 +7,9 @@ import type { ConnectorHealth, TaskLink } from "./types.js";
 
 const RESULT_MAX_CHARS = 8000;
 const MILESTONE_STATUSES = new Set(["in_progress", "in_review", "done", "blocked", "cancelled"]);
+const RC_LABEL = /^rc\//i;
+const PRODUCTION_LABEL = "agent:devops:production";
+const HOMOLOGATION_COLUMN = "In Review";
 
 export interface OutboundDeps {
   ctx: Pick<PluginContext, "issues" | "agents" | "activity" | "logger">;
@@ -155,6 +158,18 @@ export class OutboundEngine {
     }
   }
 
+  /** Open issue carrying an rc/* label and no production label: a frozen RC in homologation. */
+  private async inFrozenRc(link: TaskLink): Promise<boolean> {
+    try {
+      const raw = await this.deps.client.getIssue(link.repository, link.number);
+      if (!raw || raw.state !== "open") return false;
+      const labels = (raw.labels ?? []).map((l) => (typeof l === "string" ? l : l.name ?? "")).filter(Boolean);
+      return labels.some((l) => RC_LABEL.test(l)) && !labels.some((l) => normalizeName(l) === normalizeName(PRODUCTION_LABEL));
+    } catch {
+      return false;
+    }
+  }
+
   async projectStatus(link: TaskLink, issue: Issue): Promise<{ transitioned: string | null; commented: boolean }> {
     const result = { transitioned: null as string | null, commented: false };
     if (!this.enabled) return result;
@@ -162,7 +177,7 @@ export class OutboundEngine {
     const wb = this.deps.config.writeBack;
     const effect = `status:${status}:${new Date(issue.updatedAt).toISOString()}`;
     if (link.outboundKeys.includes(`${link.id}:${effect}`)) return result;
-    const mapping = wb.transitions.find((t) => t.paperclipStatus === status);
+    let mapping = wb.transitions.find((t) => t.paperclipStatus === status);
     if (mapping && (mapping.onlyAgents.length > 0 || mapping.excludeAgents.length > 0)) {
       // #280: hand-on is for workers, hand-off to In Review/Done is DevOps.
       const agent = issue.assigneeAgentId
@@ -182,7 +197,13 @@ export class OutboundEngine {
       const labels = new Set((raw?.labels ?? []).map((l) => normalizeName(typeof l === "string" ? l : l.name ?? "")));
       if (!mapping.requireLabels.every((l) => labels.has(l))) return result;
     }
-    const closureBlocked = status === "done" && !wb.allowPaperclipClosure;
+    // paperclip#348: DevOps finishing homologation marks the task done while
+    // the GitHub issue waits in a frozen RC (open, rc/* label, not yet
+    // agent:devops:production). That is In Review (owner homologation), never
+    // Done/closed: projecting Done hid every homologated RC from the owner.
+    const homologation = status === "done" && wb.projectStatus ? await this.inFrozenRc(link) : false;
+    if (homologation && mapping) mapping = { ...mapping, column: HOMOLOGATION_COLUMN };
+    const closureBlocked = status === "done" && !wb.allowPaperclipClosure && !homologation;
     let note: string | null = null;
     if (wb.projectStatus && mapping) {
       if (mapping.addLabels.length > 0) await this.deps.client.addLabels(link.repository, link.number, mapping.addLabels);
@@ -204,7 +225,9 @@ export class OutboundEngine {
         idempotencyKey: `${link.id}:${effect}`, addLabels: mapping.addLabels, removeLabels: mapping.removeLabels, column: result.transitioned,
       });
     }
-    if (status === "done" && wb.projectStatus && wb.allowPaperclipClosure) {
+    if (homologation) {
+      note = "Paperclip marked the work done and the issue is in a frozen RC: it waits in In Review for homologation.";
+    } else if (status === "done" && wb.projectStatus && wb.allowPaperclipClosure) {
       await this.deps.client.closeIssue(link.repository, link.number);
       link.expectedExternalState = "closed";
       result.transitioned ??= "closed";
