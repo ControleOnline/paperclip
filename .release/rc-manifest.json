@@ -1,13 +1,13 @@
 {
-  "branch": "rc/358",
-  "baseMaster": "7d3ea670a993910dfe530b9b46d5f78c976a6dd5",
-  "stackedOn": "rc/319 (7d3ea670a993910dfe530b9b46d5f78c976a6dd5, installed 2026-12-27 09:28 -03)",
-  "baseNote": "Cut on the installed payload SHA so installing this RC keeps everything already in production. Governance repo: gates complete -> publish same round. Other controleonline merges intentionally NOT included.",
+  "branch": "rc/203-rc.2",
+  "baseMaster": "d131390750b069d1938f08929eb9b54796226ba4",
+  "stackedOn": "rc/358 (d131390750b069d1938f08929eb9b54796226ba4, installed 2026-12-27 16:19Z)",
+  "baseNote": "Cut on the installed payload SHA so installing this RC keeps everything already in production. Governance repo: gates complete -> publish same round. Earlier #203 merges (#339 fb8d98b261, #341 0b423ccb9, #340 61e8364b8f) are already ancestors of the base. Other controleonline merges intentionally NOT included. Supersedes stale rc/203 (2026-12-21, PR #316).",
   "tasks": [
-    "ControleOnline/paperclip#358"
+    "ControleOnline/paperclip#203"
   ],
   "composition": {
-    "ControleOnline/paperclip#358 (PR #359)": "cherry-pick -x -m1 594de08853ad0c4416d811029140364131b3b7e4 (host guard refuses long waits inside the run: sleep over 20s, gh run watch, gh pr checks --watch)"
+    "ControleOnline/paperclip#203 (PR #346)": "cherry-pick -x -m1 43b3346115962c901ddc098c1af38f593c75f16d (change grant required to turn on pausesOtherAgents / outsideInstanceRunLimit)"
   },
   "frozen": true
 }
