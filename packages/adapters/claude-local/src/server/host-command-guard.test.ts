@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   HOST_COMMAND_GUARD_REFUSAL_MESSAGE,
+  HOST_WAIT_GUARD_REFUSAL_MESSAGE,
   PAPERCLIP_HOST_COMMAND_GUARD_ENV,
   PAPERCLIP_HOST_GUARD_NEXT_PREFIX_ENV,
   applyHostCommandGuard,
@@ -13,6 +14,7 @@ import {
   installHostCommandGuard,
   isHostCommandGuardEnabled,
   matchesBlockedHostCommand,
+  matchesBlockedWaitCommand,
   prepareLocalHostCommandGuard,
 } from "./host-command-guard.js";
 
@@ -69,6 +71,41 @@ describe("matchesBlockedHostCommand", () => {
 
   it.each(ALLOWED)("allows %j", (command) => {
     expect(matchesBlockedHostCommand(command)).toBe(false);
+  });
+});
+
+const BLOCKED_WAITS = [
+  "sleep 60",
+  "sleep 30s",
+  "sleep 1m",
+  "sleep 0.5h",
+  "unset GH_TOKEN GITHUB_TOKEN; sleep 60; gh pr checks 574 -R o/r",
+  "for i in $(seq 1 18); do s=$(gh run view 1 -R o/r --json status); sleep 30; done",
+  "for i in 1 2 3; do sleep 45; done",
+  "if true; then sleep 90; fi",
+  "gh run watch 52115308645 -R ControleOnline/api-community --exit-status --interval 30",
+  "timeout 900 gh run watch 1",
+  "cd x && gh pr checks 12 -R o/r --watch --interval 20",
+];
+
+const ALLOWED_WAITS = [
+  "sleep 5",
+  "sleep 20",
+  "gh pr merge 1058 -R o/r --merge && sleep 5 && gh api repos/o/r",
+  "gh run view 52115308645 -R o/r --json status,conclusion",
+  "gh pr checks 574 -R o/r",
+  'git commit -m "sleep 60 removed"',
+  "grep -rn watch src",
+  "gh run list -R o/r --limit 3",
+];
+
+describe("matchesBlockedWaitCommand", () => {
+  it.each(BLOCKED_WAITS)("refuses %j", (command) => {
+    expect(matchesBlockedWaitCommand(command)).toBe(true);
+  });
+
+  it.each(ALLOWED_WAITS)("allows %j", (command) => {
+    expect(matchesBlockedWaitCommand(command)).toBe(false);
   });
 });
 
@@ -134,6 +171,13 @@ describe("guard script", () => {
     );
     expect(refused?.code).toBe(126);
     expect(refused?.stderr).toContain(HOST_COMMAND_GUARD_REFUSAL_MESSAGE);
+
+    const refusedWait = await execFileAsync(guard, ["for i in 1 2; do gh run view 1; sleep 30; done"], { env }).then(
+      () => null,
+      (err: { code?: number; stderr?: string }) => err,
+    );
+    expect(refusedWait?.code).toBe(126);
+    expect(refusedWait?.stderr).toContain(HOST_WAIT_GUARD_REFUSAL_MESSAGE);
 
     const allowed = await execFileAsync(guard, ['echo "fix build"'], { env });
     expect(allowed.stdout).toBe("fix build\n");
