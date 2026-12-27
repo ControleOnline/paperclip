@@ -4912,7 +4912,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   entityId: issue.id,
                   details: {
                     code: GITHUB_IDENTITY_UNAVAILABLE_FAILURE,
-                    reason: "The managed GitHub identity is unavailable for this agent; automation wakes are paused until the GitHub connection or grant changes, the task changes, or the backoff expires.",
+                    message: "The managed GitHub identity is unavailable for this agent; automation wakes are paused until the GitHub connection or grant changes, the task changes, or the backoff expires.",
                     ...heartbeatSkip,
                   },
                 });
