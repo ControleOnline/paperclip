@@ -1,13 +1,13 @@
 {
-  "branch": "rc/203-rc.2",
-  "baseMaster": "d131390750b069d1938f08929eb9b54796226ba4",
-  "stackedOn": "rc/358 (d131390750b069d1938f08929eb9b54796226ba4, installed 2026-12-27 16:19Z)",
-  "baseNote": "Cut on the installed payload SHA so installing this RC keeps everything already in production. Governance repo: gates complete -> publish same round. Earlier #203 merges (#339 fb8d98b261, #341 0b423ccb9, #340 61e8364b8f) are already ancestors of the base. Other controleonline merges intentionally NOT included. Supersedes stale rc/203 (2026-12-21, PR #316).",
+  "branch": "rc/348-4",
+  "baseMaster": "733c1c297f64177c8c0692db61a90599c73e3abe",
+  "stackedOn": "rc/203-rc.2 (733c1c297f64177c8c0692db61a90599c73e3abe, installed 2026-12-27 17:56 -03)",
+  "baseNote": "Cut on the installed payload SHA so installing this RC keeps everything already in production. Governance repo: gates complete -> publish same round. Other controleonline merges intentionally NOT included.",
   "tasks": [
-    "ControleOnline/paperclip#203"
+    "ControleOnline/paperclip#348"
   ],
   "composition": {
-    "ControleOnline/paperclip#203 (PR #346)": "cherry-pick -x -m1 43b3346115962c901ddc098c1af38f593c75f16d (change grant required to turn on pausesOtherAgents / outsideInstanceRunLimit)"
+    "ControleOnline/paperclip#348 (PR #361)": "cherry-pick -x -m1 14a8c88be482b50dee94fe47edbfeb39fbcf8fb9 (finished task left with no stage label in an open column returns to todo; heal tasks already stranded in Working, once per task)"
   },
   "frozen": true
 }
