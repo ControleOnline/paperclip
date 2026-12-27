@@ -516,7 +516,7 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     const [grant] = await db.select().from(mcpOauthGrants).innerJoin(mcpOauthTokens, eq(mcpOauthTokens.grantId, mcpOauthGrants.id)).where(eq(mcpOauthTokens.tokenHash, hashMcpSecret(f.tokens.access_token)));
     await db.update(mcpOauthGrants).set({ scopes: ["paperclip:read"] }).where(eq(mcpOauthGrants.id, grant!.mcp_oauth_grants.id));
     await db.update(mcpOauthTokens).set({ expiresAt: new Date(0) }).where(eq(mcpOauthTokens.tokenHash, hashMcpSecret(f.tokens.access_token)));
-    const failure = await oauth.authenticate(f.tokens.access_token).catch(error => error as McpOAuthError);
+    const failure = await oauth.authenticate(f.tokens.access_token).then(() => { throw new Error("expected rejection"); }, (error: unknown) => error as McpOAuthError);
     expect(failure.diagnostic).toMatchObject({ cause: "token_expired_no_refresh", grant: { id: grant!.mcp_oauth_grants.id, companyId: f.company.id } });
     expect(JSON.stringify(failure.diagnostic)).not.toContain(f.tokens.access_token);
     const alerts = () => db.select().from(activityLog).where(and(eq(activityLog.entityId, grant!.mcp_oauth_grants.id), eq(activityLog.action, "mcp.connection_access_failing")));
