@@ -1,17 +1,13 @@
 {
-  "branch": "rc/312-305-313",
-  "baseMaster": "ac5ab4963e8f89024c638410c7515a117c17ba75",
-  "stackedOn": "rc/312-305 fea479667ca0 (built, payload pending, not installed at freeze time)",
-  "baseNote": "base = payload in production (rc/348-2, ac5ab4963e, install.json 2026-12-26T23:30Z), stacked on rc/312-305 so either install order keeps #312/#305. Never install rc/312 or rc/312-305 after rc/312-305-313 (it would drop #313). Governance repo: gates complete -> publish same round. Other controleonline merges intentionally NOT included.",
+  "branch": "rc/348-3",
+  "baseMaster": "f0a5ca57e2c167ea46d2b266f27b53f5fece4580",
+  "baseNote": "base = payload in production (rc/312-305-313, f0a5ca57e2c1, installed 2026-12-26T23:12 BRT). Keeps #312/#305/#313 and rc/348-2 (#351/#352/#353/#354). Governance repo: gates complete -> publish same round. Other controleonline merges intentionally NOT included.",
   "tasks": [
-    "ControleOnline/paperclip#312",
-    "ControleOnline/paperclip#305",
-    "ControleOnline/paperclip#313"
+    "ControleOnline/paperclip#348"
   ],
   "composition": {
-    "ControleOnline/paperclip#312": "inherited from rc/312-305: cherry-pick -x -m1 9725422a546f (PR #322 merge)",
-    "ControleOnline/paperclip#305": "inherited from rc/312-305: cherry-pick -x -m1 7ca3af7f1665 (PR #324 merge)",
-    "ControleOnline/paperclip#313": "cherry-pick -x -m1 71ac1c98e4ac389c3645da4739c17669c53d10df (PR #323 merge, head 6d722f0d04 reviewed by QA/Security/Design-UX; patch-id identical)"
+    "ControleOnline/paperclip#348 (PR #356)": "cherry-pick -x -m1 abe4ed70ea (done in a frozen RC projects to In Review, not Done)",
+    "ControleOnline/paperclip#348 (PR #355)": "cherry-pick -x -m1 901748b7bc (in_progress task parked on a monitor is not an orphan)"
   },
   "frozen": true
 }
