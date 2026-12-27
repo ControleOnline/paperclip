@@ -45,6 +45,7 @@ Authentication (`authMode`):
 | `repositories` | `["paperclip", "app-community"]` (empty = every repository of the owner) |
 | `labels` | `["paperclip"]` |
 | `project` | `{ "number": 3, "columns": ["Ready"], "autoAddLabelled": true }` — with `autoAddLabelled`, an open issue outside the project that carries a routing label (label rule or `agent:` label) is added to the project in the first open status and imported in the same sync; issues already in the project are never moved by this, and unlabelled issues are not added |
+| `backlogPromotion` | `{ "enabled": true, "firstRepositories": ["acme/governance"] }` — when every watched column (`watchStatuses`, default Ready and Working; In Review does not count) is empty and no agent is running, one package moves from `fromStatus` (Backlog) to `toStatus` (Ready), with a comment on each card. A package is a GitHub sub-issue tree (parent + all sub-issues, any size); picking a sub-issue brings its parent and siblings. Only members whose card is in `fromStatus` move: members outside the board, in another column or closed stay where they are (the rule never adds cards to the board). `firstRepositories` rank first, then `admission.priority`, then the oldest issue. With a governance board, the columns come from the `backlog`, `queue`, `in_progress` and `review` semantics and the board's `backlogPromotion` block |
 | `openStatuses` (Status that open a task) | `Ready`. Project columns (or `open`: an open issue outside any column) that create or activate the task: delivery agent, todo, woken. Only these create tasks. Empty: the legacy `stateMapping` (migrated on load: its `active` entries), else `open` and the candidate columns |
 | `reopenStatuses` (Status that reopen a task) | `Deploy`. Columns that reopen a task already done or in review. Any other column changes nothing; a closed issue is terminal |
 | `routing.deliveryAgent` | agent picked in the settings panel (name, URL key, or ID also work) that receives tasks no rule routes; empty: legacy `routing.defaultAgentId`, else the agent named `Developer` |
@@ -106,6 +107,31 @@ or a task's status differs between Paperclip and GitHub (`watchdog`, section
 Each kind keeps one alert task assigned to `alertUserId`, so it shows in that board
 member's inbox. It is reopened while the condition lasts and marked done when it
 clears. Without `alertUserId` the alerts stay in the connector health warnings.
+
+## Packages of sibling issues
+
+A package is a native GitHub sub-issue tree: a parent issue and its children
+(ControleOnline paperclip#311). Issues created one by one, per repository, enter
+loose, as packages of one. When a loose issue (no parent, not a parent) enters an
+open column, to be imported or promoted, the connector looks for its evident
+siblings among the open issues of the sync (`packages`, section "What to import"):
+
+| Kind | Rule | What happens |
+| --- | --- | --- |
+| `title` | the same normalized title (case, accents, punctuation) in different repositories | grouped |
+| `series` | the same `[x n/N]` marker in one repository | grouped |
+| `batch` | `batchMinSize` (3) or more issues one author opened within `batchWindowMinutes` (5) | alert only: one author opens unrelated issues in a row all the time |
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `grouping` | `create` | `create`: create the parent (in `parentRepository`, else the repository of the oldest sibling) and attach the siblings as sub-issues, then import them; recorded in the activity log. `alert`: the loose siblings wait, not imported, and the Manager gets an alert. `off`: nothing. Without outbound sync, `create` acts as `alert` |
+| `maxParentsPerPass` | 5 | parents created per sync; the rest wait for the next one |
+| `alertAgentId` | empty | the agent (the Manager) that receives the alerts; empty = connector health warnings only |
+| `executeAsOne` | `false` | the parent's task lists every open child and carries the package to one agent in one pass; the children get no task of their own. It changes how many tasks admission counts, so it stays off until the owner orders otherwise |
+
+The loose-siblings alert is one task, updated while siblings wait and done when
+none do. A batch alert is one task per batch, closed by the Manager. Queue,
+admission and parallelism rules do not change.
 
 ## Known limits
 

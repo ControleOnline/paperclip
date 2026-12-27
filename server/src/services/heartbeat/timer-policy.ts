@@ -41,6 +41,14 @@ export function outsideInstanceRunLimitSql(): SQL<boolean> {
   return sql<boolean>`coalesce((${agents.runtimeConfig}->'heartbeat'->'outsideInstanceRunLimit') = 'true'::jsonb, false)`;
 }
 
+/**
+ * True when the agent holds every other agent of its company while it runs
+ * (`runtimeConfig.heartbeat.pausesOtherAgents`), read in SQL.
+ */
+export function pausesOtherAgentsSql(): SQL<boolean> {
+  return sql<boolean>`coalesce((${agents.runtimeConfig}->'heartbeat'->'pausesOtherAgents') = 'true'::jsonb, false)`;
+}
+
 export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSelect): boolean {
   const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
   if (!record(agent.runtimeConfig)) return false;
@@ -48,7 +56,7 @@ export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSele
   if (heartbeat === undefined) return true;
   if (!record(heartbeat)) return false;
   for (const key of ["enabled", "wakeOnDemand", "wakeOnAssignment", "wakeOnOnDemand", "wakeOnAutomation",
-    "skipTimerWhenNoActionableWork", "requireActionableTimerWork", "issueOnlyTimer", "outsideInstanceRunLimit"]) {
+    "skipTimerWhenNoActionableWork", "requireActionableTimerWork", "issueOnlyTimer", "outsideInstanceRunLimit", "pausesOtherAgents"]) {
     if (heartbeat[key] !== undefined && typeof heartbeat[key] !== "boolean") return false;
   }
   for (const key of ["intervalSec", "maxConcurrentRuns", "maxActiveIssues", "maxDailyRuns", "dailyRunLimit", "dailyRunCap", "maxRunsPerDay",

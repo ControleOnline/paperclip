@@ -1,7 +1,7 @@
 import { createSign } from "node:crypto";
 import type { PluginContext } from "@paperclipai/plugin-sdk";
 import type { GitHubConnectorConfig } from "./config.js";
-import { GitHubClient, GitHubError, type FetchLike } from "./github-client.js";
+import { GitHubClient, GitHubError, type FetchLike, type TokenSource } from "./github-client.js";
 
 type Ctx = Pick<PluginContext, "secrets" | "connections">;
 
@@ -97,6 +97,17 @@ export interface InstallationToken {
   login: string | null;
 }
 
+function installationCacheKey(companyId: string, config: GitHubConnectorConfig): string {
+  const base = config.apiBaseUrl.replace(/\/+$/, "");
+  return `${companyId}:${base}:${config.app.appId}:${config.app.installationId ?? config.owner}`;
+}
+
+/** Drops the cached installation token only if it is still the rejected one. */
+export function invalidateInstallationToken(companyId: string, config: GitHubConnectorConfig, rejected: string): void {
+  const key = installationCacheKey(companyId, config);
+  if (installationTokenCache.get(key)?.token === rejected) installationTokenCache.delete(key);
+}
+
 export async function resolveInstallationToken(
   ctx: Pick<PluginContext, "secrets">,
   companyId: string,
@@ -108,7 +119,7 @@ export async function resolveInstallationToken(
   if (!appId) throw new GitHubError("config_invalid", "appId is not configured");
   if (!privateKey) throw new GitHubError("config_invalid", "appPrivateKey is not configured");
   const base = config.apiBaseUrl.replace(/\/+$/, "");
-  const key = `${companyId}:${base}:${appId}:${installationId ?? config.owner}`;
+  const key = installationCacheKey(companyId, config);
   const hit = installationTokenCache.get(key);
   if (hit && hit.expiresAt - INSTALLATION_REFRESH_MARGIN_MS > now()) return { token: hit.token, login: hit.login };
 
@@ -164,8 +175,15 @@ export async function resolveToken(ctx: Ctx, companyId: string, config: GitHubCo
 
 export async function createGitHubClient(ctx: Ctx, companyId: string, config: GitHubConnectorConfig, fetchImpl: FetchLike): Promise<GitHubClient> {
   if (config.authMode === "app") {
-    const { token, login } = await resolveInstallationToken(ctx, companyId, config, fetchImpl);
-    const client = new GitHubClient(config.apiBaseUrl, token, fetchImpl);
+    const { login } = await resolveInstallationToken(ctx, companyId, config, fetchImpl);
+    // #589: a sync can outlive the token it started with; the client asks for
+    // the token on every request (renewed 5 minutes before expiry) and drops
+    // it after a 401.
+    const tokens: TokenSource = {
+      get: async () => (await resolveInstallationToken(ctx, companyId, config, fetchImpl)).token,
+      invalidate: (rejected) => invalidateInstallationToken(companyId, config, rejected),
+    };
+    const client = new GitHubClient(config.apiBaseUrl, tokens, fetchImpl);
     client.serviceLogin = login;
     return client;
   }

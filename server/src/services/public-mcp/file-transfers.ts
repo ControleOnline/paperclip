@@ -134,8 +134,9 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
     if (typeof raw !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(raw)) throw unavailable();
     const [row] = await db.select().from(mcpFileTickets).where(and(eq(mcpFileTickets.tokenHash, hashMcpSecret(raw)), gt(mcpFileTickets.expiresAt, new Date())));
     if (!row || (upload ? !row.uploadId : !row.attachmentId)) throw unavailable();
-    // A ticket is bound to the company it was minted for; multi-company grants
-    // re-prove live membership in that company before the bytes move.
+    // A ticket is bound to the company it was minted for. Before the bytes move the
+    // grant must still list that company (not removed since) and the person must
+    // still be an active member of it (#167).
     const principal = await oauth.scopePrincipal(await oauth.authorizeGrant(row.grantId), row.companyId).catch(() => { throw unavailable(); });
     if (row.companyId !== principal.grant.companyId) throw unavailable();
     if (upload && principal.grant.purpose !== "agent") requireWrite(principal);

@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { enableReattachPhase, joinReattachPhase, resetReattachPhaseForTests, settleReattachRun } from "../services/heartbeat/run-admission.js";
 import {
   activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, companies, createDb, heartbeatRuns, issueApprovals,
-  issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
+  issueComments, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -421,6 +421,97 @@ describePostgres("assigned-work invariant sweep", () => {
     const suspects = await sweep.listSuspects({ companyId: f.companyId }, null, 100);
     expect(suspects.map(row => row.id)).not.toEqual(expect.arrayContaining([approvalTask]));
     for (const id of [approvalTask, questionTask, dependent, declared]) expect(suspects.map(row => row.id)).not.toContain(id);
+  }, 60_000);
+
+  it("a task whose latest run succeeded and saw no change is left waiting; a change by someone else continues it (#275)", async () => {
+    const f = await seedCompany();
+    const succeeded = { status: "succeeded", errorCode: null, livenessState: "completed",
+      startedAt: new Date(Date.now() - 2 * HOUR), finishedAt: new Date(Date.now() - 2 * HOUR + 30_000) };
+    const quiet = await f.issue({ status: "todo" });
+    const run = await f.run(quiet, succeeded);
+    const own = await f.issue({ status: "todo" });
+    const ownRun = await f.run(own, succeeded);
+    // The agent's own comment and the system's own fall-back activity are not changes.
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: own, authorAgentId: f.agentId,
+      createdByRunId: ownRun.id, body: "I took no action." } as never);
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "system", actorId: "system", action: "issue.updated",
+      entityType: "issue", entityId: own, details: {} });
+    // A plugin's outbound projection of the task is not a change either (agents-brain-community#590).
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "plugin", actorId: "github-issues",
+      action: "Projected Paperclip status todo to ControleOnline/example#1", entityType: "issue", entityId: own, details: {} });
+    // An inbound plugin change (issue.* action) still continues the task.
+    const synced = await f.issue({ status: "todo" });
+    await f.run(synced, succeeded);
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "plugin", actorId: "github-issues",
+      action: "issue.updated", entityType: "issue", entityId: synced, details: { labels: ["agent:qa"] } });
+    const touched = await f.issue({ status: "todo" });
+    await f.run(touched, succeeded);
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: touched, authorUserId: "local-board", body: "Please look again." } as never);
+    const edited = await f.issue({ status: "todo" });
+    await f.run(edited, succeeded);
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: "local-board", action: "issue.updated",
+      entityType: "issue", entityId: edited, details: { description: "changed" } });
+
+    const queue = wakeQueue();
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup });
+    expect(run.status).toBe("succeeded");
+    for (const id of [quiet, own]) {
+      expect(await sweep.checkIssue({ companyId: f.companyId, issueId: id }))
+        .toMatchObject({ outcome: "waiting_no_change", retryAt: null, verdict: { kind: "violation", reason: "no_pending_path" } });
+    }
+    expect(queue.calls).toHaveLength(0);
+    for (const id of [touched, edited, synced]) {
+      expect(await sweep.checkIssue({ companyId: f.companyId, issueId: id })).toMatchObject({ outcome: "repaired" });
+    }
+    expect(queue.calls.map(call => call.issueId).sort()).toEqual([touched, edited, synced].sort());
+    // A failed run is never waited on, whatever else is quiet.
+    const crashed = await f.issue({ status: "todo" });
+    await f.run(crashed, { status: "failed", errorCode: "adapter_failed" });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: crashed })).toMatchObject({ outcome: "repaired" });
+  }, 60_000);
+
+  it("the routing writes that created a run are not a change after it, even when its started_at is older than its row (abc#630)", async () => {
+    const f = await seedCompany();
+    // Shape seen on CON-1556: run started_at 20:31:24, created_at 20:31:31; the plugin's label routing
+    // (assignee patch, status, routing note, wake request for this run) landed between the two.
+    const startedAt = new Date(Date.now() - HOUR);
+    const createdAt = new Date(startedAt.getTime() + 7_000);
+    const shape = { status: "succeeded", errorCode: null, livenessState: "completed", startedAt, createdAt,
+      finishedAt: new Date(startedAt.getTime() + 84_000) };
+    const plugin = { actorType: "plugin", actorId: "github-issues", entityType: "issue" } as const;
+    const routed = await f.issue({ status: "todo" });
+    const routedRun = await f.run(routed, shape);
+    await db.insert(activityLog).values([
+      { companyId: f.companyId, ...plugin, action: "issue.updated", entityId: routed, details: { patch: { assigneeAgentId: f.agentId } },
+        createdAt: new Date(startedAt.getTime() + 6_200) },
+      { companyId: f.companyId, ...plugin, action: "issue.updated", entityId: routed, details: { patch: { status: "todo" } },
+        createdAt: new Date(startedAt.getTime() + 6_400) },
+      // The wake request for this very run is logged just after its row exists.
+      { companyId: f.companyId, ...plugin, action: "issue.assignment_wakeup_requested", entityId: routed,
+        details: { runId: routedRun.id, reason: "github_label_routed" }, createdAt: new Date(createdAt.getTime() + 800) },
+    ]);
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: routed,
+      body: "GitHub labels route this issue to QA.", createdAt: new Date(startedAt.getTime() + 6_300) } as never);
+    // The same shape with a real change after the run's row still continues the task.
+    const later = await f.issue({ status: "todo" });
+    await f.run(later, shape);
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: later, authorUserId: "local-board",
+      body: "One more thing.", createdAt: new Date(createdAt.getTime() + 30_000) } as never);
+    // A wake request for some other run is not this run's own wake.
+    const other = await f.issue({ status: "todo" });
+    await f.run(other, shape);
+    await db.insert(activityLog).values({ companyId: f.companyId, ...plugin, action: "issue.assignment_wakeup_requested",
+      entityId: other, details: { runId: "00000000-0000-4000-8000-000000000000" }, createdAt: new Date(createdAt.getTime() + 30_000) });
+
+    const queue = wakeQueue();
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: routed }))
+      .toMatchObject({ outcome: "waiting_no_change", retryAt: null, verdict: { kind: "violation", reason: "no_pending_path" } });
+    expect(queue.calls).toHaveLength(0);
+    for (const id of [later, other]) {
+      expect(await sweep.checkIssue({ companyId: f.companyId, issueId: id })).toMatchObject({ outcome: "repaired" });
+    }
+    expect(queue.calls.map(call => call.issueId).sort()).toEqual([later, other].sort());
   }, 60_000);
 
   it("a refused or later-declined continuation stays a violation, says so, and is tried again under the cap", async () => {
