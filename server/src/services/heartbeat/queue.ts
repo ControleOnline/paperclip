@@ -169,6 +169,13 @@ import {
   isThrottleCandidateIssueRewake,
   NATIVE_STATUS_COMMITTER_ACTOR_ID,
 } from "../issue-rewake-throttle.js";
+import {
+  GITHUB_IDENTITY_UNAVAILABLE_ACTIVITY_ACTION,
+  GITHUB_IDENTITY_UNAVAILABLE_FAILURE,
+  GITHUB_IDENTITY_WAKE_BACKOFF_REASON,
+  isGitHubIdentityBackoffCandidate,
+} from "../github-identity-wake-backoff.js";
+import { readGitHubIdentityWakeBackoff } from "../github-identity-wake-backoff-state.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
@@ -4846,6 +4853,72 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             // admission.kind === "proceed": no active run absorbed this wake,
             // so fall through to the ordinary queue path below.
+          }
+
+          // ControleOnline fork (#326): while this agent's latest runs on the
+          // issue failed with github_identity_unavailable, an automation wake
+          // is a guaranteed no-op. Hold it until issue input, a GitHub grant or
+          // connection change, or the exponential window lets it through.
+          // Human comment/mention and blocker-resolution wakes are exempt.
+          if (
+            !caseRequest &&
+            isGitHubIdentityBackoffCandidate({
+              source,
+              reason,
+              wakeCommentId: wakeCommentId ?? null,
+              requestedByActorType: opts.requestedByActorType ?? null,
+              forceFreshSession: enrichedContextSnapshot.forceFreshSession === true,
+              hasExplicitResume: Boolean(explicitResumeSession),
+            })
+          ) {
+            const backoffNow = new Date();
+            const backoff = await readGitHubIdentityWakeBackoff(tx as unknown as Db, {
+              companyId: agent.companyId, agentId, issueId: issue.id, now: backoffNow,
+            });
+            if (backoff.decision.blocked) {
+              const heartbeatSkip = {
+                reason: GITHUB_IDENTITY_WAKE_BACKOFF_REASON,
+                failure: GITHUB_IDENTITY_UNAVAILABLE_FAILURE,
+                requestedReason: reason,
+                failedStreak: backoff.decision.failedStreak,
+                backoffMs: backoff.decision.backoffMs,
+                lastRunFinishedAt: backoff.decision.lastRunFinishedAt.toISOString(),
+                nextAllowedAt: backoff.decision.nextAllowedAt.toISOString(),
+              };
+              await tx.insert(agentWakeupRequests).values({
+                ...durableReceiptFields,
+                companyId: agent.companyId,
+                agentId,
+                source,
+                triggerDetail,
+                reason: GITHUB_IDENTITY_WAKE_BACKOFF_REASON,
+                payload: { ...(payload ?? {}), issueId, heartbeatSkip },
+                status: "skipped",
+                requestedByActorType: opts.requestedByActorType ?? null,
+                requestedByActorId: opts.requestedByActorId ?? null,
+                idempotencyKey: opts.idempotencyKey ?? null,
+                finishedAt: backoffNow,
+              });
+              // Surface the outage once per failed streak, not on every skipped wake.
+              if (!backoff.alreadySurfaced) {
+                await logActivity(tx as unknown as Db, {
+                  companyId: issue.companyId,
+                  actorType: "system",
+                  actorId: "system",
+                  agentId,
+                  runId: null,
+                  action: GITHUB_IDENTITY_UNAVAILABLE_ACTIVITY_ACTION,
+                  entityType: "issue",
+                  entityId: issue.id,
+                  details: {
+                    code: GITHUB_IDENTITY_UNAVAILABLE_FAILURE,
+                    reason: "The managed GitHub identity is unavailable for this agent; automation wakes are paused until the GitHub connection or grant changes, the task changes, or the backoff expires.",
+                    ...heartbeatSkip,
+                  },
+                });
+              }
+              return { kind: "skipped" as const };
+            }
           }
 
           // PAP-13775: no live run holds the lock, so this wake would start a
