@@ -177,7 +177,7 @@ export class OutboundEngine {
     const wb = this.deps.config.writeBack;
     const effect = `status:${status}:${new Date(issue.updatedAt).toISOString()}`;
     if (link.outboundKeys.includes(`${link.id}:${effect}`)) return result;
-    const mapping = wb.transitions.find((t) => t.paperclipStatus === status);
+    let mapping = wb.transitions.find((t) => t.paperclipStatus === status);
     if (mapping && (mapping.onlyAgents.length > 0 || mapping.excludeAgents.length > 0)) {
       // #280: hand-on is for workers, hand-off to In Review/Done is DevOps.
       const agent = issue.assigneeAgentId
@@ -197,7 +197,13 @@ export class OutboundEngine {
       const labels = new Set((raw?.labels ?? []).map((l) => normalizeName(typeof l === "string" ? l : l.name ?? "")));
       if (!mapping.requireLabels.every((l) => labels.has(l))) return result;
     }
-    const closureBlocked = status === "done" && !wb.allowPaperclipClosure;
+    // paperclip#348: DevOps finishing homologation marks the task done while
+    // the GitHub issue waits in a frozen RC (open, rc/* label, not yet
+    // agent:devops:production). That is In Review (owner homologation), never
+    // Done/closed: projecting Done hid every homologated RC from the owner.
+    const homologation = status === "done" && wb.projectStatus ? await this.inFrozenRc(link) : false;
+    if (homologation && mapping) mapping = { ...mapping, column: HOMOLOGATION_COLUMN };
+    const closureBlocked = status === "done" && !wb.allowPaperclipClosure && !homologation;
     let note: string | null = null;
     if (wb.projectStatus && mapping) {
       if (mapping.addLabels.length > 0) await this.deps.client.addLabels(link.repository, link.number, mapping.addLabels);
