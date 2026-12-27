@@ -1,5 +1,5 @@
 import type { Db } from "@paperclipai/db";
-import { agents, heartbeatRuns } from "@paperclipai/db";
+import { agentConfigRevisions, agents, heartbeatRuns } from "@paperclipai/db";
 import { modelFallbackPolicySchema, type ModelFallbackOption, type ModelFallbackPolicy } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
@@ -7,7 +7,7 @@ import { agentService } from "./agents.js";
 import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
 import { parseProviderQuotaClockReset } from "./provider-quota-reset.js";
 import { parseProviderRetryDelayMs } from "./provider-limit-failure.js";
-import { and, eq, gt, ne, sql } from "drizzle-orm";
+import { and, eq, gt, ne, notExists, sql } from "drizzle-orm";
 
 type Agent = typeof agents.$inferSelect;
 
@@ -261,6 +261,15 @@ export async function restorePrimaryModelIfDue(db: Db, agent: Agent, now = new D
  * switched, the primary allowance is back before the reported reset. A run
  * that started before the switch does not count: it may have been admitted
  * before the limit was hit.
+ *
+ * A run row does not record the adapter/model it ran on, so the peer's current
+ * configuration only describes runs that started after its last adapter
+ * change. A run older than the peer's latest `adapterType`/`adapterConfig`
+ * revision (e.g. made on its own fallback before it was restored by time or by
+ * `modelFallbackExhausted`) is not proof and is ignored.
+ *
+ * Assumption: agents with the same `adapterType` in a company share one
+ * provider account (credential binding is not compared).
  */
 export async function primaryAllowanceRestored(db: Db, agent: Agent, state: ModelFallbackState): Promise<boolean> {
   const switchedAt = new Date(state.switchedAt);
@@ -278,6 +287,14 @@ export async function primaryAllowanceRestored(db: Db, agent: Agent, state: Mode
       eq(agents.companyId, agent.companyId),
       eq(agents.adapterType, state.primary.adapterType),
       sql`${agents.runtimeConfig} -> 'modelFallbackState' is null`,
+      notExists(db
+        .select({ id: agentConfigRevisions.id })
+        .from(agentConfigRevisions)
+        .where(and(
+          eq(agentConfigRevisions.agentId, heartbeatRuns.agentId),
+          gt(agentConfigRevisions.createdAt, heartbeatRuns.startedAt),
+          sql`jsonb_exists_any(${agentConfigRevisions.changedKeys}, array['adapterType', 'adapterConfig'])`,
+        ))),
     ))
     .limit(1);
   return Boolean(later);
