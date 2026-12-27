@@ -23,11 +23,23 @@ export const PAPERCLIP_HOST_COMMAND_GUARD_ENV = "PAPERCLIP_HOST_COMMAND_GUARD";
 export const PAPERCLIP_HOST_GUARD_NEXT_PREFIX_ENV = "PAPERCLIP_HOST_GUARD_NEXT_PREFIX";
 
 export const HOST_COMMAND_GUARD_ACTIVE_LOG =
-  "[paperclip] Host command guard active: build, typecheck, lint, test and install commands are refused; validation runs in CI.\n";
+  "[paperclip] Host command guard active: build, typecheck, lint, test and install commands are refused; validation runs in CI. " +
+  "Long waits (sleep over 20s, gh run watch, gh pr checks --watch) are refused; schedule the issue monitor instead.\n";
 
 export const HOST_COMMAND_GUARD_REFUSAL_MESSAGE =
   "[paperclip] Command refused on the orchestrator host: dependency installs, builds, typecheck, lint and test suites run in CI. " +
   "Push the branch and read the CI result instead.";
+
+/**
+ * Waiting inside a run (sleep, `gh run watch`, polling loops on CI, deploys or
+ * registries) holds the host execution slot for minutes and ends in adapter
+ * timeouts. The wait belongs to a persisted issue monitor: the run dispatches,
+ * schedules the monitor and exits; Paperclip wakes the assignee later.
+ */
+export const HOST_WAIT_GUARD_REFUSAL_MESSAGE =
+  "[paperclip] Long wait refused inside the run: do not sleep over 20s, watch or poll CI, deploys or registries. " +
+  "Dispatch, schedule the issue monitor (PATCH /api/issues/{id} with executionPolicy.monitor.nextCheckAt a few minutes ahead), " +
+  "end the run, and check once when woken with issue_monitor_due.";
 
 // The blocked-command pattern is a POSIX ERE (for `grep -E` in the guard
 // script) that also compiles unchanged as a JavaScript RegExp (with the `m`
@@ -81,6 +93,28 @@ export function matchesBlockedHostCommand(command: string): boolean {
   return BLOCKED_HOST_COMMAND_REGEX.test(command);
 }
 
+// Long waits. Same portability rules as above. A loop body (`do sleep 30`,
+// `then sleep 30`) also counts as a command boundary. Refused: `sleep` over
+// 20 seconds (or with an m/h/d unit), `gh run watch`, `gh pr checks --watch`.
+// Short pauses (`sleep 5` after a merge) stay allowed. Known limits: waits
+// behind variables (`$G run watch`) or other runners are not detected.
+const WAIT_START = "(^|[;&|(`]|do |then |else )[ ]*";
+const SLEEP_SECONDS = "0*(2[1-9]|[3-9][0-9]|[1-9][0-9][0-9]+)([.][0-9]+)?s?";
+const SLEEP_UNIT = "[0-9]*[.]?[0-9]+[mhd]";
+const LONG_SLEEP = "sleep[ ]+(" + SLEEP_SECONDS + "|" + SLEEP_UNIT + ")" + END;
+const GH_RUN_WATCH = "gh([ ]+-[^ ;&|]*)*[ ]+run[ ]+watch" + END;
+const GH_CHECKS_WATCH = "gh([ ]+-[^ ;&|]*)*[ ]+pr[ ]+checks[^;&|]*[ ]--watch" + END;
+
+export const HOST_WAIT_GUARD_PATTERN =
+  WAIT_START + PREFIX + PATH_PREFIX + "(" + [LONG_SLEEP, GH_RUN_WATCH, GH_CHECKS_WATCH].join("|") + ")";
+
+const BLOCKED_WAIT_REGEX = new RegExp(HOST_WAIT_GUARD_PATTERN, "m");
+
+/** True when the guard script would refuse this command as a long wait. */
+export function matchesBlockedWaitCommand(command: string): boolean {
+  return BLOCKED_WAIT_REGEX.test(command);
+}
+
 function singleQuoteSafe(value: string, label: string): string {
   if (value.includes("'")) throw new Error(`Host command guard ${label} must not contain a single quote.`);
   return value;
@@ -90,12 +124,19 @@ function singleQuoteSafe(value: string, label: string): string {
 export function buildHostCommandGuardScript(): string {
   const pattern = singleQuoteSafe(HOST_COMMAND_GUARD_PATTERN, "pattern");
   const message = singleQuoteSafe(HOST_COMMAND_GUARD_REFUSAL_MESSAGE, "message");
+  const waitPattern = singleQuoteSafe(HOST_WAIT_GUARD_PATTERN, "wait pattern");
+  const waitMessage = singleQuoteSafe(HOST_WAIT_GUARD_REFUSAL_MESSAGE, "wait message");
   return [
     "#!/bin/sh",
     "# Paperclip host command guard: installs, builds, typecheck, lint and test",
-    "# suites run in CI, not on the orchestrator host.",
+    "# suites run in CI, not on the orchestrator host. Long waits belong to an",
+    "# issue monitor, not to the run.",
     `if printf '%s' "$1" | grep -Eq -- '${pattern}'; then`,
     `  printf '%s\\n' '${message}' >&2`,
+    "  exit 126",
+    "fi",
+    `if printf '%s' "$1" | grep -Eq -- '${waitPattern}'; then`,
+    `  printf '%s\\n' '${waitMessage}' >&2`,
     "  exit 126",
     "fi",
     // Chain to a prefix that was configured before the guard took the slot.
