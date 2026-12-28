@@ -21,6 +21,9 @@ const manifest: PaperclipPluginManifestV1 = {
     "issues.create",
     "issues.update",
     "issues.wakeup",
+    // agents-brain-community#668: release a superseded task as blocker of its follow-up.
+    "issue.relations.read",
+    "issue.relations.write",
     "issue.comments.read",
     "issue.comments.create",
     "plugin.state.read",

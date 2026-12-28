@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createEnv } from "./env.js";
+import { COMPANY, createEnv } from "./env.js";
 import { REPO } from "./fake-github.js";
 
 // agents-brain-community#668 (CON-1505, CON-1246): a person of the
@@ -94,7 +94,7 @@ describe("a follow-up cancels the task it replaces (agents-brain-community#668)"
     return { previous: all.find((i) => i.id === issue.id)!, followUp: all.find((i) => i.id !== issue.id)! };
   }
 
-  it("an in_review task replaced by its follow-up is cancelled, so it can never block it", async () => {
+  it("an in_review task replaced by its follow-up is cancelled", async () => {
     const { previous, followUp } = await reopened("in_review");
     expect(followUp.status).toBe("todo");
     expect(previous.status).toBe("cancelled");
@@ -105,3 +105,65 @@ describe("a follow-up cancels the task it replaces (agents-brain-community#668)"
     expect(previous.status).toBe("done");
   });
 });
+
+// QA rejection on agents-brain-community#668: the server only resolves a
+// dependent once its blocker is done; a cancelled blocker keeps blocking
+// (server/src/services/issues.ts, getDependencyReadiness). CON-1243 was
+// cancelled and CON-1246 still got 409 until the relation was removed by hand.
+describe("a superseded task never blocks its follow-up (agents-brain-community#668)", () => {
+  async function blockedFollowUp(withUnrelatedBlocker: boolean) {
+    const env = await createEnv({ reopenPolicy: "follow_up" });
+    env.fake.addIssue({ number: 1, title: "Task", labels: ["paperclip"] });
+    await env.sync();
+    const first = (await env.issues())[0]!;
+    await env.updateIssue(first.id, { status: "in_review" });
+    await env.sync();
+    env.fake.addComment(1, "requester", "not what I asked for");
+    await env.sync();
+    const all = await env.issues();
+    const previous = all.find((i) => i.id === first.id)!;
+    const followUp = all.find((i) => i.id !== first.id)!;
+    expect(previous.status).toBe("cancelled");
+    const blockers = [previous.id];
+    let unrelatedId: string | null = null;
+    if (withUnrelatedBlocker) {
+      const unrelated = await env.harness.ctx.issues.create({ companyId: COMPANY, title: "Other work", status: "todo" });
+      await env.harness.ctx.issues.update(unrelated.id, { status: "cancelled" }, COMPANY);
+      unrelatedId = unrelated.id;
+      blockers.push(unrelated.id);
+    }
+    // CON-1246: the relation was recorded after the follow-up existed.
+    await env.harness.ctx.issues.relations.addBlockers(followUp.id, blockers, COMPANY);
+    await env.updateIssue(followUp.id, { status: "blocked", executionRunId: null, checkoutRunId: null });
+    await env.sync();
+    env.wake.mockClear();
+    return { env, previous, followUp, unrelatedId };
+  }
+
+  it("a person's answer removes the cancelled predecessor as blocker; the follow-up returns to todo and is woken", async () => {
+    const { env, previous, followUp } = await blockedFollowUp(false);
+    env.fake.addComment(1, "kim", "go ahead", REPO, "OWNER");
+    await env.sync();
+    const relations = await env.harness.ctx.issues.relations.get(followUp.id, COMPANY);
+    expect(relations.blockedBy.map((b) => b.id)).not.toContain(previous.id);
+    const after = (await env.issues()).find((i) => i.id === followUp.id)!;
+    expect(after.status).toBe("todo");
+    const wakes = env.wake.mock.calls.map((c, i) => ({ id: c[0], result: env.wake.mock.results[i]! }));
+    const followUpWakes = wakes.filter((w) => w.id === followUp.id);
+    expect(followUpWakes).toHaveLength(1);
+    // The harness refuses a wake while an unresolved blocker remains.
+    await expect(followUpWakes[0]!.result.value).resolves.toMatchObject({ queued: true });
+    const bodies = (await env.comments(followUp.id)).map((c) => c.body);
+    expect(bodies.some((b) => b.startsWith("Removed ") && b.includes("this follow-up replaces it"))).toBe(true);
+  });
+
+  it("keeps a blocker that is not a predecessor of the follow-up", async () => {
+    const { env, previous, followUp, unrelatedId } = await blockedFollowUp(true);
+    env.fake.addComment(1, "kim", "go ahead", REPO, "OWNER");
+    await env.sync();
+    const ids = (await env.harness.ctx.issues.relations.get(followUp.id, COMPANY)).blockedBy.map((b) => b.id);
+    expect(ids).not.toContain(previous.id);
+    expect(ids).toContain(unrelatedId);
+  });
+});
+
