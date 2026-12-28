@@ -92,11 +92,16 @@ export function designUxAgent(agents: RoutableAgent[]): RoutableAgent | null {
  * Analista de Marketing. Label names (and the legacy agent:marketing, now the
  * analyst) resolve to the Paperclip agent names in Portuguese.
  */
+const MARKETING_ASSISTANT_ALIASES = ["marketing-assistant", "assistente-de-marketing", "assistente de marketing", "assistente-marketing", "assistente marketing"];
 const LABEL_ALIASES: Record<string, string[]> = {
   "cmo": ["cmo"],
   "marketing-manager": ["marketing-manager", "gerente-de-marketing", "gerente de marketing", "gerente-marketing", "gerente marketing"],
   "marketing-analyst": ["marketing-analyst", "analista-de-marketing", "analista de marketing", "analista-marketing", "analista marketing"],
   "marketing": ["marketing-analyst", "analista-de-marketing", "analista de marketing", "analista-marketing", "analista marketing", "marketing"],
+  // paperclip#283: agents-brain-community#384 renamed tutorial-assistant to
+  // marketing-assistant (Assistente de Marketing); the legacy label still routes.
+  "marketing-assistant": MARKETING_ASSISTANT_ALIASES,
+  "tutorial-assistant": MARKETING_ASSISTANT_ALIASES,
 };
 
 /** The agent a label/command name points to, honouring Design/UX and marketing aliases. */
@@ -365,7 +370,7 @@ export function resolveRoute(
     const prototypeOk = !prototypeRejected && (notApplicable || has("agent:design-ux:prototype-accepted")
       || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
     if (prototypeRejected) { const r = routeDesignUx(); if (r) return r; }
-    const explicitOther = labels.some((l) => /^agent:(qa|security|sysadmin|devops|marketing|marketing-manager|marketing-analyst|cmo|design-ux|design|ux)(:|$)/.test(l) && !l.includes("prototype"));
+    const explicitOther = labels.some((l) => /^agent:(qa|security|sysadmin|devops|marketing|marketing-manager|marketing-analyst|marketing-assistant|tutorial-assistant|cmo|design-ux|design|ux)(:|$)/.test(l) && !l.includes("prototype"));
     if (!prototypeOk && !explicitOther) { const r = routeDesignUx(); if (r) return r; }
     if (prototypeOk && has("agent:developer")) { const r = routeNamed(agents, "developer", usable, decide); if (r) return r; }
   }
