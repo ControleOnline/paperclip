@@ -152,6 +152,8 @@ describePostgres("plugin activation after a worker initialize timeout", () => {
     const { loader, registry, row, startWorker, markError, isRunning } = await setup(["timeout", "timeout", "timeout"]);
     await loader.loadAll();
     await vi.waitFor(() => expect(markError).toHaveBeenCalledOnce(), { timeout: 5_000 });
+    // markError writes the row asynchronously; read the status only after it settles.
+    await markError.mock.results[0]!.value;
     expect(startWorker).toHaveBeenCalledTimes(3);
     expect(markError).toHaveBeenCalledWith(row.id, expect.stringMatching(new RegExp(`^${PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX} after 2 retries`)));
     expect(isRunning()).toBe(false);
@@ -220,6 +222,8 @@ if (!process.argv.includes("--source") && !stalledBefore(${JSON.stringify(marker
     const { loader, registry, row, startWorker, markError, isRunning } = await setup(["db-timeout", "db-timeout", "db-timeout"]);
     await loader.loadAll();
     await vi.waitFor(() => expect(markError).toHaveBeenCalledOnce(), { timeout: 5_000 });
+    // markError writes the row asynchronously; read the status only after it settles.
+    await markError.mock.results[0]!.value;
     expect(startWorker).toHaveBeenCalledTimes(3);
     expect(markError).toHaveBeenCalledWith(row.id, expect.stringMatching(/after 2 retries: Failed query/));
     expect(isRunning()).toBe(false);
