@@ -95,8 +95,8 @@ describe("paperclip#385 admitted package completion", () => {
   it("leaves the children in Backlog while the parent is itself in Backlog or Deploy", async () => {
     for (const parentColumn of ["Backlog", "Deploy"]) {
       const env = await setup();
+      // Ready stays busy (#500), so the idle-board promotion cannot run either.
       seedPackage(env, parentColumn);
-      env.fake.setColumn(500, "Working");
       await env.sync();
       expect(column(env, 2285)).toBe("Backlog");
       expect(labels(env, 2285)).not.toContain("agent:developer");
@@ -187,6 +187,8 @@ describe("paperclip#385 pure helpers", () => {
     const before: BoardState = { now: "2026-12-28T12:00:00.000Z", items: [item(1, "ready"), item(2, "backlog", { parentKey: "acme/app#1" }), item(3, "ready"), item(4, "backlog")] };
     const after: BoardState = { ...before, items: [before.items[0]!, item(2, "ready", { parentKey: "acme/app#1", labels: ["agent:developer"] }), before.items[2]!, item(4, "ready")] };
     const violations = checkInvariants(before, after, boardConfig({ backlogPromotion: { enabled: true } }));
-    expect(violations.map((v) => v.key)).toEqual(["acme/app#4"]);
+    // Only R10 is under test; the fixture leaves Working empty, which R08 reports separately.
+    const r10 = violations.filter((v) => v.ruleId.startsWith("R10"));
+    expect(r10.map((v) => v.key)).toEqual(["acme/app#4"]);
   });
 });
