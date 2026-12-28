@@ -1,6 +1,6 @@
 {
-  "inputSha256": "843351b128ec826c64e36c835a7c9b9dab67f50c9eba428618bef1f43824287a",
-  "outputSha256": "843351b128ec826c64e36c835a7c9b9dab67f50c9eba428618bef1f43824287a",
+  "inputSha256": "4278f05737210fbe60cd2cba33c9b43b4f8c11bc72694a024cdd04ddcc1ca673",
+  "outputSha256": "4278f05737210fbe60cd2cba33c9b43b4f8c11bc72694a024cdd04ddcc1ca673",
   "patchSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "basis": "Controle Online fork lockfile, admitted with prepare-report-lock.mjs --refresh --trusted-lock-sha256. The fork lock already carries the upstream codex/claude-agent-sdk override correction and passes pnpm install --frozen-lockfile, so no correction is needed."
+  "basis": "Controle Online fork lockfile inherited unchanged from the controleonline branch, admitted by the fork base-lock rule in lockfile-trust.mjs (paperclip#174). No correction is needed."
 }
