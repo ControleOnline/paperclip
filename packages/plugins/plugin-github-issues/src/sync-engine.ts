@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
-import { promoteBacklog } from "./backlog-promotion.js";
+import { promoteBacklog, type PromotionHost } from "./backlog-promotion.js";
+import { completeAdmittedPackages } from "./package-completion.js";
 import { connectorInstanceId, inboundAllowed, normalizeName, outboundAllowed, type GitHubConnectorConfig } from "./config.js";
 import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemState, type ProjectMeta } from "./github-client.js";
 import { humanOwner, linkedHumanOwner, recordSeenHumans, releaseToHuman, resumeFromHuman, type OwnershipPort } from "./human-ownership.js";
@@ -637,6 +638,7 @@ export class SyncEngine {
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
     stats.reconciled = await this.reconcile(passed);
+    await this.wakeCompletedParents(entries);
     await this.promoteBacklog();
     await this.runBoardShadow(entries, shadowBefore);
     await this.sweepParked();
@@ -906,9 +908,61 @@ export class SyncEngine {
     }
   }
 
-  /** ControleOnline fork (#262): one Backlog package to Ready when the board is idle; rule in backlog-promotion.ts. */
+  /**
+   * ControleOnline fork (#262): one Backlog package to Ready when the board is
+   * idle; rule in backlog-promotion.ts. paperclip#385 runs first, on any board
+   * load: agent-created children of an admitted parent join it (package-completion.ts).
+   */
   async promoteBacklog(): Promise<string[]> {
-    return promoteBacklog({
+    const host = this.promotionHost();
+    const completed = await completeAdmittedPackages(host);
+    return [...completed, ...(await promoteBacklog(host))];
+  }
+
+  /**
+   * paperclip#385 item 3: a parent whose task an agent left in_review waiting
+   * on its sub-issues goes back to todo, with a wake, once GitHub reports every
+   * sub-issue closed. Only cards in an operational column (Ready/Working):
+   * In Review, Deploy and human columns stay frozen (R10). Once per completed
+   * set: link.packageDoneAt holds the sub-issue total it fired for.
+   */
+  private async wakeCompletedParents(entries: RawEntry[]): Promise<void> {
+    const operational = new Set(this.deps.config.openStatuses.map(normalizeName));
+    for (const entry of entries) {
+      const summary = entry.raw.sub_issues_summary;
+      const total = summary?.total ?? 0;
+      if (total <= 0 || entry.raw.state !== "open") continue;
+      try {
+        const link = await this.links.get(String(entry.raw.id));
+        if (!link?.issueId || link.status === "unlinked" || link.status === "paused") continue;
+        const done = (summary?.completed ?? 0) >= total;
+        const marker = String(total);
+        if (!done) {
+          if (link.packageDoneAt) {
+            link.packageDoneAt = null;
+            await this.links.save(link);
+          }
+          continue;
+        }
+        if (link.packageDoneAt === marker) continue;
+        const column = normalizeName((entry.raw.node_id ? this.projectCache.get(entry.raw.node_id)?.column : null) ?? link.baseSnapshot.stateName ?? "");
+        if (!operational.has(column)) continue;
+        const issue = await this.deps.ctx.issues.get(link.issueId, this.deps.companyId);
+        if (!issue || issue.status !== "in_review" || !issue.assigneeAgentId || issue.assigneeUserId) continue;
+        const updated = await this.updateIssue(issue.id, { status: "todo" });
+        link.baseSnapshot.paperclipStatus = "todo";
+        link.packageDoneAt = marker;
+        await this.links.save(link);
+        await this.comment(issue.id, `Every sub-issue of GitHub ${link.externalKey} is closed (${total}/${total}). The package is complete: this task returns to todo so its stage can finish the parent.`);
+        await this.wake(link, updated, "package_children_done");
+      } catch (error) {
+        this.health.warnings.push(`package parent ${entry.repository}#${entry.raw.number}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  private promotionHost(): PromotionHost {
+    return {
       config: this.deps.config, client: this.deps.client, logger: this.deps.ctx.logger, companyId: this.deps.companyId,
       now: () => this.nowIso(),
       warn: (message) => this.health.warnings.push(message),
@@ -917,7 +971,7 @@ export class SyncEngine {
       remember: (nodeId, state) => this.projectCache.set(nodeId, state),
       inScope: (repository) => this.inScope(repository),
       outbound: (fn) => this.safeOutbound(fn),
-    });
+    };
   }
 
   /**

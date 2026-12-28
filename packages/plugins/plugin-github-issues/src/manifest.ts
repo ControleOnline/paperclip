@@ -324,6 +324,7 @@ const manifest: PaperclipPluginManifestV1 = {
           toStatus: { type: "string", title: "Column it moves to", default: "Ready", "x-paperclip-suggestions": { fromFields: ["/project/columns"] } },
           watchStatuses: { type: "array", items: { type: "string", "x-paperclip-suggestions": { fromFields: ["/project/columns"] } }, title: "Columns that must be empty", default: ["Ready", "Working"] },
           firstRepositories: { type: "array", items: { type: "string" }, title: "Repositories promoted first", description: "owner/name (wildcards allowed), highest first, e.g. the governance and internal tools repositories." },
+          completeAdmitted: { type: "boolean", title: "Complete admitted packages", default: true, description: "A sub-issue an agent opened in the backlog column under a parent already in the queue, working or review column moves to the queue column with its first stage label, even when the board is busy. Issues a person opened stay where they are." },
         },
       },
       agentLogins: {

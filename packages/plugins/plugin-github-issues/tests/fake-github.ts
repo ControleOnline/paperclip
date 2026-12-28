@@ -156,7 +156,7 @@ export class FakeGitHub {
       ...(issue.pull_request ? { pull_request: { url: "x" } } : {}),
       ...(issue.author ? { user: { login: issue.author } } : {}),
       parent_issue_url: this.parentUrl(issue),
-      sub_issues_summary: { total: this.childrenOf(issue).length, completed: 0 },
+      sub_issues_summary: { total: this.childrenOf(issue).length, completed: this.childrenOf(issue).filter((c) => c.state === "closed").length },
       issue_dependencies_summary: { blocked_by: (this.blockedBy.get(issue.id) ?? []).length, total_blocked_by: (this.blockedBy.get(issue.id) ?? []).length, blocking: 0, total_blocking: 0 },
     };
   }
@@ -326,6 +326,25 @@ export class FakeGitHub {
     this.parents.set(this.byNumber(repo, child).node_id, this.byNumber(parentRepo, parent).node_id);
   }
 
+  /** paperclip#385: a native sub-issue seen by both GraphQL (parents) and REST (parent_issue_url, sub_issues_summary). */
+  linkSubIssue(child: number, parent: number, repo = REPO, parentRepo = repo): void {
+    this.setParent(child, parent, repo, parentRepo);
+    this.byNumber(repo, child).parentId = this.byNumber(parentRepo, parent).id;
+  }
+
+  /** GraphQL author: the connector account and "[bot]"/"app/" logins are Bot accounts. */
+  private graphAuthor(issue: FakeIssue): { __typename: string; login: string } | null {
+    if (!issue.author) return null;
+    const bot = issue.author === SERVICE_LOGIN || issue.author.endsWith("[bot]") || issue.author.startsWith("app/");
+    return { __typename: bot ? "Bot" : "User", login: issue.author.replace(/^app\//, "") };
+  }
+
+  private graphParent(issue: FakeIssue): { id: string; number: number; state: string; repository: { nameWithOwner: string } } | null {
+    const parentNode = this.parents.get(issue.node_id);
+    const parent = parentNode ? this.byNode(parentNode) : undefined;
+    return parent ? { id: parent.node_id, number: parent.number, state: parent.state.toUpperCase(), repository: { nameWithOwner: parent.repo } } : null;
+  }
+
   private byNode(nodeId: unknown): FakeIssue | undefined {
     return [...this.issues.values()].find((i) => i.node_id === nodeId);
   }
@@ -349,7 +368,7 @@ export class FakeGitHub {
       const nodes = this.itemsIn(String(body.variables.query), true).map((i) => ({
         id: `item-${i.node_id}`,
         fieldValueByName: { name: this.columns.get(i.node_id) },
-        content: { __typename: "Issue", id: i.node_id, number: i.number, state: i.state.toUpperCase(), title: i.title, createdAt: i.created_at, repository: { nameWithOwner: i.repo }, labels: { nodes: i.labels.map((name) => ({ name })) } },
+        content: { __typename: "Issue", id: i.node_id, number: i.number, state: i.state.toUpperCase(), title: i.title, createdAt: i.created_at, repository: { nameWithOwner: i.repo }, labels: { nodes: i.labels.map((name) => ({ name })) }, author: this.graphAuthor(i), parent: this.graphParent(i) },
       }));
       return json({ data: { organization: { projectV2: { items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } } });
     }

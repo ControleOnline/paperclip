@@ -68,6 +68,8 @@ export interface GitHubEnvelope {
   projectItemId: string | null;
   milestone: string | null;
   stateMapped: boolean;
+  /** paperclip#385: "owner/repo#n" of the sub-issue parent, when there is one. */
+  parentKey?: string | null;
 }
 
 export interface ExternalTask {
@@ -163,6 +165,8 @@ export interface TaskLink {
   strandedReopened?: string | null;
   /** paperclip#348 class (a): when a blocked task on a Ready/Working card was last returned to todo (ISO). */
   blockedReactivatedAt?: string | null;
+  /** paperclip#385: sub-issue total for which the parent already returned to todo once all were closed. */
+  packageDoneAt?: string | null;
   expectedExternalState: string | null;
   status: LinkStatus;
   statusBeforePause: LinkStatus | null;
