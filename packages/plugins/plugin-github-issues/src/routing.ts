@@ -147,11 +147,21 @@ export function parseCommand(body: string): CommentCommand | null {
  * (agents-brain-community#632/#647), so the plugin never hands a screen task to
  * DevOps for an RC that DevOps must refuse.
  */
+/**
+ * paperclip#348 (CON-1558): QA only accepts a delivered change, so
+ * agent:qa:accepted proves the Developer delivered even when the
+ * agent:developer:done label was not applied (combined QA + Security rounds,
+ * bump issues shipped inside a block). DevOps completes the six tags on close.
+ */
+export function developerDelivered(labels: readonly string[]): boolean {
+  return labels.includes("agent:developer:done") || labels.includes("agent:qa:accepted");
+}
+
 export function deliveryGatesReady(task: ExternalTask, config: GitHubConnectorConfig): boolean {
   const labels = task.labels.map((l) => normalizeName(l));
   const has = (l: string) => labels.includes(l);
   return designReleaseGateSatisfied(labels, designPolicyOf(config))
-    && has("agent:developer:done") && has("agent:qa:accepted") && has("agent:security:accepted");
+    && developerDelivered(labels) && has("agent:qa:accepted") && has("agent:security:accepted");
 }
 
 /**
@@ -170,7 +180,7 @@ export function designReleasePending(task: ExternalTask, config: GitHubConnector
   // with stale accepted labels) keeps its owner.
   const earlierStage = has("agent:developer") || has("agent:qa") || has("agent:security");
   return !rejected && !notApplicable && !earlierStage && !has(DESIGN_RELEASE_ACCEPTED_LABEL)
-    && has("agent:developer:done") && has("agent:qa:accepted") && has("agent:security:accepted");
+    && developerDelivered(labels) && has("agent:qa:accepted") && has("agent:security:accepted");
 }
 
 /**
