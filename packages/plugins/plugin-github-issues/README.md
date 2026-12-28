@@ -136,7 +136,15 @@ admission and parallelism rules do not change.
 ## Known limits
 
 - GitHub has no remote-link API: the backlink is a comment.
-- Issue dependencies (`blocked by`) are not imported yet.
+- Issue dependencies (`blocked by`) are not imported as Paperclip relations. They
+  only order admission (paperclip#384): an open issue that blocks another, by the
+  native `blocked_by` relation, as a sub-issue of it, or by an agent's mark in the
+  body or comments (`Depende de owner/repo#N`, `Bloqueado por`, `Blocked by`,
+  `Depends on`, `on hold until`, `no production before`, `aguardando`), takes
+  the best `admission.priority` rank of what it blocks. When the blocked issue
+  already waits to ship (gates complete or In Review), the blocker goes ahead of
+  every other card of its stage, and a mark found on that issue also creates the
+  native `blocked_by` on GitHub (once per pair, at most 10 per poll).
 - No issue-scoped run stop in the SDK. When GitHub deactivates an issue, the active run finishes (`issue_run_stop_unsupported` in health).
 - No UI yet (health and links are data endpoints).
 

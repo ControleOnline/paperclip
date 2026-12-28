@@ -16,7 +16,8 @@ import { PackageGrouper } from "./package-grouper.js";
 import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, shadowReport } from "./board-shadow.js";
-import { decideBoard, machineColumnFor, occupancy, parkedOnMonitor, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
+import { addEdge, inheritedRanks, parseDependencyRefs, refKey, type BlockingEdges, type IssueRef } from "./dependency-priority.js";
+import { decideBoard, gatesComplete, machineColumnFor, occupancy, parkedOnMonitor, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -34,6 +35,14 @@ interface RawEntry {
   raw: GitHubRawIssue;
   repository: string;
 }
+
+/** paperclip#384: "owner/repo#n", lower-cased, as dependency-priority keys issues. */
+function dependencyKeyOf(entry: RawEntry): string {
+  return refKey({ repository: entry.repository, number: entry.raw.number });
+}
+
+/** paperclip#384: native blocked_by relations created per poll, at most. */
+const MAX_NATIVE_DEPENDENCY_WRITES = 10;
 
 const CLOSED = new Set(["done", "cancelled"]);
 const REOPENABLE = new Set(["done", "cancelled", "in_review"]);
@@ -575,9 +584,16 @@ export class SyncEngine {
     const { priority, stages } = this.deps.config.admission;
     if (priority.length > 0 || stages.length > 0) {
       const agents = stages.length > 0 ? await this.agentList() : [];
-      const ranked = entries.map((entry) => {
-        const task = this.normalize(entry);
-        return { entry, stage: stages.length > 0 ? this.stageRank(resolveRoute(task, this.deps.config, agents).agentId, agents) : 0, rank: this.priorityRank(task) };
+      const tasks = entries.map((entry) => this.normalize(entry));
+      // paperclip#384: a dependency inherits the rank of what it unblocks.
+      const inherited = await this.dependencyRanks(entries, tasks).catch((error: unknown) => {
+        this.health.warnings.push(`dependency priority skipped: ${error instanceof Error ? error.message : String(error)}`);
+        return new Map<string, number>();
+      });
+      const ranked = entries.map((entry, i) => {
+        const task = tasks[i]!;
+        const rank = inherited.get(dependencyKeyOf(entry)) ?? this.priorityRank(task);
+        return { entry, stage: stages.length > 0 ? this.stageRank(resolveRoute(task, this.deps.config, agents).agentId, agents) : 0, rank };
       });
       ranked.sort((a, b) => a.stage - b.stage || a.rank - b.rank);
       entries = ranked.map((r) => r.entry);
@@ -1048,6 +1064,83 @@ export class SyncEngine {
     const repository = normalizeName(task.envelope.repository ?? "");
     const index = priority.findIndex((p) => task.labels.includes(p) || title.includes(p) || repository === p);
     return index === -1 ? priority.length : index;
+  }
+
+  /** paperclip#384: the issue already waits to ship (gates complete or In Review). */
+  private waitingToShip(task: ExternalTask): boolean {
+    const column = normalizeName(task.envelope.projectColumn ?? "");
+    return column === "in review" || gatesComplete(task.labels, this.deps.config.design);
+  }
+
+  /**
+   * paperclip#384: admission rank of every listed issue once dependencies are
+   * counted. Edges: native blocked_by, sub-issue -> parent, and the agents'
+   * marks ("Depende de owner/repo#N", "Production stays on hold until ...") in
+   * the body, plus the comments of issues that wait to ship. A mark found on a
+   * waiting issue also gets the native blocked_by relation on GitHub, so the
+   * dependency shows on the board and survives edits to the comment.
+   */
+  private async dependencyRanks(entries: RawEntry[], tasks: ExternalTask[]): Promise<Map<string, number>> {
+    const owner = this.deps.config.owner;
+    const byKey = new Map(entries.map((entry) => [dependencyKeyOf(entry), entry]));
+    const edges: BlockingEdges = new Map();
+    const nodes = entries.map((entry, i) => ({ key: dependencyKeyOf(entry), rank: this.priorityRank(tasks[i]!), waiting: this.waitingToShip(tasks[i]!) }));
+    let nativeWrites = 0;
+    for (const [i, entry] of entries.entries()) {
+      const node = nodes[i]!;
+      const parent = entry.raw.parent_issue_url ? /\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(entry.raw.parent_issue_url) : null;
+      if (parent) addEdge(edges, node.key, refKey({ repository: parent[1]!, number: Number(parent[2]) }));
+      const native = new Set<string>();
+      if ((entry.raw.issue_dependencies_summary?.total_blocked_by ?? 0) > 0) {
+        for (const blocker of await this.deps.client.listBlockedBy(entry.repository, entry.raw.number)) {
+          const key = refKey({ repository: repositoryOf(blocker, entry.repository), number: blocker.number });
+          native.add(key);
+          if (blocker.state !== "closed") addEdge(edges, key, node.key);
+        }
+      }
+      const refs = parseDependencyRefs(entry.raw.body, owner);
+      if (node.waiting) refs.push(...await this.commentDependencyRefs(entry));
+      for (const ref of refs) {
+        const key = refKey(ref);
+        if (key === node.key) continue;
+        addEdge(edges, key, node.key);
+        if (node.waiting && !native.has(key) && nativeWrites < MAX_NATIVE_DEPENDENCY_WRITES) {
+          if (await this.linkNativeBlocker(entry, ref, byKey.get(key) ?? null)) nativeWrites += 1;
+        }
+      }
+    }
+    return inheritedRanks(nodes, edges);
+  }
+
+  /** paperclip#384: dependency marks in the comments, cached per issue revision. */
+  private async commentDependencyRefs(entry: RawEntry): Promise<IssueRef[]> {
+    const scope = { scopeKind: "company" as const, scopeId: this.deps.companyId, namespace: "github-issues", stateKey: `dependency-marks:v1:${dependencyKeyOf(entry)}` };
+    const cached = await this.deps.ctx.state.get(scope) as { updatedAt?: string; refs?: IssueRef[] } | null;
+    if (cached && cached.updatedAt === entry.raw.updated_at && Array.isArray(cached.refs)) return cached.refs;
+    const comments = await this.deps.client.listComments(entry.repository, entry.raw.number, 300);
+    const found = new Map<string, IssueRef>();
+    for (const comment of comments) for (const ref of parseDependencyRefs(comment.body, this.deps.config.owner)) found.set(refKey(ref), ref);
+    const refs = [...found.values()];
+    await this.deps.ctx.state.set(scope, { updatedAt: entry.raw.updated_at ?? null, refs });
+    return refs;
+  }
+
+  /** paperclip#384: creates the native blocked_by once per pair; returns whether it wrote. */
+  private async linkNativeBlocker(entry: RawEntry, ref: IssueRef, listed: RawEntry | null): Promise<boolean> {
+    const scope = { scopeKind: "company" as const, scopeId: this.deps.companyId, namespace: "github-issues", stateKey: `dependency-native:v1:${dependencyKeyOf(entry)}<-${refKey(ref)}` };
+    if (await this.deps.ctx.state.get(scope)) return false;
+    let outcome = "linked";
+    try {
+      const blocker = listed?.raw ?? await this.deps.client.getIssue(ref.repository, ref.number);
+      if (!blocker || blocker.state === "closed") outcome = "skipped";
+      else await this.deps.client.addBlockedBy(entry.repository, entry.raw.number, blocker.id);
+    } catch (error) {
+      // 422 = the relation already exists; anything else is not retried every poll.
+      outcome = error instanceof GitHubError && error.status === 422 ? "linked" : "failed";
+      if (outcome === "failed") this.health.warnings.push(`blocked_by ${entry.repository}#${entry.raw.number} <- ${ref.repository}#${ref.number} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    await this.deps.ctx.state.set(scope, outcome);
+    return outcome === "linked";
   }
 
   /**
