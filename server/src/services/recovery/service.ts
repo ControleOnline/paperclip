@@ -196,6 +196,7 @@ import { rehomeStrandedLegacyWorkspaceTasks } from "./legacy-workspace-rehome.js
 import { continueTasksAfterWorkspaceWriterReleased } from "./released-writer-escalation.js";
 import { retryReviewsAfterReviewerRecovered } from "./reviewer-recovered-retry.js";
 import { readmitTransientFailures } from "./transient-failure-readmission.js";
+import { wakeIdleAgentsForReleasedSlots } from "./released-slot-readmission.js";
 import {
   collectDispositionRepairSourceState,
   readDispositionRepairDurableWaitingState,
@@ -3773,6 +3774,11 @@ export function recoveryService(
     // the agent's free maxActiveIssues slot, bounded per failure streak.
     await readmitTransientFailures(db, deps.resumeTaskRetry ?? null, { companyId: opts?.companyId })
       .catch(error => { logger.warn({ err: error }, "Transient-failure readmission deferred to the next sweep"); });
+    // ControleOnline fork (paperclip#360): a task whose slot was released
+    // (in_progress with no live run -> todo) is woken once its agent is idle,
+    // one per agent per sweep, once per release, at most 3 per task per day.
+    await wakeIdleAgentsForReleasedSlots(db, deps.enqueueWakeup, { companyId: opts?.companyId })
+      .catch(error => { logger.warn({ err: error }, "Released-slot readmission deferred to the next sweep"); });
     const rows = await db
       .select({
         action: issueRecoveryActions,
