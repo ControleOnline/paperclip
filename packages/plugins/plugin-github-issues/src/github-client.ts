@@ -49,6 +49,8 @@ export interface GitHubRawComment {
   id: number;
   body?: string | null;
   user?: GitHubRawUser | null;
+  /** OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE... (GitHub REST). */
+  author_association?: string | null;
   html_url?: string;
   created_at?: string;
   updated_at?: string;

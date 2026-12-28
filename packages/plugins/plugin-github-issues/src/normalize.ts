@@ -120,6 +120,7 @@ export function normalizeComment(raw: GitHubRawComment, serviceAccountLogin: str
   return {
     externalCommentId: String(raw.id),
     actor,
+    authorAssociation: typeof raw.author_association === "string" ? raw.author_association.toUpperCase() : null,
     body: neutralizeMentions(typeof raw.body === "string" ? raw.body : ""),
     url: raw.html_url ?? null,
     createdAt: iso(raw.created_at),
