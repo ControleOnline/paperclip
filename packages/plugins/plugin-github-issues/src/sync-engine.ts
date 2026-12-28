@@ -101,6 +101,18 @@ const MACHINE_COLUMNS = new Set(["ready", "working", "done"]);
 const SHADOW_LOG_LIMIT = 10;
 /** Columns whose live tasks never occupy the global maxWorking cap (#203). */
 const NOT_WORKING_COLUMNS = new Set([...DEPLOY_COLUMNS, "backlog", "blocked", "in review", "done"]);
+/** paperclip#348 class (a): operational columns where a blocked agent task is reactivated. */
+const OPEN_QUEUE_COLUMNS = new Set(["ready", "working"]);
+/** paperclip#348 class (a): one reactivation per link per day, so a task that blocks again cannot loop. */
+export const BLOCKED_REACTIVATION_SPACING_MS = 24 * 60 * 60_000;
+/**
+ * paperclip#348 class (a): a block must have been seen on an open card for this
+ * long before it is reactivated, so a task its agent blocked moments ago (card
+ * not yet moved, #591) is not undone. The 9 tasks of class (a) were stuck for days.
+ */
+export const BLOCKED_MIN_AGE_MS = 2 * 60 * 60_000;
+/** First time (plugin clock) a link was seen blocked on an open card. The engine is rebuilt per job, so this lives here. */
+const blockedSightings = new Map<string, number>();
 /** Longest reuse of the Working-column snapshot inside one pass. */
 const WORKING_SNAPSHOT_MS = 60_000;
 /** A queued Deploy wake that has not started yet counts as in flight for this long. */
@@ -1830,6 +1842,7 @@ export class SyncEngine {
     // DevOps never reached DevOps before.
     if (this.gatesStray(issue, route)) return this.applyLabelRoute(link, issue, task, route);
     if (this.finishedStranded(link, issue, task, route)) return this.reopenStranded(link, issue, task, route);
+    if (this.blockedInOpenColumn(link, issue, task, route)) return this.reactivateBlocked(link, issue, task, route);
     // CON-1500: the label's agent already holds the task (handed off in
     // Paperclip). Record the decision as applied so the link is skipped as
     // unchanged again instead of a full pass on every poll.
@@ -1941,6 +1954,13 @@ export class SyncEngine {
     if (NOT_WORKING_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? ""))) return false;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (LABEL_ROUTES.has(route.ruleKind) && Boolean(route.agentId) && route.agentId !== link.routing.agentId) return true;
+    // paperclip#348 class (a): a blocked agent task on a Ready/Working card. Read
+    // only for links whose last synced Paperclip status is blocked.
+    if (link.issueId && route.agentId && link.baseSnapshot.paperclipStatus === "blocked"
+      && OPEN_QUEUE_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? ""))) {
+      const issue = await this.issue(link.issueId, true);
+      if (issue && this.blockedInOpenColumn(link, issue, task, route)) return true;
+    }
     // paperclip#348: the hand-off is a function of the state, not of a label
     // event. Gates complete with the task elsewhere is outstanding on every
     // poll (one Paperclip read, only for gates-complete cards).
@@ -1979,6 +1999,60 @@ export class SyncEngine {
       && normalizeName(task.envelope.projectColumn ?? "") === "working" && task.state.category !== "terminal"
       && issue.status === "done" && !issue.assigneeUserId && !this.hasActiveRun(issue)
       && link.strandedReopened !== issue.id;
+  }
+
+  /**
+   * paperclip#348 class (a) (CON-1480, 1331, 1320, 1458, 1534, 1108, 1104,
+   * 1376, 1115): the card is in Ready or Working, the task is blocked with an
+   * agent and nothing runs it. No rule reactivated it: LABEL_ACTIVATES only
+   * acts when the route changes, and with the same label and owner the task
+   * stayed blocked forever. The open column is the trigger: the task returns to
+   * todo for the route's agent with a wake. If the wait is real, the agent
+   * blocks again and the card follows to Blocked (#591). Only a block seen on
+   * the open card for BLOCKED_MIN_AGE_MS, once per link per
+   * BLOCKED_REACTIVATION_SPACING_MS; a person's task is never touched.
+   */
+  private blockedInOpenColumn(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): boolean {
+    if (this.deps.config.runMode !== "symphony_compatible" || !route.agentId) return false;
+    if (!OPEN_QUEUE_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? "")) || task.state.category === "terminal") return false;
+    const key = `${this.deps.companyId}:${link.id}`;
+    if (issue.status !== "blocked" || !issue.assigneeAgentId || issue.assigneeUserId || this.hasActiveRun(issue)) {
+      blockedSightings.delete(key);
+      return false;
+    }
+    const now = this.deps.now().getTime();
+    const seen = blockedSightings.get(key);
+    if (seen === undefined) {
+      blockedSightings.set(key, now);
+      return false;
+    }
+    if (now - seen < BLOCKED_MIN_AGE_MS) return false;
+    const last = link.blockedReactivatedAt ? Date.parse(link.blockedReactivatedAt) : Number.NaN;
+    return !Number.isFinite(last) || now - last >= BLOCKED_REACTIVATION_SPACING_MS;
+  }
+
+  private async reactivateBlocked(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): Promise<Issue> {
+    const agentId = route.agentId!;
+    const name = (await this.agentList()).find((a) => a.id === agentId)?.name ?? agentId;
+    link.blockedReactivatedAt = this.nowIso();
+    blockedSightings.delete(`${this.deps.companyId}:${link.id}`);
+    link.routing = { ...link.routing, ruleKind: route.ruleKind, agentId };
+    const patch: Parameters<PluginContext["issues"]["update"]>[1] = { status: "todo" };
+    if (issue.assigneeAgentId !== agentId) {
+      patch.assigneeAgentId = agentId;
+      patch.reviewerAgentId = await this.reviewerFor(agentId);
+    }
+    let updated: Issue;
+    try {
+      updated = await this.updateIssue(issue.id, patch);
+    } catch (error) {
+      this.health.warnings.push(`reactivate blocked ${link.externalKey} refused: ${error instanceof Error ? error.message : String(error)}`);
+      return issue;
+    }
+    link.baseSnapshot.paperclipStatus = "todo";
+    await this.comment(issue.id, `GitHub ${link.externalKey} is in "${task.envelope.projectColumn}" (an operational column) but this task was blocked with nobody running it. It returns to todo for ${name}. If the wait is still real, block it again and the card goes to Blocked; otherwise continue the delivery.`);
+    await this.wake(link, updated, "github_column_reactivated");
+    return updated;
   }
 
   private async reopenStranded(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): Promise<Issue> {
