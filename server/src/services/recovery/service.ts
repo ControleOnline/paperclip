@@ -197,6 +197,7 @@ import { continueTasksAfterWorkspaceWriterReleased } from "./released-writer-esc
 import { retryReviewsAfterReviewerRecovered } from "./reviewer-recovered-retry.js";
 import { readmitTransientFailures } from "./transient-failure-readmission.js";
 import { wakeIdleAgentsForReleasedSlots } from "./released-slot-readmission.js";
+import { cancelStaleRoutineExecutions } from "./stale-routine-executions.js";
 import {
   collectDispositionRepairSourceState,
   readDispositionRepairDurableWaitingState,
@@ -3779,6 +3780,10 @@ export function recoveryService(
     // one per agent per sweep, once per release, at most 3 per task per day.
     await wakeIdleAgentsForReleasedSlots(db, deps.enqueueWakeup, { companyId: opts?.companyId })
       .catch(error => { logger.warn({ err: error }, "Released-slot readmission deferred to the next sweep"); });
+    // ControleOnline fork (paperclip#374): a blocked execution of an archived
+    // routine, or one superseded by a later done execution, is cancelled.
+    await cancelStaleRoutineExecutions(db, { companyId: opts?.companyId })
+      .catch(error => { logger.warn({ err: error }, "Stale routine execution settlement deferred to the next sweep"); });
     const rows = await db
       .select({
         action: issueRecoveryActions,
