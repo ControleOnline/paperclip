@@ -642,6 +642,13 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
   // R04: no hand-on or assignment ever captures a card a person owns.
   if ((item.humanAssignees?.length ?? 0) > 0) return none(v, "a person owns this card", "R04-handon-moves-to-working-except-devops");
 
+  // R12: production published -> Done, even before the issue closes. A finished,
+  // idle task on an open issue labelled agent:devops:production is not homologation.
+  const published = labels.has(PRODUCTION_LABEL) && !task?.activeRun && (!task || task.status === "done");
+  if (published && (column === BOARD_COLUMNS.working || column === BOARD_COLUMNS.ready)) {
+    return transition(v, "productionToDone", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.done, ruleId: "R12-deploy-only-devops-production-to-done" }]);
+  }
+
   // #356 / R07: a finished task whose open issue waits in a frozen RC belongs to In Review.
   // A frozen RC with every gate accepted and nothing running is homologation
   // too (release hold, agents-brain-community#538), not new work for DevOps.

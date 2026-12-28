@@ -701,7 +701,10 @@ export class SyncEngine {
   /** The board read enforce mode may decide from: fresh (within BOARD_FRESH_MS) or none. */
   private freshBoard(): NonNullable<SyncEngine["board"]> | null {
     if (this.machineMode !== "enforce" || !this.board) return null;
-    return this.deps.now().getTime() - this.board.readAt <= BOARD_FRESH_MS ? this.board : null;
+    if (this.deps.now().getTime() - this.board.readAt > BOARD_FRESH_MS) return null;
+    // Monitor times are host wall-clock: "parked on a future monitor" is judged
+    // against Date.now(), exactly like isParkedOnMonitor in the legacy count.
+    return { ...this.board, state: { ...this.board.state, now: new Date().toISOString() } };
   }
 
   /**
