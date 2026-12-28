@@ -19,6 +19,8 @@ export type { CostDateRange } from "./cost-date-range.js";
 
 const METERED_BILLING_TYPE = "metered_api";
 const SUBSCRIPTION_BILLING_TYPES = ["subscription_included", "subscription_overage"] as const;
+/** Terminal run statuses whose token spend produced no finished work (#197). */
+export const WASTED_RUN_STATUSES = ["failed", "cancelled", "timed_out", "interrupted"] as const;
 
 // Pre-receipt Codex events stored cache reads inside input; Pi/OpenCode used
 // provider-qualified model IDs and already excluded cache reads. Normalize each
@@ -495,9 +497,14 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             sql<number>`coalesce(sum(case when ${costEvents.billingType} in (${sql.join(SUBSCRIPTION_BILLING_TYPES.map((value) => sql`${value}`), sql`, `)}) then ${ordinaryInputTokens} else 0 end), 0)::double precision`,
           subscriptionOutputTokens:
             sql<number>`coalesce(sum(case when ${costEvents.billingType} in (${sql.join(SUBSCRIPTION_BILLING_TYPES.map((value) => sql`${value}`), sql`, `)}) then ${costEvents.outputTokens} else 0 end), 0)::double precision`,
+          // Tokens spent by runs that ended without finishing (#197): a run
+          // loop that always fails shows up here before it shows up as cost.
+          wastedTokens:
+            sql<number>`coalesce(sum(case when ${heartbeatRuns.status} in (${sql.join(WASTED_RUN_STATUSES.map((value) => sql`${value}`), sql`, `)}) then ${ordinaryInputTokens} + ${costEvents.cachedInputTokens} + ${costEvents.outputTokens} else 0 end), 0)::double precision`,
         })
         .from(costEvents)
         .leftJoin(agents, eq(costEvents.agentId, agents.id))
+        .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, costEvents.heartbeatRunId), eq(heartbeatRuns.companyId, costEvents.companyId)))
         .where(and(...conditions))
         .groupBy(costEvents.agentId, agents.name, agents.appearance, agents.status)
         .orderBy(desc(sumAsNumber(costEvents.costCents)));
