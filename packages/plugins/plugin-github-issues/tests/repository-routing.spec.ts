@@ -52,6 +52,19 @@ describe("repository routing (#168)", () => {
     expect(issues.find((i) => i.title.includes("new"))!.assigneeAgentId).toBe("agent-triage");
   });
 
+  // agents-brain-community#668 / CON-1689: QA rejection puts agent:developer
+  // back. In a repository owned by another agent the owner plays Developer,
+  // so the task returns to the owner, never to the product Developer agent.
+  it("returns a rejected governance issue with agent:developer to the repository owner", async () => {
+    const env = await createEnv(BOARD);
+    await ready(env, 21, "Governance rejected", ["paperclip", "agent:developer", "agent:developer:done", "agent:qa:rejected"], GOV);
+    await ready(env, 22, "Product rework", ["paperclip", "agent:developer", "agent:qa:rejected"]);
+    await env.sync();
+    const issues = await env.issues();
+    expect(issues.find((i) => i.title.includes("Governance"))!.assigneeAgentId).toBe("agent-triage");
+    expect(issues.find((i) => i.title.includes("Product"))!.assigneeAgentId).toBe("agent-dev");
+  });
+
   it("hands an issue of the repository to QA when its owner applies agent:qa", async () => {
     const env = await createEnv(BOARD);
     await ready(env, 8, "Governance task", ["paperclip"], GOV);

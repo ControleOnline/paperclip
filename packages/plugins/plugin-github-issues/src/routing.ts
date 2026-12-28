@@ -333,6 +333,15 @@ export function resolveRoute(
           const name = label.slice(prefix.length);
           if (!name || name.includes(":")) continue;
           const stage = findAgentForLabelName(agents, name);
+          // agents-brain-community#668 / CON-1689: in a repository owned by
+          // another agent (governance and internal software -> CTO), the
+          // repository owner plays the Developer role. The Developer stage
+          // label (QA puts agent:developer back on rejection) returns the
+          // task to that owner, never to the product Developer agent.
+          if (stage && normalizeName(name) === "developer") {
+            const owner = repositoryRules.find((r) => usable(r.agentId, `repository ${r.match} (developer stage)`));
+            if (owner && owner.agentId !== stage.id) return decide(owner.agentId, "repository");
+          }
           if (stage && usable(stage.id, `stage label ${label}`)) return decide(stage.id, "agent_label");
         }
       }
