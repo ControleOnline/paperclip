@@ -8,7 +8,7 @@ import { humanOwner, linkedHumanOwner, recordSeenHumans, releaseToHuman, resumeF
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
-import { findAgentByName, hash, isAgentUnavailable, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { findAgentByName, hash, isAgentUnavailable, parseCommand, repositoryMatches, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, renderPacket, renderPointer, renderRejection, renderTitle } from "./task-packet.js";
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
@@ -2522,7 +2522,8 @@ export class SyncEngine {
    * (that stays a closure conflict for an operator). A Blocked task follows
    * the same gate (paperclip#285): closed as completed without the production
    * tag keeps the closure conflict, so a merged `Closes #N` never skips the
-   * QA/Security/DevOps gates.
+   * QA/Security/DevOps gates. The governance repository publishes directly
+   * (agents-brain-community#672): there, closed as completed is delivered.
    */
   private async settleClosedIssue(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue | null> {
     if (task.state.category !== "terminal") return null;
@@ -2534,15 +2535,29 @@ export class SyncEngine {
     }
     if (issue.executionRunId || issue.checkoutRunId) return null;
     const notPlanned = task.envelope.stateReason === "not_planned";
-    const delivered = !notPlanned && task.labels.some((l) => normalizeName(l) === PRODUCTION_LABEL);
-    if (!notPlanned && !delivered) return null;
+    const tagged = !notPlanned && task.labels.some((l) => normalizeName(l) === PRODUCTION_LABEL);
+    // agents-brain-community#672: the governance repository publishes
+    // directly (the remote commit plus the closed issue end the delivery), so
+    // it never gets the production tag; closed as completed is delivered there.
+    const direct = !notPlanned && !tagged && this.isGovernanceRepository(link.repository);
+    if (!notPlanned && !tagged && !direct) return null;
     const status = notPlanned ? "cancelled" : "done";
-    const why = notPlanned ? "closed as not planned" : `closed as completed with \`${PRODUCTION_LABEL}\``;
+    const why = notPlanned
+      ? "closed as not planned"
+      : direct
+        ? "closed as completed in the governance repository (direct publication)"
+        : `closed as completed with \`${PRODUCTION_LABEL}\``;
     await this.comment(issue.id, `GitHub ${this.keyOf(link, task)} is ${why}, so this issue is now ${status}. Reopening the GitHub issue reopens it.`);
     const updated = await this.updateIssue(issue.id, { status });
     link.baseSnapshot.paperclipStatus = status;
     this.settleConflicts(link, "closure", status);
     return updated;
+  }
+
+  /** The repository that holds the governance board (direct publication, agents-brain-community#672). */
+  private isGovernanceRepository(repository: string): boolean {
+    const source = this.deps.config.governance?.repository;
+    return !!source && repositoryMatches(source, repository);
   }
 
   /**
