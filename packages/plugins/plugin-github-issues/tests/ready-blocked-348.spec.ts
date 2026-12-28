@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createEnv } from "./env.js";
+import { BLOCKED_MIN_AGE_MS } from "../src/sync-engine.js";
 
 // paperclip#348 class (a) (CON-1672): CON-1480, 1331, 1320, 1458, 1534, 1108,
 // 1104, 1376 and 1115 sat blocked with their card back in Ready and the same
@@ -29,10 +30,23 @@ async function blockedInReady(column = "Ready") {
   return { env, issue };
 }
 
+/** First pass sees the block; after BLOCKED_MIN_AGE_MS the next pass acts. */
+async function syncAged(env: Awaited<ReturnType<typeof createEnv>>) {
+  await env.sync();
+  env.clock.advance(BLOCKED_MIN_AGE_MS);
+  await env.sync();
+}
+
 describe("a blocked agent task on a Ready/Working card returns to todo (paperclip#348 class a)", () => {
+  it("leaves a block it has just seen (the agent blocked it moments ago)", async () => {
+    const { env } = await blockedInReady();
+    await env.sync();
+    expect((await env.issues())[0]!.status).toBe("blocked");
+  });
+
   it("reactivates it for the route agent and wakes it once", async () => {
     const { env, issue } = await blockedInReady();
-    await env.sync();
+    await syncAged(env);
     const after = (await env.issues())[0]!;
     expect(after.status).toBe("todo");
     expect(after.assigneeAgentId).toBe("agent-dev");
@@ -41,22 +55,22 @@ describe("a blocked agent task on a Ready/Working card returns to todo (papercli
 
   it("also in Working", async () => {
     const { env } = await blockedInReady("Working");
-    await env.sync();
+    await syncAged(env);
     expect((await env.issues())[0]!.status).toBe("todo");
   });
 
   it("does it once per day: blocked again the same day stays blocked", async () => {
     const { env, issue } = await blockedInReady();
-    await env.sync();
+    await syncAged(env);
     await env.updateIssue(issue.id, { status: "blocked" });
     env.fake.setColumn(1, "Ready");
-    await env.sync();
+    await syncAged(env);
     expect((await env.issues())[0]!.status).toBe("blocked");
   });
 
   it("leaves a blocked task whose card is in Blocked", async () => {
     const { env } = await blockedInReady("Blocked");
-    await env.sync();
+    await syncAged(env);
     expect((await env.issues())[0]!.status).toBe("blocked");
   });
 });

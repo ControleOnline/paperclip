@@ -105,6 +105,14 @@ const NOT_WORKING_COLUMNS = new Set([...DEPLOY_COLUMNS, "backlog", "blocked", "i
 const OPEN_QUEUE_COLUMNS = new Set(["ready", "working"]);
 /** paperclip#348 class (a): one reactivation per link per day, so a task that blocks again cannot loop. */
 export const BLOCKED_REACTIVATION_SPACING_MS = 24 * 60 * 60_000;
+/**
+ * paperclip#348 class (a): a block must have been seen on an open card for this
+ * long before it is reactivated, so a task its agent blocked moments ago (card
+ * not yet moved, #591) is not undone. The 9 tasks of class (a) were stuck for days.
+ */
+export const BLOCKED_MIN_AGE_MS = 2 * 60 * 60_000;
+/** First time (plugin clock) a link was seen blocked on an open card. The engine is rebuilt per job, so this lives here. */
+const blockedSightings = new Map<string, number>();
 /** Longest reuse of the Working-column snapshot inside one pass. */
 const WORKING_SNAPSHOT_MS = 60_000;
 /** A queued Deploy wake that has not started yet counts as in flight for this long. */
@@ -2000,21 +2008,34 @@ export class SyncEngine {
    * acts when the route changes, and with the same label and owner the task
    * stayed blocked forever. The open column is the trigger: the task returns to
    * todo for the route's agent with a wake. If the wait is real, the agent
-   * blocks again and the card follows to Blocked (#591). Once per link per
+   * blocks again and the card follows to Blocked (#591). Only a block seen on
+   * the open card for BLOCKED_MIN_AGE_MS, once per link per
    * BLOCKED_REACTIVATION_SPACING_MS; a person's task is never touched.
    */
   private blockedInOpenColumn(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): boolean {
     if (this.deps.config.runMode !== "symphony_compatible" || !route.agentId) return false;
     if (!OPEN_QUEUE_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? "")) || task.state.category === "terminal") return false;
-    if (issue.status !== "blocked" || !issue.assigneeAgentId || issue.assigneeUserId || this.hasActiveRun(issue)) return false;
+    const key = `${this.deps.companyId}:${link.id}`;
+    if (issue.status !== "blocked" || !issue.assigneeAgentId || issue.assigneeUserId || this.hasActiveRun(issue)) {
+      blockedSightings.delete(key);
+      return false;
+    }
+    const now = this.deps.now().getTime();
+    const seen = blockedSightings.get(key);
+    if (seen === undefined) {
+      blockedSightings.set(key, now);
+      return false;
+    }
+    if (now - seen < BLOCKED_MIN_AGE_MS) return false;
     const last = link.blockedReactivatedAt ? Date.parse(link.blockedReactivatedAt) : Number.NaN;
-    return !Number.isFinite(last) || this.deps.now().getTime() - last >= BLOCKED_REACTIVATION_SPACING_MS;
+    return !Number.isFinite(last) || now - last >= BLOCKED_REACTIVATION_SPACING_MS;
   }
 
   private async reactivateBlocked(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): Promise<Issue> {
     const agentId = route.agentId!;
     const name = (await this.agentList()).find((a) => a.id === agentId)?.name ?? agentId;
     link.blockedReactivatedAt = this.nowIso();
+    blockedSightings.delete(`${this.deps.companyId}:${link.id}`);
     link.routing = { ...link.routing, ruleKind: route.ruleKind, agentId };
     const patch: Parameters<PluginContext["issues"]["update"]>[1] = { status: "todo" };
     if (issue.assigneeAgentId !== agentId) {
