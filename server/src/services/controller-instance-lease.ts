@@ -1,5 +1,7 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { controllerInstanceLeaseDb, controllerInstanceLeaseDbWithoutStatementTimeout, controllerInstances, type Db } from "@paperclipai/db";
+import {
+  controllerInstanceLeaseDb, controllerInstanceLeaseDbWithoutStatementTimeout, controllerInstances, resetControllerInstanceLeaseDb, type Db,
+} from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import {
   currentControllerBootId, currentProcessSpaceHash, onControllerStamp,
@@ -35,6 +37,8 @@ type LeaseState = {
   onLost: (reason: "fenced" | "lease_lost") => void;
   now: () => number;
   renew: (stampedRecently: boolean) => Promise<RenewResult>;
+  /** Drops the lease connection after a renewal the database never answered. */
+  resetConnection: () => void;
   lastStampAt: number;
   /** Start of the first renewal attempt in the current failing streak. */
   failingSince: number | null;
@@ -127,11 +131,30 @@ function renewInDatabase(db: Db): (stampedRecently: boolean) => Promise<RenewRes
   };
 }
 
+class RenewalTimeoutError extends Error {
+  constructor() { super("controller instance lease renewal timed out"); }
+}
+
 function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([work, new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("controller instance lease renewal timed out")), ms);
+    timer = setTimeout(() => reject(new RenewalTimeoutError()), ms);
   })]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * One bounded renewal. The connection's statement_timeout fires before the client timeout, so a
+ * renewal still unanswered at the client timeout never reached the server or lost its answer: the
+ * socket stopped responding. Its connection is dropped, so the next renewal opens a fresh one
+ * instead of queueing behind the dead socket until the kernel gives up on it (past the self-fence).
+ */
+async function renewBounded(current: LeaseState, stampedRecently: boolean): Promise<RenewResult> {
+  try {
+    return await withTimeout(current.renew(stampedRecently), RENEW_TIMEOUT_MS);
+  } catch (error) {
+    if (error instanceof RenewalTimeoutError) current.resetConnection();
+    throw error;
+  }
 }
 
 /**
@@ -143,11 +166,13 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
     onLost?: (reason: "fenced" | "lease_lost") => void;
     now?: () => number;
     renew?: (stampedRecently: boolean) => Promise<RenewResult>;
+    resetConnection?: () => void;
   } = {}) {
   registeredDb = db;
   const current: LeaseState = {
     onLost: options.onLost ?? exitOnLostLease, now: options.now ?? (() => performance.now()),
-    renew: options.renew ?? renewInDatabase(db), lastStampAt: Number.NEGATIVE_INFINITY, failingSince: null,
+    renew: options.renew ?? renewInDatabase(db),
+    resetConnection: options.resetConnection ?? (() => resetControllerInstanceLeaseDb(db)), lastStampAt: Number.NEGATIVE_INFINITY, failingSince: null,
     active: false, epoch: null, stopped: false, unsubscribe: () => {}, wake: () => {},
     lastStampWallAt: Number.NEGATIVE_INFINITY, lastTickAt: Number.NEGATIVE_INFINITY, stampSeq: 0,
     unobservedStampSince: null,
@@ -207,7 +232,7 @@ export async function tickControllerInstanceLease(): Promise<void> {
   const stampedRecently = Date.now() - current.lastStampWallAt < STAMP_COMMIT_GRACE_MS
     || (current.unobservedStampSince !== null && Date.now() - current.unobservedStampSince < UNOBSERVED_STAMP_CAP_MS);
   let result: RenewResult | "failed";
-  try { result = await withTimeout(current.renew(stampedRecently), RENEW_TIMEOUT_MS); } catch (error) {
+  try { result = await renewBounded(current, stampedRecently); } catch (error) {
     logger.warn({ err: error }, "controller instance lease renewal failed");
     result = "failed";
   }
@@ -290,7 +315,7 @@ async function ownEpoch(): Promise<number | null> {
   const current = state;
   if (!current || current.stopped) return null;
   if (current.epoch === null) {
-    const result = await withTimeout(current.renew(false), RENEW_TIMEOUT_MS).catch(() => null);
+    const result = await renewBounded(current, false).catch(() => null);
     if (result === "fenced") return null;
   }
   return current.epoch;
