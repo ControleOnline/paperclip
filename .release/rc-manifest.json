@@ -1,0 +1,13 @@
+{
+  "branch": "rc/348-9",
+  "baseMaster": "ea815281a8af49e35709c2f29caa23d9f68a65de",
+  "stackedOn": "installed rc/348-8 ea815281",
+  "baseNote": "Cut on the installed payload SHA so installing this RC keeps everything already in production. Governance repo: gates complete -> publish same round. Other controleonline merges (e.g. #350 lease fix) intentionally NOT included.",
+  "tasks": [
+    "ControleOnline/paperclip#348"
+  ],
+  "composition": {
+    "ControleOnline/paperclip#348 (PR #378)": "cherry-pick -x -m1 8716c1618bc720cc75cdf7bed6e4812db8270c9b (R17 parkedToReady bypasses the Working->Ready write-back guard; enforce cycle sweeps parked cards from the board read)"
+  },
+  "frozen": true
+}
