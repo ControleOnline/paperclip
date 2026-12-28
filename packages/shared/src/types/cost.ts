@@ -214,6 +214,8 @@ export interface CostByAgent {
   subscriptionCachedInputTokens: number;
   subscriptionInputTokens: number;
   subscriptionOutputTokens: number;
+  /** Input + cached input + output tokens of runs that ended failed, cancelled, timed out or interrupted. */
+  wastedTokens: number;
 }
 
 export interface CostByProviderModel {
