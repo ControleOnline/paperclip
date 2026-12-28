@@ -18,6 +18,10 @@ export interface ProjectIssueItem {
   title: string;
   createdAt: string;
   labels: string[];
+  /** paperclip#385: who opened the issue; isBot = a GitHub App/bot account. */
+  author?: { login: string; isBot: boolean } | null;
+  /** paperclip#385: the sub-issue parent, when there is one. */
+  parent?: FamilyIssue | null;
 }
 
 /** A member of a sub-issue tree. */
@@ -56,7 +60,8 @@ export async function projectItemCount(client: GraphQL, project: ProjectRef, col
   return count;
 }
 
-type IssueContent = { __typename?: string; id?: string; number?: number; state?: string; title?: string; createdAt?: string; repository?: { nameWithOwner?: string }; labels?: { nodes?: Array<{ name?: string }> } };
+type ParentContent = { id?: string; number?: number; state?: string; repository?: { nameWithOwner?: string } };
+type IssueContent = { __typename?: string; id?: string; number?: number; state?: string; title?: string; createdAt?: string; repository?: { nameWithOwner?: string }; labels?: { nodes?: Array<{ name?: string }> }; author?: { __typename?: string; login?: string } | null; parent?: ParentContent | null };
 type ItemsPage = { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }; nodes?: Array<{ id: string; fieldValueByName?: { name?: string } | null; content?: IssueContent | null }> };
 
 /** Open issue cards in these columns of a Projects v2 board. */
@@ -66,7 +71,7 @@ export async function projectIssues(client: GraphQL, project: ProjectRef, column
   let after: string | null = null;
   do {
     const data: Record<string, { projectV2?: { items?: ItemsPage } | null } | null> = await client.graphql(
-      `query($login: String!, $number: Int!, $query: String!, $field: String!, $after: String) { ${root}(login: $login) { projectV2(number: $number) { items(first: 100, after: $after, query: $query) { pageInfo { hasNextPage endCursor } nodes { id fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } content { __typename ... on Issue { id number state title createdAt repository { nameWithOwner } labels(first: 50) { nodes { name } } } } } } } } }`,
+      `query($login: String!, $number: Int!, $query: String!, $field: String!, $after: String) { ${root}(login: $login) { projectV2(number: $number) { items(first: 100, after: $after, query: $query) { pageInfo { hasNextPage endCursor } nodes { id fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } content { __typename ... on Issue { id number state title createdAt repository { nameWithOwner } labels(first: 50) { nodes { name } } author { __typename login } parent { id number state repository { nameWithOwner } } } } } } } } }`,
       { login: project.owner, number: project.number, query: `is:issue is:open ${statusFilter(project.statusField, columns)}`, field: project.statusField, after },
     );
     const page: ItemsPage | undefined = data[root]?.projectV2?.items;
@@ -83,6 +88,10 @@ export async function projectIssues(client: GraphQL, project: ProjectRef, column
         title: c.title ?? "",
         createdAt: c.createdAt ?? "",
         labels: (c.labels?.nodes ?? []).map((l) => l.name ?? "").filter(Boolean),
+        author: c.author?.login ? { login: c.author.login, isBot: c.author.__typename === "Bot" } : null,
+        parent: c.parent?.id && c.parent.number && c.parent.repository?.nameWithOwner
+          ? { nodeId: c.parent.id, number: c.parent.number, repository: c.parent.repository.nameWithOwner, state: (c.parent.state ?? "").toLowerCase() }
+          : null,
       });
     }
     after = page?.pageInfo?.hasNextPage ? page.pageInfo.endCursor ?? null : null;

@@ -23,6 +23,12 @@ export interface BacklogPromotionConfig {
   watchStatuses: string[];
   /** owner/name repositories (wildcards allowed) promoted first, in order. */
   firstRepositories: string[];
+  /**
+   * paperclip#385: an agent-created sub-issue left in the backlog column under
+   * a parent already admitted joins its package in the queue column, without
+   * waiting for an idle board. Default on; rule in package-completion.ts.
+   */
+  completeAdmitted: boolean;
 }
 
 export function parseBacklogPromotion(value: unknown, owner: string): BacklogPromotionConfig {
@@ -34,6 +40,7 @@ export function parseBacklogPromotion(value: unknown, owner: string): BacklogPro
     toStatus: normalizeName(optStr(raw.toStatus) ?? "Ready"),
     watchStatuses: watch.length > 0 ? watch : ["ready", "working"],
     firstRepositories: strings(raw.firstRepositories).map((r) => (r.includes("/") ? r : `${owner}/${r}`)),
+    completeAdmitted: raw.completeAdmitted !== false,
   };
 }
 
