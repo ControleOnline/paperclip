@@ -1,13 +1,13 @@
 {
-  "branch": "rc/348-9",
-  "baseMaster": "ea815281a8af49e35709c2f29caa23d9f68a65de",
-  "stackedOn": "installed rc/348-8 ea815281",
-  "baseNote": "Cut on the installed payload SHA so installing this RC keeps everything already in production. Governance repo: gates complete -> publish same round. Other controleonline merges (e.g. #350 lease fix) intentionally NOT included.",
+  "branch": "rc/283",
+  "baseMaster": "89b7b273f8e55011c1700e2cd7e99666a513a14e",
+  "stackedOn": "installed rc/348-9 89b7b273",
+  "baseNote": "Cut on the installed payload SHA so installing this RC keeps everything already in production. Governance repo: gates complete -> publish same round. Other controleonline merges (#350, #197: QA pending) intentionally NOT included.",
   "tasks": [
-    "ControleOnline/paperclip#348"
+    "ControleOnline/paperclip#283"
   ],
   "composition": {
-    "ControleOnline/paperclip#348 (PR #378)": "cherry-pick -x -m1 8716c1618bc720cc75cdf7bed6e4812db8270c9b (R17 parkedToReady bypasses the Working->Ready write-back guard; enforce cycle sweeps parked cards from the board read)"
+    "ControleOnline/paperclip#283 (PR #379)": "cherry-pick -x -m1 71a288242fbff15efb382bbeb6834f609da8bf0a (route agent:marketing-assistant and legacy agent:tutorial-assistant to Assistente de Marketing)"
   },
   "frozen": true
 }
