@@ -4,6 +4,7 @@ import { parseDesignPolicy, type DesignPolicy } from "./design.js";
 import { parseWatchdog, type WatchdogConfig } from "./watchdog.js";
 import { parsePackages, type PackagesConfig } from "./packaging.js";
 import { parseBacklogPromotion, type BacklogPromotionConfig } from "./backlog-promotion.js";
+import { parsePublicationRule, type PublicationRule } from "./board-machine.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -194,6 +195,11 @@ export interface GitHubConnectorConfig {
    * under a parent issue. Optional: absent = defaults.
    */
   packages?: PackagesConfig;
+  /**
+   * paperclip#348: settings of the pure board decision machine (shadow mode
+   * only for now). The publication rule in force, with its explicit expiry.
+   */
+  boardMachine?: { publication: PublicationRule };
 }
 
 export interface ParsedConfig {
@@ -461,6 +467,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     design: parseDesignPolicy(input.design),
     watchdog: parseWatchdog(input.watchdog),
     packages: parsePackages(input.packages),
+    boardMachine: { publication: parsePublicationRule(obj(input.boardMachine).publication) },
   };
 
   const rawAdmission = obj(input.admission);
