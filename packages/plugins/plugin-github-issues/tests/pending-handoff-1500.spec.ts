@@ -18,7 +18,10 @@ async function routedToQa() {
     project: { number: 7, columns: COLUMNS },
     routing: {
       triageAgentId: "agent-triage",
-      rules: [{ kind: "repository", match: `${OWNER}/app`, agentId: "agent-triage" }],
+      // Product repository owned by the Developer (like api-* -> Developer). A
+      // repository owned by another agent sends agent:developer back to that
+      // owner instead (agents-brain-community#668, CON-1689).
+      rules: [{ kind: "repository", match: `${OWNER}/app`, agentId: "agent-dev" }],
     },
   });
   env.fake.projectOptions = COLUMNS.map((name) => ({ id: `opt-${name}`, name }));
