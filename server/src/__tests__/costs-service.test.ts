@@ -512,6 +512,32 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     expect(byProjectRow).toMatchObject({ projectId, costCents: 137, eventCount: 2, unpricedEventCount: 1 });
   });
 
+  it("reports per-agent tokens spent in runs that failed, were cancelled, timed out or were interrupted (#197)", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Looper", role: "engineer", status: "active",
+      adapterType: "gemini_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    const base = { agentId, provider: "google", biller: "google", billingType: "metered_api" as const, model: "gemini-pro",
+      costStatus: "reported" as const, costCents: 1, inputTokens: 100, cachedInputTokens: 20, outputTokens: 3, occurredAt: new Date() };
+    for (const status of ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]) {
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status, finishedAt: new Date() }).returning();
+      await costs.createEvent(companyId, { ...base, heartbeatRunId: run!.id });
+    }
+    // Usage that no run reported is never counted as wasted.
+    await costs.createEvent(companyId, base);
+
+    const [row] = await costs.byAgent(companyId);
+    expect(row).toMatchObject({ agentId, eventCount: 6, inputTokens: 600, wastedTokens: 4 * 123 });
+  });
+
   it("aggregates cost event sums above int32 without raising Postgres integer overflow", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
@@ -750,6 +776,9 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       equivalentUnpricedRunCount: 0,
       equivalentUnpricedModels: [],
       equivalentByModel: [],
+      byAgent: [],
+      byRun: [],
+      byRunTotalCount: 0,
     });
   });
 

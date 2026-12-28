@@ -1,5 +1,4 @@
 import { receiptFingerprint } from "./receipt-fingerprint.js";
-import { equivalentCostCents } from "./equivalent-pricing.js";
 import { agentAvatarUrl, resolveAgentAppearance, createCostEventSchema, createServiceCostEventSchema, normalizeCents, isUuidLike, type MoneyInput, type CostByUserReport, type CostByIssue } from "@paperclipai/shared";
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -13,10 +12,15 @@ import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 
 import { resolveCostDateRange, type CostDateRange } from "./cost-date-range.js";
+import { inferableBillingSql } from "./billing-inference.js";
+import { costByIssueIds, issueTreeAgentBreakdownSql, issueTreeRunBreakdownSql, summarizeEquivalentCost, summarizeTreeBreakdown, type RunUsageByModelRow } from "./issue-cost-breakdown.js";
+export { COST_BY_ISSUE_IDS_LIMIT, ISSUE_COST_RUN_BREAKDOWN_LIMIT, summarizeAgentBreakdown, summarizeEquivalentCost, toRunBreakdown } from "./issue-cost-breakdown.js";
 export type { CostDateRange } from "./cost-date-range.js";
 
 const METERED_BILLING_TYPE = "metered_api";
 const SUBSCRIPTION_BILLING_TYPES = ["subscription_included", "subscription_overage"] as const;
+/** Terminal run statuses whose token spend produced no finished work (#197). */
+export const WASTED_RUN_STATUSES = ["failed", "cancelled", "timed_out", "interrupted"] as const;
 
 // Pre-receipt Codex events stored cache reads inside input; Pi/OpenCode used
 // provider-qualified model IDs and already excluded cache reads. Normalize each
@@ -141,47 +145,6 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
 }
 
 
-interface RunUsageByModelRow {
-  model: string | null;
-  runs: number | string;
-  inputTokens: number | string;
-  cachedInputTokens: number | string;
-  outputTokens: number | string;
-}
-
-/** API-equivalent estimate from run usage; display only, never a charge. */
-export function summarizeEquivalentCost(rows: RunUsageByModelRow[]) {
-  let cents = 0;
-  let pricedRuns = 0;
-  let unpricedRuns = 0;
-  const unpricedModels = new Set<string>();
-  const byModel: Array<{ model: string | null; runCount: number; equivalentCostCents: number | null }> = [];
-  for (const row of rows) {
-    const runCount = Number(row.runs) || 0;
-    const price = equivalentCostCents({
-      model: row.model,
-      inputTokens: Number(row.inputTokens) || 0,
-      cachedInputTokens: Number(row.cachedInputTokens) || 0,
-      outputTokens: Number(row.outputTokens) || 0,
-    });
-    byModel.push({ model: row.model, runCount, equivalentCostCents: price.cents });
-    if (price.cents === null) {
-      unpricedRuns += runCount;
-      unpricedModels.add(row.model ?? "unknown");
-    } else {
-      cents += price.cents;
-      pricedRuns += runCount;
-    }
-  }
-  return {
-    equivalentCostCents: Math.round(cents * 100) / 100,
-    equivalentPricedRunCount: pricedRuns,
-    equivalentUnpricedRunCount: unpricedRuns,
-    equivalentUnpricedModels: [...unpricedModels].sort(),
-    equivalentByModel: byModel.sort((a, b) => (b.equivalentCostCents ?? 0) - (a.equivalentCostCents ?? 0)),
-  };
-}
-
 export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
   return {
     createEvent: async (companyId: string, data: Omit<typeof costEvents.$inferInsert, "companyId" | "receiptHash" | "costCents"> & { costCents: MoneyInput }, actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId">) => {
@@ -204,16 +167,24 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
       if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
 
-      const [{ total, totalExact, eventCount, unpricedEventCount, estimatedEventCount, unknownBillingEventCount }] = await db
+      // Historical unknown-billing receipts of a local CLI agent without an AI
+      // connection read as inferred subscription usage; the ledger is not rewritten.
+      const inferable = inferableBillingSql({ billingType: costEvents.billingType, provider: costEvents.provider,
+        model: costEvents.model, adapterType: agents.adapterType });
+      const [{ total, totalExact, eventCount, unpricedEventCount, estimatedEventCount, unknownBillingEventCount, inferredBillingEventCount, partialEventCount }] = await db
         .select({
           eventCount: sql<number>`count(*)::int`,
           estimatedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'estimated')::int`,
-          unknownBillingEventCount: sql<number>`count(*) filter (where ${costEvents.billingType} = 'unknown')::int`,
-          unpricedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')::int`,
+          unknownBillingEventCount: sql<number>`count(*) filter (where ${costEvents.billingType} = 'unknown' and not ${inferable})::int`,
+          inferredBillingEventCount: sql<number>`count(*) filter (where ${inferable})::int`,
+          // Partial receipts settled from the last checkpoint; never counted as unpriced.
+          partialEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'partial')::int`,
+          unpricedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included' and not ${inferable})::int`,
           total: sumAsNumber(costEvents.costCents),
           totalExact: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
         })
         .from(costEvents)
+        .leftJoin(agents, and(eq(agents.id, costEvents.agentId), eq(agents.companyId, costEvents.companyId)))
         .where(and(...conditions));
 
       const pendingConditions = [eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.costAccountingPending, true),
@@ -233,6 +204,8 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         eventCount,
         unpricedEventCount,
         unknownBillingEventCount,
+        inferredBillingEventCount,
+        partialEventCount,
         estimatedEventCount,
         pendingRunCount,
         pricingComplete: unpricedEventCount === 0 && pendingRunCount === 0,
@@ -366,7 +339,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       // Run cost-event aggregation and run-duration aggregation in parallel.
       // They're separate queries because cost_events fan out per-event and
       // joining heartbeat_runs through them would double-count run durations.
-      const [costRowResult, runRowResult, runUsageResult] = await Promise.all([
+      const [costRowResult, runRowResult, runUsageResult, agentBreakdownResult, runBreakdownResult] = await Promise.all([
         db
           .select({
             issueCount: sql<number>`count(distinct ${issues.id})::int`,
@@ -393,6 +366,9 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           ),
         db.execute(runSummarySql),
         db.execute(runUsageSql),
+        // Per-agent and per-run breakdowns of the same tree (issue-cost-breakdown).
+        db.execute(issueTreeAgentBreakdownSql(companyId, cteSeedText)),
+        db.execute(issueTreeRunBreakdownSql(companyId, cteSeedText)),
       ]);
 
       const equivalent = summarizeEquivalentCost(
@@ -416,6 +392,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         runCount: Number(runRow?.runCount ?? 0),
         runtimeMs: Number(runRow?.runtimeMs ?? 0),
         ...equivalent,
+        ...summarizeTreeBreakdown(agentBreakdownResult, runBreakdownResult),
       };
     },
 
@@ -520,9 +497,14 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             sql<number>`coalesce(sum(case when ${costEvents.billingType} in (${sql.join(SUBSCRIPTION_BILLING_TYPES.map((value) => sql`${value}`), sql`, `)}) then ${ordinaryInputTokens} else 0 end), 0)::double precision`,
           subscriptionOutputTokens:
             sql<number>`coalesce(sum(case when ${costEvents.billingType} in (${sql.join(SUBSCRIPTION_BILLING_TYPES.map((value) => sql`${value}`), sql`, `)}) then ${costEvents.outputTokens} else 0 end), 0)::double precision`,
+          // Tokens spent by runs that ended without finishing (#197): a run
+          // loop that always fails shows up here before it shows up as cost.
+          wastedTokens:
+            sql<number>`coalesce(sum(case when ${heartbeatRuns.status} in (${sql.join(WASTED_RUN_STATUSES.map((value) => sql`${value}`), sql`, `)}) then ${ordinaryInputTokens} + ${costEvents.cachedInputTokens} + ${costEvents.outputTokens} else 0 end), 0)::double precision`,
         })
         .from(costEvents)
         .leftJoin(agents, eq(costEvents.agentId, agents.id))
+        .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, costEvents.heartbeatRunId), eq(heartbeatRuns.companyId, costEvents.companyId)))
         .where(and(...conditions))
         .groupBy(costEvents.agentId, agents.name, agents.appearance, agents.status)
         .orderBy(desc(sumAsNumber(costEvents.costCents)));
@@ -765,6 +747,8 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         };
       }).sort((a, b) => b.equivalentCostCents - a.equivalentCostCents || b.runCount - a.runCount);
     },
+
+    byIssueIds: (companyId: string, issueIds: string[]) => costByIssueIds(db, companyId, issueIds),
 
     byProject: async (companyId: string, range?: CostDateRange) => {
       const issueIdAsText = sql<string>`${issues.id}::text`;

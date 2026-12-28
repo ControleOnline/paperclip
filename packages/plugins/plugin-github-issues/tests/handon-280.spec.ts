@@ -75,6 +75,8 @@ describe("dispatch on poll (#280)", () => {
       admission: { stages: ["QA", "Developer"], stageGate: "priority", maxOpenPerAgent: 5, dispatchOnPoll: true },
     });
     env.fake.projectOptions = OPTIONS;
+    // Earlier dispatch wakes that the host did not queue leave no fingerprint (#275).
+    env.wake.mockImplementation((async () => ({ queued: false, runId: null })) as never);
     await ready(env, 1, "Held by reconciliation");
     await env.sync();
     await ready(env, 2, "Next in queue");
@@ -92,6 +94,125 @@ describe("dispatch on poll (#280)", () => {
       .filter((c) => (c[2] as { reason: string }).reason.startsWith("github_dispatch_poll:"))
       .map((c) => c[0]);
     expect(dispatched).toEqual([first.id, second.id]);
+  });
+});
+
+describe("dispatch respects maxWorking (#203)", () => {
+  it("does not create a new Working entry above the cap, but drains Working", async () => {
+    const env = await createEnv({
+      runMode: "symphony_compatible", project: { number: 7, columns: COLUMNS }, openStatuses: ["Ready"], routing,
+      wakeDebounceSeconds: 0,
+      admission: { stages: ["QA", "Developer"], stageGate: "priority", maxOpenPerAgent: 5, maxWorking: 1, dispatchOnPoll: true },
+    });
+    env.fake.projectOptions = OPTIONS;
+    await ready(env, 1, "Waiting for QA", ["paperclip", "agent:qa"]);
+    await env.sync();
+    const qa = (await env.issues()).find((i) => i.title.includes("Waiting for QA"))!;
+    // Parked on a future monitor: does not occupy the cap, Developer admits.
+    await env.updateIssue(qa.id, { monitorNextCheckAt: new Date(Date.now() + 86_400_000) });
+    await ready(env, 2, "New feature");
+    await env.sync();
+    const dev = (await env.issues()).find((i) => i.title.includes("New feature"))!;
+    expect(dev).toBeTruthy();
+    // Monitor due again: two live tasks, cap is 1. QA is ahead in the
+    // dispatch order and keeps the slot; dispatch must not hand-on the Ready
+    // Developer task into Working above the cap.
+    await env.updateIssue(qa.id, { monitorNextCheckAt: new Date(Date.now() - 1000) });
+    env.wake.mockClear();
+    env.fake.addComment(2, "alice", "please look again");
+    await env.sync();
+    const held = env.wake.mock.calls
+      .filter((c) => (c[2] as { reason: string }).reason.startsWith("github_dispatch_poll:"))
+      .map((c) => c[0]);
+    expect(held).not.toContain(dev.id);
+    // Already in Working, the same task may wake so the column drains.
+    env.fake.setColumn(2, "Working");
+    env.fake.addComment(2, "alice", "still waiting");
+    env.wake.mockClear();
+    await env.sync();
+    const drained = env.wake.mock.calls
+      .filter((c) => (c[2] as { reason: string }).reason.startsWith("github_dispatch_poll:"))
+      .map((c) => c[0]);
+    expect(drained).toContain(dev.id);
+  });
+});
+
+describe("dispatch skips unchanged tasks (#275)", () => {
+  const dispatchCalls = (env: Awaited<ReturnType<typeof createEnv>>) =>
+    env.wake.mock.calls.filter((c) => (c[2] as { reason: string }).reason.startsWith("github_dispatch_poll:"));
+
+  async function queued(extra: Record<string, unknown> = {}) {
+    const env = await createEnv({
+      runMode: "symphony_compatible", project: { number: 7, columns: COLUMNS }, openStatuses: ["Ready"], routing,
+      wakeDebounceSeconds: 0,
+      admission: { stages: ["QA", "Developer"], stageGate: "priority", maxOpenPerAgent: 5, dispatchOnPoll: true },
+      ...extra,
+    });
+    env.fake.projectOptions = OPTIONS;
+    await ready(env, 1, "New feature");
+    await env.sync();
+    return env;
+  }
+
+  it("does not wake twice for the same GitHub state", async () => {
+    const env = await queued();
+    env.wake.mockClear();
+    await env.sync(); // first dispatch wake (or already done in the first sync)
+    env.wake.mockClear();
+    await env.sync();
+    await env.sync();
+    expect(dispatchCalls(env)).toHaveLength(0);
+  });
+
+  it("wakes again after a new GitHub comment", async () => {
+    const env = await queued();
+    await env.sync();
+    env.wake.mockClear();
+    env.fake.addComment(1, "alice", "please look again");
+    await env.sync();
+    expect(env.wake.mock.calls.length).toBeGreaterThan(0);
+  });
+
+  it("wakes again after a label change", async () => {
+    const env = await queued();
+    await env.sync();
+    env.wake.mockClear();
+    env.fake.touch(1, { labels: ["paperclip", "extra"] } as never);
+    await env.sync();
+    expect(env.wake.mock.calls.length).toBeGreaterThan(0);
+  });
+});
+
+describe("dispatch pipeline mode (#275)", () => {
+  async function two(stageGate: "pipeline" | "priority") {
+    const env = await createEnv({
+      runMode: "symphony_compatible", project: { number: 7, columns: COLUMNS }, openStatuses: ["Ready"], routing,
+      wakeDebounceSeconds: 0,
+      admission: { stages: ["QA", "Developer"], stageGate, maxOpenPerAgent: 5, dispatchOnPoll: true },
+    });
+    env.fake.projectOptions = OPTIONS;
+    env.wake.mockImplementation((async () => ({ queued: false, runId: null })) as never);
+    await ready(env, 1, "Waiting for QA", ["paperclip", "agent:qa"]);
+    await ready(env, 2, "New feature");
+    await env.sync();
+    await env.sync();
+    env.wake.mockImplementation((async () => ({ queued: true, runId: "run-x" })) as never);
+    env.wake.mockClear();
+    await env.sync();
+    return env;
+  }
+  const woken = (env: Awaited<ReturnType<typeof two>>) =>
+    env.wake.mock.calls.filter((c) => (c[2] as { reason: string }).reason.startsWith("github_dispatch_poll:")).map((c) => c[0]);
+
+  it("wakes only the earliest stage with live work", async () => {
+    const env = await two("pipeline");
+    const qa = (await env.issues()).find((i) => i.title.includes("Waiting for QA"))!;
+    expect(woken(env)).toEqual([qa.id]);
+  });
+
+  it("priority mode still wakes every idle agent", async () => {
+    const env = await two("priority");
+    expect(woken(env)).toHaveLength(2);
   });
 });
 

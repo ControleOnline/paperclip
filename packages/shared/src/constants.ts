@@ -1009,7 +1009,9 @@ export const BILLING_TYPES = [
 ] as const;
 export type BillingType = (typeof BILLING_TYPES)[number];
 
-export const COST_STATUSES = ["reported", "estimated", "unpriced"] as const;
+/** "partial": settled from the run's last usage checkpoint because its final
+ * receipt never arrived; a later receipt can still reconcile it. Not a gap. */
+export const COST_STATUSES = ["reported", "estimated", "unpriced", "partial"] as const;
 export type CostStatus = (typeof COST_STATUSES)[number];
 
 export const FINANCE_EVENT_KINDS = [

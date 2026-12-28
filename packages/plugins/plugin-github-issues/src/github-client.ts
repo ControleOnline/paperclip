@@ -2,6 +2,20 @@ import type { ErrorCategory } from "./types.js";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
+/**
+ * agents-brain-community#589: a GitHub App installation token lasts one hour.
+ * A client built once per sync kept the token it started with, so a sync that
+ * began close to the token's expiry got 401 halfway (hourly, always at the
+ * same minute). A source is asked for the token on every request, and after a
+ * 401 it is told to drop that token so the request is retried once with a
+ * fresh one.
+ */
+export interface TokenSource {
+  get(): Promise<string>;
+  /** Drops the cached token; the next get() exchanges a new one. */
+  invalidate(rejected: string): void;
+}
+
 export interface GitHubRawUser {
   login?: string;
   id?: number;
@@ -25,6 +39,10 @@ export interface GitHubRawIssue {
   updated_at?: string;
   pull_request?: unknown;
   repository_url?: string;
+  /** #311: set when the issue is a sub-issue. */
+  parent_issue_url?: string | null;
+  /** #311: total > 0 when the issue is a parent. */
+  sub_issues_summary?: { total?: number; completed?: number } | null;
 }
 
 export interface GitHubRawComment {
@@ -101,12 +119,18 @@ export class GitHubClient {
 
   constructor(
     apiBaseUrl: string,
-    private readonly token: string,
+    token: string | TokenSource,
     private readonly fetchImpl: FetchLike,
     private readonly sleep: (ms: number) => Promise<void> = defaultSleep,
   ) {
     this.base = apiBaseUrl.replace(/\/+$/, "");
+    this.tokens = typeof token === "string" ? { get: async () => token, invalidate: () => {} } : token;
+    this.refreshable = typeof token !== "string";
   }
+
+  private readonly tokens: TokenSource;
+  /** Only a refreshable source (App auth) retries a 401; a fixed token cannot change. */
+  private readonly refreshable: boolean;
 
   /**
    * ControleOnline fork (#266): the host's plugin fetch never follows
@@ -149,17 +173,33 @@ export class GitHubClient {
   }
 
   private async sendWithRetry(method: string, url: string, body?: unknown): Promise<Response> {
+    let reauthenticated = false;
     for (let retries = 0; ; retries += 1) {
       const canRetry = method === "GET" && retries < MAX_TRANSIENT_READ_RETRIES;
       let response: Response;
+      let token: string;
       try {
-        response = await this.sendOnce(method, url, body);
+        token = await this.tokens.get();
+      } catch (error) {
+        if (error instanceof GitHubError) throw error;
+        throw new GitHubError("provider_auth", `Paperclip could not get a GitHub token: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      try {
+        response = await this.sendOnce(method, url, token, body);
       } catch (error) {
         if (canRetry && error instanceof GitHubError && error.category === "provider_request") {
           await this.sleep(TRANSIENT_RETRY_BASE_MS * 2 ** retries);
           continue;
         }
         throw error;
+      }
+      // #589: GitHub refuses a 401 request before acting on it, so any method
+      // is safe to send again, once, with a newly exchanged token.
+      if (response.status === 401 && this.refreshable && !reauthenticated) {
+        reauthenticated = true;
+        this.tokens.invalidate(token);
+        retries -= 1;
+        continue;
       }
       if (canRetry && response.status >= 500) {
         await this.sleep(TRANSIENT_RETRY_BASE_MS * 2 ** retries);
@@ -169,13 +209,13 @@ export class GitHubClient {
     }
   }
 
-  private async sendOnce(method: string, url: string, body?: unknown): Promise<Response> {
+  private async sendOnce(method: string, url: string, token: string, body?: unknown): Promise<Response> {
     let response: Response;
     try {
       response = await this.fetchImpl(url, {
         method,
         headers: {
-          Authorization: `Bearer ${this.token}`,
+          Authorization: `Bearer ${token}`,
           Accept: "application/vnd.github+json",
           "X-GitHub-Api-Version": "2022-11-28",
           "User-Agent": "paperclip-github-issues",
@@ -291,6 +331,16 @@ export class GitHubClient {
     }
   }
 
+  /** paperclip#285: whether the connector can still read the repository (404/403/410 = no). */
+  async repositoryReadable(repository: string): Promise<boolean> {
+    try {
+      return Boolean(await this.request<{ id: number }>("GET", repoPath(repository)));
+    } catch (error) {
+      if (error instanceof GitHubError && (error.status === 403 || error.status === 404 || error.status === 410)) return false;
+      throw error;
+    }
+  }
+
   async listComments(repository: string, number: number, limit = 500): Promise<GitHubRawComment[]> {
     return this.paginate<GitHubRawComment>(`${repoPath(repository)}/issues/${number}/comments?per_page=100`, limit);
   }
@@ -311,6 +361,32 @@ export class GitHubClient {
     } catch (error) {
       if (!(error instanceof GitHubError) || error.status !== 404) throw error;
     }
+  }
+
+  /** #311: creates an issue (the parent of a package). */
+  async createIssue(repository: string, input: { title: string; body: string; labels?: string[] }): Promise<GitHubRawIssue> {
+    return this.request<GitHubRawIssue>("POST", `${repoPath(repository)}/issues`, { title: input.title, body: input.body, ...(input.labels?.length ? { labels: input.labels } : {}) });
+  }
+
+  /** #311: attaches an issue (REST id, not the number) as a sub-issue of the parent; it may live in another repository of the owner. */
+  async addSubIssue(repository: string, parentNumber: number, childId: number): Promise<void> {
+    await this.request("POST", `${repoPath(repository)}/issues/${parentNumber}/sub_issues`, { sub_issue_id: childId });
+  }
+
+  /**
+   * #311: one page of the issue search (open issues of the owner). The webhook
+   * path uses it to find the evident siblings of a loose issue without listing
+   * every repository.
+   */
+  async searchIssues(query: string, limit = 100): Promise<GitHubRawIssue[]> {
+    const params = new URLSearchParams({ q: query, per_page: String(Math.min(100, limit)) });
+    const result = await this.request<{ items?: GitHubRawIssue[] }>("GET", `/search/issues?${params.toString()}`);
+    return (result?.items ?? []).filter((issue) => !issue.pull_request);
+  }
+
+  /** #311: the sub-issues of a parent. */
+  async listSubIssues(repository: string, number: number, limit = 100): Promise<GitHubRawIssue[]> {
+    return this.paginate<GitHubRawIssue>(`${repoPath(repository)}/issues/${number}/sub_issues?per_page=100`, limit);
   }
 
   async closeIssue(repository: string, number: number): Promise<void> {
@@ -366,7 +442,11 @@ export class GitHubClient {
     const out = new Map<string, ProjectItemState>();
     const root = project.ownerType === "user" ? "user" : "organization";
     let after: string | null = null;
-    for (let page = 0; page < 20; page++) {
+    // No fixed page cap: the board passed 2,000 items (2026-12-24) and a
+    // 20-page cap silently dropped the rest, so auto-add treated Working
+    // issues as outside the project and reset them to Ready. Page until
+    // GitHub says there is no next page; the high cap is only a loop guard.
+    for (let page = 0; page < 500; page++) {
       const data: Record<string, { projectV2?: { items?: { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }; nodes?: Array<{ id: string; fieldValueByName?: { name?: string } | null; content?: { id?: string } | null }> } } | null } | null> =
         await this.graphql(
           `query($login: String!, $number: Int!, $field: String!, $after: String) { ${root}(login: $login) { projectV2(number: $number) { items(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } content { ... on Issue { id } } } } } } }`,

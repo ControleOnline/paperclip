@@ -42,6 +42,7 @@ describe("marketing hierarchy labels (agents-mcp#356)", () => {
     { id: "cmo", name: "CMO", urlKey: "cmo", role: "cmo", status: "idle" },
     { id: "gm", name: "Gerente de Marketing", urlKey: "gerente-de-marketing", role: "pm", status: "idle" },
     { id: "am", name: "Analista de Marketing", urlKey: "analista-de-marketing", role: "general", status: "idle" },
+    { id: "as", name: "Assistente de Marketing", urlKey: "assistente-de-marketing", role: "general", status: "idle" },
   ];
   const r = (labels: string[]) => resolveRoute(task(labels), config, mkt).agentId;
   it("agent:cmo routes to the CMO", () => expect(r(["agent:cmo"])).toBe("cmo"));
@@ -49,4 +50,6 @@ describe("marketing hierarchy labels (agents-mcp#356)", () => {
   it("agent:marketing-analyst routes to the analyst", () => expect(r(["agent:marketing-analyst"])).toBe("am"));
   it("legacy agent:marketing routes to the analyst", () => expect(r(["agent:marketing"])).toBe("am"));
   it("marketing work skips design-first", () => expect(r(["agent:marketing-manager"])).not.toBe("dux"));
+  it("agent:marketing-assistant routes to the assistant (paperclip#283)", () => expect(r(["agent:marketing-assistant"])).toBe("as"));
+  it("legacy agent:tutorial-assistant routes to the assistant", () => expect(r(["agent:tutorial-assistant"])).toBe("as"));
 });

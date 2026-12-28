@@ -1,12 +1,16 @@
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import { normalizeName, outboundAllowed, type GitHubConnectorConfig, type TransitionMappingEntry } from "./config.js";
 import type { GitHubClient, ProjectMeta } from "./github-client.js";
+import type { ColumnVerdict } from "./board-machine.js";
 import { stampHandOn } from "./human-ownership.js";
 import { syncMarker } from "./task-packet.js";
 import type { ConnectorHealth, TaskLink } from "./types.js";
 
 const RESULT_MAX_CHARS = 8000;
 const MILESTONE_STATUSES = new Set(["in_progress", "in_review", "done", "blocked", "cancelled"]);
+const RC_LABEL = /^rc\//i;
+const PRODUCTION_LABEL = "agent:devops:production";
+const HOMOLOGATION_COLUMN = "In Review";
 
 export interface OutboundDeps {
   ctx: Pick<PluginContext, "issues" | "agents" | "activity" | "logger">;
@@ -17,6 +21,14 @@ export interface OutboundDeps {
   instanceId: string;
   now: () => Date;
   projectItemId: (link: TaskLink) => Promise<string | null>;
+  /**
+   * paperclip#348 cut-over: the column the board machine decides for this
+   * card now that its task is `status`. Null = no opinion (shadow mode, no
+   * fresh board read, card unknown): the configured transition applies.
+   */
+  boardColumn?: (link: TaskLink, issue: Issue, status: string) => ColumnVerdict | null;
+  /** Records a column move the machine allowed, so the next decision sees it. */
+  boardMoved?: (link: TaskLink, column: string) => void;
 }
 
 export function issueUrl(config: GitHubConnectorConfig, issue: Pick<Issue, "id" | "identifier">): string | null {
@@ -85,10 +97,22 @@ export class OutboundEngine {
   private static readonly HUMAN_COLUMNS = new Set(["backlog", "blocked"]);
 
   /** True when moveColumn left the issue alone on purpose (not a failure). */
-  private moveSkip(link: TaskLink, mapping: TransitionMappingEntry): boolean {
+  private moveSkip(link: TaskLink, mapping: TransitionMappingEntry, machine = false): boolean {
     if (!mapping.column) return true;
     const current = normalizeName(link.baseSnapshot.stateName ?? "");
     if (OutboundEngine.HUMAN_COLUMNS.has(current)) return true;
+    // paperclip#348 R17: a parked in_review card leaves Working for Ready by
+    // the board machine's decision; the write-back guards below (Working never
+    // goes back to Ready) are for configured transitions only.
+    if (machine) return normalizeName(mapping.column) === current;
+    // abc#630 / owner rule: once Working, a card stays Working until In
+    // Review, and In Review (put there by DevOps or a person) never goes back
+    // to Ready/Working by write-back. No configured transition (fromColumns
+    // included) can undo either, so a run ending (in_progress -> todo) no
+    // longer bounces the card Working -> Ready.
+    const targetName = normalizeName(mapping.column);
+    if (current === "working" && targetName === "ready") return true;
+    if (current === "in review" && (targetName === "ready" || targetName === "working")) return true;
     // #280: a hand-on/hand-off names the columns it may start from, so a
     // worker picking the task up again moves it back to Working from Deploy
     // HLG/Deploy, while In Review (human approval) stays untouched.
@@ -101,14 +125,14 @@ export class OutboundEngine {
     return order.length > 0 && target >= 0 && (at < 0 || at >= target);
   }
 
-  private async moveColumn(link: TaskLink, mapping: TransitionMappingEntry): Promise<string | null> {
+  private async moveColumn(link: TaskLink, mapping: TransitionMappingEntry, machine = false): Promise<string | null> {
     const column = mapping.column!;
     const project = this.deps.config.project;
     if (!project) {
       this.deps.health.warnings.push(`transition column "${column}" needs project config`);
       return null;
     }
-    if (this.moveSkip(link, mapping)) return null;
+    if (this.moveSkip(link, mapping, machine)) return null;
     this.projectMeta ??= await this.deps.client.projectMeta(project);
     const option = this.projectMeta.options.find((o) => normalizeName(o.name) === normalizeName(column));
     if (!option) {
@@ -122,6 +146,23 @@ export class OutboundEngine {
     }
     await this.deps.client.setProjectColumn(this.projectMeta, itemId, option.id);
     return option.name;
+  }
+
+  /**
+   * paperclip#348 R17 sweep: moves a card to the column the board machine
+   * decided on a full board read (parked in_review -> Ready), outside any
+   * status event. Returns the column set, or null when nothing moved.
+   */
+  async machineMove(link: TaskLink, column: string): Promise<string | null> {
+    if (!this.enabled || !this.deps.config.writeBack.projectStatus) return null;
+    const mapping: TransitionMappingEntry = { paperclipStatus: "in_review", addLabels: [], removeLabels: [], column, onlyAgents: [], excludeAgents: [], requireLabels: [], fromColumns: null };
+    const moved = await this.moveColumn(link, mapping, true);
+    if (moved) {
+      this.deps.boardMoved?.(link, moved);
+      link.expectedExternalState = moved;
+      stampHandOn(link, moved);
+    }
+    return moved;
   }
 
   private async agentName(agentId: string | null): Promise<string> {
@@ -147,6 +188,18 @@ export class OutboundEngine {
     }
   }
 
+  /** Open issue carrying an rc/* label and no production label: a frozen RC in homologation. */
+  private async inFrozenRc(link: TaskLink): Promise<boolean> {
+    try {
+      const raw = await this.deps.client.getIssue(link.repository, link.number);
+      if (!raw || raw.state !== "open") return false;
+      const labels = (raw.labels ?? []).map((l) => (typeof l === "string" ? l : l.name ?? "")).filter(Boolean);
+      return labels.some((l) => RC_LABEL.test(l)) && !labels.some((l) => normalizeName(l) === normalizeName(PRODUCTION_LABEL));
+    } catch {
+      return false;
+    }
+  }
+
   async projectStatus(link: TaskLink, issue: Issue): Promise<{ transitioned: string | null; commented: boolean }> {
     const result = { transitioned: null as string | null, commented: false };
     if (!this.enabled) return result;
@@ -154,8 +207,16 @@ export class OutboundEngine {
     const wb = this.deps.config.writeBack;
     const effect = `status:${status}:${new Date(issue.updatedAt).toISOString()}`;
     if (link.outboundKeys.includes(`${link.id}:${effect}`)) return result;
-    const mapping = wb.transitions.find((t) => t.paperclipStatus === status);
-    if (mapping && (mapping.onlyAgents.length > 0 || mapping.excludeAgents.length > 0)) {
+    let mapping = wb.transitions.find((t) => t.paperclipStatus === status);
+    let machineMove = false;
+    // paperclip#348 R17: a task parked in_review on its own stage (future
+    // monitor, no run) leaves Working whatever in_review maps to: the machine
+    // decides it, so a parked card never holds a Working slot on GitHub.
+    const parkedOut = wb.projectStatus && status === "in_review" ? this.deps.boardColumn?.(link, issue, status) ?? null : null;
+    if (parkedOut?.transition === "parkedToReady" && parkedOut.column) {
+      mapping = { paperclipStatus: status, addLabels: [], removeLabels: [], column: parkedOut.column, onlyAgents: [], excludeAgents: [], requireLabels: [], fromColumns: null };
+      machineMove = true;
+    } else if (mapping && (mapping.onlyAgents.length > 0 || mapping.excludeAgents.length > 0)) {
       // #280: hand-on is for workers, hand-off to In Review/Done is DevOps.
       const agent = issue.assigneeAgentId
         ? await this.deps.ctx.agents.get(issue.assigneeAgentId, this.deps.companyId).catch(() => null)
@@ -174,21 +235,48 @@ export class OutboundEngine {
       const labels = new Set((raw?.labels ?? []).map((l) => normalizeName(typeof l === "string" ? l : l.name ?? "")));
       if (!mapping.requireLabels.every((l) => labels.has(l))) return result;
     }
-    const closureBlocked = status === "done" && !wb.allowPaperclipClosure;
+    // paperclip#348: DevOps finishing homologation marks the task done while
+    // the GitHub issue waits in a frozen RC (open, rc/* label, not yet
+    // agent:devops:production). That is In Review (owner homologation), never
+    // Done/closed: projecting Done hid every homologated RC from the owner.
+    const homologation = status === "done" && wb.projectStatus ? await this.inFrozenRc(link) : false;
+    if (homologation && mapping) mapping = { ...mapping, column: HOMOLOGATION_COLUMN };
+    // paperclip#348 cut-over: the board machine is the authority for the
+    // column. A configured move the machine does not decide is redirected to
+    // the machine's column, or dropped when the card stays where it is (e.g.
+    // Done while the issue is open and not in production, R07/R12).
+    let machineHeld = false;
+    if (wb.projectStatus && mapping?.column) {
+      const verdict = this.deps.boardColumn?.(link, issue, status) ?? null;
+      const current = normalizeName(link.baseSnapshot.stateName ?? "");
+      if (verdict && verdict.column !== normalizeName(mapping.column)) {
+        machineHeld = true;
+        const target = verdict.column && verdict.column !== current ? verdict.column : null;
+        this.deps.ctx.logger.info("[plugin] board-machine decides column", {
+          externalKey: link.externalKey, status, configured: mapping.column, machine: verdict.column, transition: verdict.transition, ruleIds: verdict.ruleIds,
+        });
+        // The machine's own move carries no fromColumns guard: it already
+        // applied R05/R10 (Working stays, human columns untouched).
+        mapping = { ...mapping, column: target, fromColumns: null };
+        // Only R17 bypasses the Working -> Ready guard (machineMove above).
+      }
+    }
+    const closureBlocked = status === "done" && !wb.allowPaperclipClosure && !homologation;
     let note: string | null = null;
     if (wb.projectStatus && mapping) {
       if (mapping.addLabels.length > 0) await this.deps.client.addLabels(link.repository, link.number, mapping.addLabels);
       for (const label of mapping.removeLabels) await this.deps.client.removeLabel(link.repository, link.number, label);
       if (mapping.column) {
-        const moved = await this.moveColumn(link, mapping);
+        const moved = await this.moveColumn(link, mapping, machineMove);
         this.deps.ctx.logger.info("github hand-on/hand-off", {
           externalKey: link.externalKey, status, column: mapping.column, from: link.baseSnapshot.stateName, moved,
         });
         if (moved) {
+          this.deps.boardMoved?.(link, moved);
           link.expectedExternalState = moved;
           stampHandOn(link, moved);
           result.transitioned = moved;
-        } else if (!this.moveSkip(link, mapping)) {
+        } else if (!this.moveSkip(link, mapping, machineMove)) {
           note = `The configured project column "${mapping.column}" could not be set.`;
         }
       }
@@ -196,7 +284,9 @@ export class OutboundEngine {
         idempotencyKey: `${link.id}:${effect}`, addLabels: mapping.addLabels, removeLabels: mapping.removeLabels, column: result.transitioned,
       });
     }
-    if (status === "done" && wb.projectStatus && wb.allowPaperclipClosure) {
+    if (homologation) {
+      note = "Paperclip marked the work done and the issue is in a frozen RC: it waits in In Review for homologation.";
+    } else if (status === "done" && wb.projectStatus && wb.allowPaperclipClosure && !machineHeld) {
       await this.deps.client.closeIssue(link.repository, link.number);
       link.expectedExternalState = "closed";
       result.transitioned ??= "closed";

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { normalizeName, type GitHubConnectorConfig } from "./config.js";
 import type { ExternalTask, RoutingRuleKind } from "./types.js";
-import { designPolicyOf } from "./design.js";
+import { DESIGN_RELEASE_ACCEPTED_LABEL, LEGACY_DESIGN_NOT_APPLICABLE_LABEL, designPolicyOf, designReleaseGateSatisfied } from "./design.js";
 
 export interface RoutableAgent {
   id: string;
@@ -92,11 +92,16 @@ export function designUxAgent(agents: RoutableAgent[]): RoutableAgent | null {
  * Analista de Marketing. Label names (and the legacy agent:marketing, now the
  * analyst) resolve to the Paperclip agent names in Portuguese.
  */
+const MARKETING_ASSISTANT_ALIASES = ["marketing-assistant", "assistente-de-marketing", "assistente de marketing", "assistente-marketing", "assistente marketing"];
 const LABEL_ALIASES: Record<string, string[]> = {
   "cmo": ["cmo"],
   "marketing-manager": ["marketing-manager", "gerente-de-marketing", "gerente de marketing", "gerente-marketing", "gerente marketing"],
   "marketing-analyst": ["marketing-analyst", "analista-de-marketing", "analista de marketing", "analista-marketing", "analista marketing"],
   "marketing": ["marketing-analyst", "analista-de-marketing", "analista de marketing", "analista-marketing", "analista marketing", "marketing"],
+  // paperclip#283: agents-brain-community#384 renamed tutorial-assistant to
+  // marketing-assistant (Assistente de Marketing); the legacy label still routes.
+  "marketing-assistant": MARKETING_ASSISTANT_ALIASES,
+  "tutorial-assistant": MARKETING_ASSISTANT_ALIASES,
 };
 
 /** The agent a label/command name points to, honouring Design/UX and marketing aliases. */
@@ -140,6 +145,67 @@ export function parseCommand(body: string): CommentCommand | null {
   return null;
 }
 
+/**
+ * Every delivery gate accepted: design, developer, QA and Security. The design
+ * gate is Design/UX's approval of the implemented screen (agent:design-ux:accepted)
+ * or not-applicable; the accepted prototype alone no longer counts
+ * (agents-brain-community#632/#647), so the plugin never hands a screen task to
+ * DevOps for an RC that DevOps must refuse.
+ */
+/**
+ * paperclip#348 (CON-1558): QA only accepts a delivered change, so
+ * agent:qa:accepted proves the Developer delivered even when the
+ * agent:developer:done label was not applied (combined QA + Security rounds,
+ * bump issues shipped inside a block). DevOps completes the six tags on close.
+ */
+export function developerDelivered(labels: readonly string[]): boolean {
+  return labels.includes("agent:developer:done") || labels.includes("agent:qa:accepted");
+}
+
+export function deliveryGatesReady(task: ExternalTask, config: GitHubConnectorConfig): boolean {
+  const labels = task.labels.map((l) => normalizeName(l));
+  const has = (l: string) => labels.includes(l);
+  return designReleaseGateSatisfied(labels, designPolicyOf(config))
+    && developerDelivered(labels) && has("agent:qa:accepted") && has("agent:security:accepted");
+}
+
+/**
+ * QA and Security accepted a screen task that still waits for Design/UX to
+ * approve the implemented screen (agents-brain-community#647): the next owner is
+ * Design/UX, not DevOps. A rejection goes back to the Developer by its own label.
+ */
+export function designReleasePending(task: ExternalTask, config: GitHubConnectorConfig): boolean {
+  const labels = task.labels.map((l) => normalizeName(l));
+  const has = (l: string) => labels.includes(l);
+  const policy = designPolicyOf(config);
+  const rejected = has("agent:design-ux:rejected") || has("agent:design-ux:prototype-rejected")
+    || has("agent:design:prototype-rejected") || has("agent:ux:prototype-rejected");
+  const notApplicable = has(policy.label) || has(LEGACY_DESIGN_NOT_APPLICABLE_LABEL);
+  // A Developer/QA/Security stage still in progress (a fix being revalidated
+  // with stale accepted labels) keeps its owner.
+  const earlierStage = has("agent:developer") || has("agent:qa") || has("agent:security");
+  return !rejected && !notApplicable && !earlierStage && !has(DESIGN_RELEASE_ACCEPTED_LABEL)
+    && developerDelivered(labels) && has("agent:qa:accepted") && has("agent:security:accepted");
+}
+
+/**
+ * True while an open issue waits in a frozen RC (agents-brain-community#538):
+ * an rc/* label, every delivery gate accepted and no stage label.
+ */
+export function releaseHold(task: ExternalTask, config: GitHubConnectorConfig, agents: RoutableAgent[]): boolean {
+  if (issueStateKey(task) === "closed") return false;
+  const labels = task.labels.map((l) => normalizeName(l));
+  if (!labels.some((l) => l.startsWith("rc/"))) return false;
+  if (!deliveryGatesReady(task, config)) return false;
+  const prefix = config.agentLabelPrefix;
+  if (prefix && labels.some((l) => {
+    if (!l.startsWith(prefix)) return false;
+    const name = l.slice(prefix.length);
+    return Boolean(name) && !name.includes(":") && findAgentForLabelName(agents, name) !== null;
+  })) return false;
+  return true;
+}
+
 export function resolveRoute(
   task: ExternalTask,
   config: GitHubConnectorConfig,
@@ -164,11 +230,42 @@ export function resolveRoute(
     return true;
   };
   const decide = (agentId: string, ruleKind: RoutingRuleKind): RoutingDecision => ({ agentId, ruleKind, unresolved: false, warnings, fingerprint });
+  // The project_column rule configured for the open issue's current column
+  // (Deploy HLG / Deploy = human authorization). Shared by the release hold
+  // (paperclip#288) and the post-delivery repository branch (#570).
+  const currentColumnRoute = (): RoutingDecision | null => {
+    const column = normalizeName(task.envelope.projectColumn ?? "");
+    if (!column || stateKey === "closed") return null;
+    for (const rule of config.routingRules.filter((r) => r.enabled && r.kind === "project_column")) {
+      if (normalizeName(rule.match) === column && usable(rule.agentId, `project_column ${rule.match}`)) return decide(rule.agentId, "project_column");
+    }
+    return null;
+  };
 
   if (commandAgentName) {
     const agent = findAgentForLabelName(agents, commandAgentName);
     if (agent && usable(agent.id, "comment_command")) return decide(agent.id, "comment_command");
     if (!agent) warnings.push(`comment_command names unknown agent "${commandAgentName}"`);
+  }
+
+  // Release hold (agents-brain-community#538, paperclip#288): once DevOps
+  // froze the RC it removes agent:devops, so the issue keeps only decision
+  // labels plus rc/*. That is homologation, not new work: without this hold
+  // the repository rule (api-* -> Developer) or the delivery gates called an
+  // agent with nothing to do and the owner looped on empty runs. The hold
+  // lasts until a stage label (agent:<role>) or a missing gate appears, or a
+  // project-column rule configured for the current column (Deploy HLG) claims
+  // the issue. A comment command, handled above, still wins.
+  {
+    if (releaseHold(task, config, agents)) {
+      // A column rule (Deploy HLG -> DevOps) is an explicit human request and
+      // claims the held issue, same precedence as agents-brain-community#570.
+      const columnRoute = currentColumnRoute();
+      if (columnRoute) return columnRoute;
+      const devops = findAgentByName(agents, "devops");
+      const owner = devops && !UNAVAILABLE.has(devops.status) ? devops.id : null;
+      return { agentId: owner, ruleKind: "release_hold", unresolved: false, warnings, fingerprint };
+    }
   }
 
   // Delivery gates (#272): when every applicable gate is accepted
@@ -188,15 +285,21 @@ export function resolveRoute(
     const has = (l: string) => labels.includes(l);
     const column = normalizeName(task.envelope.projectColumn ?? "");
     const humanColumn = ["backlog", "blocked", "in review", "deploy", "deploy hlg", "done"].includes(column);
-    const designOk = !has("agent:design-ux:prototype-rejected")
-      && (has(designPolicyOf(config).label) || has("agent:design-ux:not-applicable")
-        || has("agent:design-ux:prototype-accepted")
-        || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
-    const gatesReady = designOk && has("agent:developer:done") && has("agent:qa:accepted") && has("agent:security:accepted");
+    const gatesReady = deliveryGatesReady(task, config);
     const higherStage = has("agent:sysadmin") || has("agent:cto");
     if (gatesReady && !humanColumn && !higherStage && !has("agent:devops:done") && issueStateKey(task) !== "closed") {
       const r = routeNamed(agents, "devops", usable, decide, "delivery_gates");
       if (r) return r;
+    }
+    // agents-brain-community#647: QA + Security accepted a screen task without
+    // agent:design-ux:accepted. Even if Security applied agent:devops, DevOps
+    // would refuse the RC (#632), so Design/UX reviews the implemented screen
+    // first. Its approval completes the gates and the block above hands the
+    // task to DevOps on the next sync, with no extra label needed.
+    if (!gatesReady && designReleasePending(task, config) && !humanColumn && !higherStage
+      && !has("agent:devops:done") && issueStateKey(task) !== "closed") {
+      const designUx = designUxAgent(agents);
+      if (designUx && usable(designUx.id, "design-ux release acceptance")) return decide(designUx.id, "agent_label");
     }
   }
 
@@ -233,6 +336,17 @@ export function resolveRoute(
           if (stage && usable(stage.id, `stage label ${label}`)) return decide(stage.id, "agent_label");
         }
       }
+      // agents-brain-community#570: the repository rule picks the first owner
+      // only. Past delivery, with no stage label (DevOps removes agent:devops
+      // when it moves the card to In Review), the release columns belong to
+      // DevOps: a configured project_column rule (Deploy HLG / Deploy, the
+      // human authorization) wins over the repository owner. Otherwise the
+      // owner (CTO) picks the task up again and its hand-on moves the card
+      // out of Deploy, undoing the human authorization (paperclip#233).
+      // In Review stays a human column here (#272); DevOps keeps its stage
+      // label there until production instead.
+      const columnRoute = currentColumnRoute();
+      if (columnRoute) return columnRoute;
       for (const rule of repositoryRules) {
         if (usable(rule.agentId, `repository ${rule.match}`)) return decide(rule.agentId, "repository");
       }
@@ -256,7 +370,7 @@ export function resolveRoute(
     const prototypeOk = !prototypeRejected && (notApplicable || has("agent:design-ux:prototype-accepted")
       || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
     if (prototypeRejected) { const r = routeDesignUx(); if (r) return r; }
-    const explicitOther = labels.some((l) => /^agent:(qa|security|sysadmin|devops|marketing|marketing-manager|marketing-analyst|cmo|design-ux|design|ux)(:|$)/.test(l) && !l.includes("prototype"));
+    const explicitOther = labels.some((l) => /^agent:(qa|security|sysadmin|devops|marketing|marketing-manager|marketing-analyst|marketing-assistant|tutorial-assistant|cmo|design-ux|design|ux)(:|$)/.test(l) && !l.includes("prototype"));
     if (!prototypeOk && !explicitOther) { const r = routeDesignUx(); if (r) return r; }
     if (prototypeOk && has("agent:developer")) { const r = routeNamed(agents, "developer", usable, decide); if (r) return r; }
   }

@@ -98,8 +98,16 @@ describe("deliveryGates", () => {
     expect(g.design).toBe(false);
     expect(g.readyForStaging).toBe(false);
   });
-  it("UI task with prototype passes", () => {
-    expect(deliveryGates(["agent:design-ux:prototype-accepted", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"]).readyForStaging).toBe(true);
+  it("UI task with only the prototype accepted misses the design gate (#632/#647)", () => {
+    const g = deliveryGates(["agent:design-ux:prototype-accepted", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"]);
+    expect(g.readyForStaging).toBe(false);
+    expect(g.missing).toEqual(["agent:design-ux:accepted | agent:design-ux:design-nao-aplicavel"]);
+  });
+  it("UI task with the implemented screen accepted passes", () => {
+    expect(deliveryGates(["agent:design-ux:prototype-accepted", "agent:design-ux:accepted", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"]).readyForStaging).toBe(true);
+  });
+  it("a Design/UX rejection of the screen fails the design gate", () => {
+    expect(deliveryGates(["agent:design-ux:accepted", "agent:design-ux:rejected"]).design).toBe(false);
   });
   it("a rejected prototype fails the design gate even with not-applicable", () => {
     expect(deliveryGates([NA, "agent:design-ux:prototype-rejected"]).design).toBe(false);

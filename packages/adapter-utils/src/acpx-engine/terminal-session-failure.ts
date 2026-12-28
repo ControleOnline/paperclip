@@ -29,6 +29,20 @@ export function classifyToolDefinitionFailure(
   }
   return null;
 }
+/**
+ * ControleOnline fork (#305): a provider that rejects the API key itself
+ * ("API key not valid", Google's API_KEY_INVALID, "invalid x-api-key") fails
+ * every run the same way until the credential is replaced. It is an
+ * authentication failure, which is never retried automatically, not a generic
+ * turn failure that recovery wakes again every few minutes.
+ */
+const INVALID_PROVIDER_CREDENTIAL_RE =
+  /\bapi[_\s-]?key[_\s]+(?:is[_\s]+)?(?:not[_\s]+valid|invalid|expired)\b|\binvalid[_\s]+(?:x-)?api[_\s-]?key\b|\bincorrect[_\s]+api[_\s-]?key\b/i;
+
+export function isInvalidProviderCredentialText(text: string | null | undefined): boolean {
+  return Boolean(text && INVALID_PROVIDER_CREDENTIAL_RE.test(text));
+}
+
 // Leave room under the server's 64 KiB run-log chunk limit even when every
 // retained character needs JSON escaping. The transcript stores the text once.
 const FIELD_LIMITS = { title: 4096, details: 24576 } as const;

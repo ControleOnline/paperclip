@@ -19,6 +19,7 @@ export {
   controllerLeaseDb,
   controllerInstanceLeaseDb,
   controllerInstanceLeaseDbWithoutStatementTimeout,
+  resetControllerInstanceLeaseDb,
   closeLivenessDb,
   checkpointDb,
   closeCheckpointDb,

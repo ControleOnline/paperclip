@@ -64,6 +64,8 @@ function fixture(ownerPresent = true) {
       purpose: "agent",
       agentId: null,
       scopes: ["paperclip:agent"],
+      companyScope: "single",
+      companyIds: [companyId],
       revokedAt: null,
       revocationRevision: 0,
       revocationIndexReceipt: null,

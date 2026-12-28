@@ -6300,6 +6300,16 @@ for (const segment of costSummaryPaths) {
   });
 }
 
+registry.registerPath({ method: "get", path: "/api/companies/{companyId}/costs/by-issue-ids", tags: ["costs"],
+  summary: "Batch all-time cost totals for a page of tasks",
+  description: "Returns one row per requested task that has runs or recorded cost: runCount and input/cached/output tokens from the task's run usage, costCents (real recorded ledger cost; $0 for subscription runs) and equivalentCostCents (API-equivalent estimate, display only, never a charge). Tasks without usage are omitted; treat them as zero. Counts the task's own runs only, not sub-tasks. Requires company cost-read access.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ ids: z.string().optional().describe("Comma-separated task UUIDs, at most 200.") }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
 registry.registerPath({ method: "post", path: "/api/companies/{companyId}/costs/retry-accounting", tags: ["costs"],
   summary: "Retry recording a run's saved cost data",
   description: "Requires company cost-read and board write access. Viewers and agents cannot retry. Replays accounting evidence only; never starts provider work or invents missing usage. A board user retries with Retry cost recording on the run's row on the [Costs page](/<prefix>/activity/costs).",
@@ -13905,6 +13915,12 @@ registerCurrentRoute({
   summary: "Revoke an assistant connection using a same-origin browser session",
   description: ASSISTANT_CONNECTIONS_PERSON_ONLY,
   responses: { 204: { description: "Connection revoked" }, 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+registerCurrentRoute({
+  method: "delete", path: "/api/mcp/connections/{id}/companies/{companyId}", tags: ["tool-gateway"],
+  summary: "Remove one organization from an assistant connection using a same-origin browser session; removing the last one revokes the connection",
+  description: ASSISTANT_CONNECTIONS_PERSON_ONLY,
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registerCurrentRoute({

@@ -219,25 +219,31 @@ async function allowanceRestoredSinceLimit(db: Db, agent: Agent, sourceRunId: st
 }
 
 /**
- * ControleOnline fork (#158): a wait retry is scheduled once, for the reported
- * reset. When the wait stops holding before then (the agent moved to another
+ * ControleOnline fork (#158, #312): a wait retry is scheduled once, for the reported
+ * reset (the recovery monitor's provider quota retry too). When the wait stops holding before then (the agent moved to another
  * adapter or model option, or the retry was scheduled before that rule
  * existed), the retry would still keep the agent's task slot until the old
  * reset. Bring such retries forward to now so the due-retry promotion starts
  * them; the dispatch gate re-checks the limit when they run. A wait that still
  * holds keeps its time.
  */
+/** The recovery monitor's retry after a run failed on a provider quota (recovery service). */
+export const PROVIDER_QUOTA_RECOVERY_RETRY_REASON = "provider_quota_recovery";
+
 export async function advanceStaleProviderLimitRetries(
   db: Db,
   scope: { companyId?: string } = {},
   now = new Date(),
 ): Promise<string[]> {
   const waiting = await db
-    .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, retryOfRunId: heartbeatRuns.retryOfRunId })
+    .select({
+      id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, retryOfRunId: heartbeatRuns.retryOfRunId,
+      scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+    })
     .from(heartbeatRuns)
     .where(and(
       eq(heartbeatRuns.status, "scheduled_retry"),
-      eq(heartbeatRuns.scheduledRetryReason, AI_CONNECTION_POOL_WAIT_RETRY_REASON),
+      inArray(heartbeatRuns.scheduledRetryReason, [AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_QUOTA_RECOVERY_RETRY_REASON]),
       gt(heartbeatRuns.scheduledRetryAt, now),
       isNotNull(heartbeatRuns.retryOfRunId),
       scope.companyId ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
@@ -246,13 +252,19 @@ export async function advanceStaleProviderLimitRetries(
   const advanced: string[] = [];
   for (const retry of waiting) {
     try {
-      const [cancelled] = await db
+      const [previous] = await db
         .select({ errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, retry.retryOfRunId!))
         .limit(1);
-      if (cancelled?.errorCode !== "provider_limit_wait") continue;
-      const sourceRunId = text(parseObject(parseObject(cancelled.resultJson).providerLimitWait).sourceRunId);
+      // A wait retry follows the cancelled wake, which names the run that
+      // reported the limit. #312: a recovery retry follows the failed run
+      // itself, which is the limit evidence.
+      const sourceRunId = retry.scheduledRetryReason === PROVIDER_QUOTA_RECOVERY_RETRY_REASON
+        ? (previous ? retry.retryOfRunId : null)
+        : previous?.errorCode === "provider_limit_wait"
+          ? text(parseObject(parseObject(previous.resultJson).providerLimitWait).sourceRunId)
+          : null;
       if (!sourceRunId) continue;
       const [agent] = await db.select().from(agents).where(eq(agents.id, retry.agentId)).limit(1);
       if (!agent) continue;
