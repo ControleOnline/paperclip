@@ -59,6 +59,8 @@ export class FakeGitHub {
   redirectOrigin = API;
   /** paperclip#285: repositories the connector can no longer read (lost access). */
   hiddenRepos = new Set<string>();
+  /** paperclip#384: native blocked_by relations, dependent REST id -> blocker REST ids. */
+  blockedBy = new Map<number, number[]>();
   private seq = 1000;
   private bump = 0;
 
@@ -155,6 +157,7 @@ export class FakeGitHub {
       ...(issue.author ? { user: { login: issue.author } } : {}),
       parent_issue_url: this.parentUrl(issue),
       sub_issues_summary: { total: this.childrenOf(issue).length, completed: 0 },
+      issue_dependencies_summary: { blocked_by: (this.blockedBy.get(issue.id) ?? []).length, total_blocked_by: (this.blockedBy.get(issue.id) ?? []).length, blocking: 0, total_blocking: 0 },
     };
   }
 
@@ -263,6 +266,22 @@ export class FakeGitHub {
         if (child.parentId !== undefined) return json({ message: "Issue may only have one parent" }, 422);
         child.parentId = parent.id;
         return json(this.render(parent), 201);
+      }
+    }
+
+    const deps = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/dependencies\/blocked_by$/.exec(path);
+    if (deps) {
+      const repo = decodeURIComponent(deps[1] ?? "");
+      const dependent = [...this.issues.values()].find((i) => i.repo === repo && i.number === Number(deps[2]));
+      if (!dependent) return json({ message: "Not Found" }, 404);
+      const current = this.blockedBy.get(dependent.id) ?? [];
+      if (method === "GET") return json(current.map((id) => this.issues.get(id)).filter((i): i is FakeIssue => Boolean(i)).map((i) => this.render(i)));
+      if (method === "POST") {
+        const blockerId = Number(body.issue_id);
+        if (!this.issues.has(blockerId)) return json({ message: "Validation Failed" }, 422);
+        if (current.includes(blockerId)) return json({ message: "Dependency already exists" }, 422);
+        this.blockedBy.set(dependent.id, [...current, blockerId]);
+        return json(this.render(dependent), 201);
       }
     }
 

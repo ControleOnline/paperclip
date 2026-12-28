@@ -43,6 +43,8 @@ export interface GitHubRawIssue {
   parent_issue_url?: string | null;
   /** #311: total > 0 when the issue is a parent. */
   sub_issues_summary?: { total?: number; completed?: number } | null;
+  /** paperclip#384: native issue dependencies (blocked_by/blocking counts). */
+  issue_dependencies_summary?: { blocked_by?: number; total_blocked_by?: number; blocking?: number; total_blocking?: number } | null;
 }
 
 export interface GitHubRawComment {
@@ -389,6 +391,16 @@ export class GitHubClient {
   /** #311: the sub-issues of a parent. */
   async listSubIssues(repository: string, number: number, limit = 100): Promise<GitHubRawIssue[]> {
     return this.paginate<GitHubRawIssue>(`${repoPath(repository)}/issues/${number}/sub_issues?per_page=100`, limit);
+  }
+
+  /** paperclip#384: the issues this one is natively blocked by. */
+  async listBlockedBy(repository: string, number: number, limit = 100): Promise<GitHubRawIssue[]> {
+    return this.paginate<GitHubRawIssue>(`${repoPath(repository)}/issues/${number}/dependencies/blocked_by?per_page=100`, limit);
+  }
+
+  /** paperclip#384: marks the issue as blocked by another (REST id, not the number); it may live in another repository of the owner. */
+  async addBlockedBy(repository: string, number: number, blockerId: number): Promise<void> {
+    await this.request("POST", `${repoPath(repository)}/issues/${number}/dependencies/blocked_by`, { issue_id: blockerId });
   }
 
   async closeIssue(repository: string, number: number): Promise<void> {
