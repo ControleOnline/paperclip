@@ -53,8 +53,10 @@ const CHILDREN: Array<{ repo: string; number: number; title: string; labels?: st
 function seedPackage(env: Env, parentColumn: string): void {
   env.fake.addIssue({ number: 2255, title: "Parent package", labels: ["agent:developer", "agent:design-ux:prototype-accepted"], author: AGENT });
   env.fake.setColumn(2255, parentColumn);
+  // Copy the labels: the fake stores the array by reference, and an earlier
+  // test adding agent:developer must not leak into the next one.
   for (const child of CHILDREN) {
-    env.fake.addIssue({ number: child.number, repo: child.repo, title: child.title, labels: child.labels ?? [], author: AGENT });
+    env.fake.addIssue({ number: child.number, repo: child.repo, title: child.title, labels: [...(child.labels ?? [])], author: AGENT });
     env.fake.linkSubIssue(child.number, 2255, child.repo, "acme/app");
     env.fake.setColumn(child.number, "Backlog", child.repo);
   }
