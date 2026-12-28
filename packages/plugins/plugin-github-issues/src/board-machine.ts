@@ -78,6 +78,8 @@ const gatesAfterDeveloper = () => ["agent:developer:done", "agent:qa:accepted", 
 const own = (record: Record<string, string>, key: string): string | undefined => (Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined);
 const PROTOTYPE_REJECTED = ["agent:design-ux:prototype-rejected", "agent:design:prototype-rejected", "agent:ux:prototype-rejected"];
 const LIVE = new Set(["todo", "in_progress"]);
+/** paperclip#385: columns where a parent counts as admitted (its backlog children may join it). */
+const ADMITTED_PARENT_COLUMNS = new Set<string>(["ready", "working", "in review"]);
 const REOPENABLE = new Set(["backlog", "blocked", "done", "cancelled", "in_review"]);
 
 export type TaskStatus = "backlog" | "todo" | "in_progress" | "in_review" | "blocked" | "done" | "cancelled";
@@ -115,6 +117,8 @@ export interface BoardItem {
   block?: string | null;
   /** GitHub login that performed the last agent write on the issue (R16). */
   agentActorLogin?: string | null;
+  /** paperclip#385: "owner/repo#n" of the sub-issue parent, when there is one. */
+  parentKey?: string | null;
   task: BoardTask | null;
 }
 
@@ -1092,9 +1096,18 @@ export function checkInvariants(before: BoardState, after: BoardState, config: B
 
     // R10: Backlog / Blocked / human columns untouched (group promotion to Ready excepted).
     if (isHumanColumn(wasColumn, config)) {
-      const promotion = config.backlogPromotion.enabled && wasColumn === BOARD_COLUMNS.backlog && column === BOARD_COLUMNS.ready && !beforeReadyOpen;
+      const toReady = config.backlogPromotion.enabled && wasColumn === BOARD_COLUMNS.backlog && column === BOARD_COLUMNS.ready;
+      // paperclip#385: a child of an admitted parent joins its package on any board load.
+      const parentColumn = was.parentKey ? normalizeName(prior.get(normalizeName(was.parentKey))?.column ?? "") : "";
+      const completion = toReady && ADMITTED_PARENT_COLUMNS.has(parentColumn);
+      const promotion = toReady && (!beforeReadyOpen || completion);
       const moved = column !== wasColumn && !promotion;
-      const relabelled = JSON.stringify([...item.labels].map(normalizeName).sort()) !== JSON.stringify([...was.labels].map(normalizeName).sort());
+      const nowLabels = [...item.labels].map(normalizeName).sort();
+      const wasLabels = [...was.labels].map(normalizeName).sort();
+      // The completion may add the first stage label; anything else is a touch.
+      const added = nowLabels.filter((l) => !wasLabels.includes(l));
+      const onlyStageAdded = completion && wasLabels.every((l) => nowLabels.includes(l)) && added.length > 0 && stageRoles(added).length === added.length;
+      const relabelled = JSON.stringify(nowLabels) !== JSON.stringify(wasLabels) && !onlyStageAdded;
       // Task status is left out: an agent may finish its own run concurrently.
       const reassigned = (item.task?.assigneeRole ?? null) !== (was.task?.assigneeRole ?? null);
       if (moved || relabelled || reassigned) {
