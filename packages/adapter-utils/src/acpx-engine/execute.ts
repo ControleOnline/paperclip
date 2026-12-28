@@ -154,6 +154,7 @@ import type {
 } from "./run-contracts.js";
 import { createRunResourceLedger } from "./run-resource-ledger.js";
 import { acpxAccountingModel } from "./accounting-model.js";
+import { createClaudeTranscriptUsageTracker, type ClaudeTranscriptUsageTracker } from "./claude-transcript-usage.js";
 import { settleAcpRun, type SettlementSteps } from "./settlement-sequence.js";
 import {
   runAttempt,
@@ -3541,6 +3542,12 @@ function usageBreakdownsEqual(
   );
 }
 
+function breakdownHasTokens(breakdown: AcpRuntimeUsageBreakdown | null): boolean {
+  if (!breakdown) return false;
+  return asNumber(breakdown.inputTokens, 0) > 0 || asNumber(breakdown.outputTokens, 0) > 0
+    || asNumber(breakdown.cachedReadTokens, 0) > 0 || asNumber(breakdown.cachedWriteTokens, 0) > 0;
+}
+
 function usdCostAmount(cost: AcpRuntimeUsageCost | null | undefined): number | null {
   if (!cost || typeof cost.amount !== "number" || !Number.isFinite(cost.amount)) return null;
   if (cost.currency && cost.currency.trim().toUpperCase() !== "USD") return null;
@@ -5176,6 +5183,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       };
       let eventBreakdown: AcpRuntimeUsageBreakdown | null = null;
       let eventCostUsd: number | null = null;
+      // claude-agent-acp's in-turn usage_update carries only context occupancy.
+      // The session transcript holds the billed usage of each provider call, so
+      // checkpoints stay non-zero when the run ends before the prompt response (#185).
+      let transcriptUsage: ClaudeTranscriptUsageTracker | null = null;
       // Receipt persistence is fallible; retain the provider evidence before
       // calling the sink so the failure result can still return it to the host.
       let observedUsage: Pick<AdapterExecutionResult, "usage" | "usageBasis" | "costUsd" | "usageComplete"> = { usageComplete: false };
@@ -5273,6 +5284,16 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // attributed to this run alone.
         preTurnStatus = await readRuntimeStatus(runtime, sessionHandle);
         accountingModel = acpxAccountingModel(prepared.requestedModel, preTurnStatus, null);
+        if (prepared.acpxAgent === "claude") {
+          const claudeHome = prepared.env.HOME || os.homedir();
+          transcriptUsage = createClaudeTranscriptUsageTracker({
+            configDir: prepared.env.CLAUDE_CONFIG_DIR || path.join(claudeHome, ".claude"),
+            cwd: prepared.cwd,
+            sessionId: () => sessionHandle.backendSessionId ?? null,
+            startedAtMs: Date.now(),
+          });
+          await transcriptUsage.prime();
+        }
         // The prepare phase (prompt build + usage snapshot) finished; the turn
         // phase starts next.
         await emitPhase("prepare_turn", preparePhaseStart, "ok");
@@ -5499,7 +5520,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             if (event.type === "status" && event.tag === "usage_update") {
               eventBreakdown = event.breakdown ?? eventBreakdown;
               eventCostUsd = usdCostAmount(event.cost) ?? eventCostUsd;
-              const checkpoint = summarizeAcpxTurnUsage({ preStatus: preTurnStatus, postStatus: null, eventBreakdown, eventCostUsd });
+              const transcriptBreakdown = transcriptUsage && !breakdownHasTokens(eventBreakdown)
+                ? await transcriptUsage.poll() : null;
+              const checkpoint = summarizeAcpxTurnUsage({ preStatus: preTurnStatus, postStatus: null,
+                eventBreakdown: transcriptBreakdown ?? eventBreakdown, eventCostUsd });
               observedUsage = { usage: checkpoint.usage ?? undefined, costUsd: checkpoint.costUsd, usageBasis: "per_run", usageComplete: false };
               await ctx.onUsage?.({ ...billingFields, usage: checkpoint.usage ?? undefined, costUsd: checkpoint.costUsd,
                 model: accountingModel, usageBasis: "per_run", complete: false });
@@ -5608,12 +5632,22 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // Read usage before the settlement can discard runtime state.
         const postTurnStatus = await readRuntimeStatus(runtime, sessionHandle);
         accountingModel = acpxAccountingModel(prepared.requestedModel, preTurnStatus, postTurnStatus);
-        const turnUsage = summarizeAcpxTurnUsage({
+        let turnUsage = summarizeAcpxTurnUsage({
           preStatus: preTurnStatus,
           postStatus: postTurnStatus,
           eventBreakdown,
           eventCostUsd,
         });
+        // No receipt reached the runtime (failed, cancelled, or lost turn):
+        // settle the billed usage the transcript recorded rather than zero.
+        if (!turnUsage.usage && transcriptUsage) {
+          const transcriptBreakdown = await transcriptUsage.poll({ force: true });
+          if (transcriptBreakdown) {
+            const recovered = summarizeAcpxTurnUsage({ preStatus: null, postStatus: null,
+              eventBreakdown: transcriptBreakdown, eventCostUsd: null });
+            turnUsage = { ...turnUsage, usage: recovered.usage, usageDetail: recovered.usageDetail };
+          }
+        }
         // An interrupted stream is provisional unless the runtime supplies its
         // post-terminal receipt. An in-stream usage_update alone cannot close it.
         const usageComplete = !channelLost && (turnSucceeded || postTurnStatus?.usage != null);
