@@ -95,8 +95,14 @@ export interface ShadowRead {
   links: Map<string, TaskLink>;
   issues: Map<string, Issue>;
   roles: Map<string, string>;
-  /** After the pass: a column move the plugin issued but GitHub has not echoed yet. */
-  pendingMoves?: boolean;
+  /**
+   * After the pass: the column moves the plugin issued in this pass (key
+   * "owner/repo#n", normalized), which GitHub may not echo yet. Only these
+   * override the read column: a link's expectedExternalState can outlive its
+   * move (never cleared when the echo was already the base column), and
+   * reading it made the log report cards in columns they had left days ago.
+   */
+  pendingMoves?: ReadonlyMap<string, string>;
 }
 
 export function boardStateFromRead(read: ShadowRead): BoardState {
@@ -104,8 +110,8 @@ export function boardStateFromRead(read: ShadowRead): BoardState {
     const link = read.links.get(task.externalId) ?? null;
     const issue = link ? read.issues.get(link.issueId) ?? null : null;
     let column = task.envelope.projectColumn ? normalizeName(task.envelope.projectColumn) : null;
-    const expected = link?.expectedExternalState ? normalizeName(link.expectedExternalState) : null;
-    if (read.pendingMoves && expected && expected !== "closed") column = expected;
+    const moved = read.pendingMoves?.get(normalizeName(`${task.envelope.repository}#${task.envelope.number}`));
+    if (moved && moved !== "closed") column = moved;
     return {
       repository: task.envelope.repository,
       number: task.envelope.number,

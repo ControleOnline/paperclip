@@ -89,10 +89,11 @@ export const isParkedOnMonitor = (issue: Pick<Issue, "status" | "monitorNextChec
 const BOARD_FRESH_MS = 45 * 60_000;
 /**
  * paperclip#348: task statuses whose column the machine decides. Blocked
- * (external wait, agents-brain-community#591) and in_review (the configured
- * gate-checked hand-off) stay config-driven: the machine has no rule for them.
+ * (external wait, agents-brain-community#591) stays config-driven. in_review
+ * (the configured gate-checked hand-off) is decided only by R17: a parked card
+ * leaves Working; any other in_review verdict is no opinion.
  */
-const MACHINE_STATUSES = new Set(["in_progress", "done"]);
+const MACHINE_STATUSES = new Set(["in_progress", "done", "in_review"]);
 /** paperclip#348: columns the machine drives; elsewhere "no transition" is no opinion. */
 const MACHINE_COLUMNS = new Set(["ready", "working", "done"]);
 
@@ -143,6 +144,8 @@ export class SyncEngine {
    * column moves the plugin made applied on top), its machine config and the
    * cards admitted since that read. Enforce mode decides from these.
    */
+  /** paperclip#348: column moves the plugin issued in the current pass (shadow "after" state). */
+  private readonly passMoves = new Map<string, string>();
   private board: { state: BoardState; config: BoardConfig; roles: Map<string, string>; readAt: number; admitted: number } | null = null;
   private workingSnapshotAt = 0;
   private projectCache = new Map<string, ProjectItemState>();
@@ -544,6 +547,7 @@ export class SyncEngine {
     }
     entries = entries.filter((e) => this.inScope(e.repository));
     // paperclip#348 shadow mode: the read state before this pass acts.
+    this.passMoves.clear();
     const shadowBefore = await this.boardShadowState(entries, false);
     await this.rememberBoard(shadowBefore);
     // #311: loose issues with evident siblings enter as one package.
@@ -647,7 +651,7 @@ export class SyncEngine {
         links,
         issues,
         roles: agentRoles(agents),
-        pendingMoves: after,
+        pendingMoves: after ? this.passMoves : undefined,
       });
     } catch (error) {
       this.deps.ctx.logger.warn("[plugin] board-machine shadow read failed", { companyId: this.deps.companyId, error: errorOf(error).message });
@@ -724,6 +728,7 @@ export class SyncEngine {
       const verdict = machineColumnFor(board.state, `${link.repository}#${link.number}`, { column: link.baseSnapshot.stateName ?? null, task }, board.config);
       // A column the machine does not drive (Deploy HLG, Deploy, ...) with no
       // transition is no opinion: the configured move stays (#280 hand-on).
+      if (status === "in_review" && verdict?.transition !== "parkedToReady") return null;
       if (verdict && verdict.transition === "none" && !MACHINE_COLUMNS.has(verdict.column ?? "")) return null;
       return verdict;
     } catch (error) {
@@ -734,6 +739,7 @@ export class SyncEngine {
 
   /** A column move the plugin made: the cached board follows, so the next decision counts it. */
   boardMoved(link: TaskLink, column: string): void {
+    this.passMoves.set(normalizeName(`${link.repository}#${link.number}`), normalizeName(column));
     if (this.board) this.board.state = withColumn(this.board.state, `${link.repository}#${link.number}`, normalizeName(column));
   }
 

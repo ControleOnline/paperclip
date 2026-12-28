@@ -43,6 +43,7 @@ export const BOARD_RULES = {
   "R14-new-issue-in-backlog-autoadd-never-resets": "Issue nova nasce em Backlog; auto-add nunca reseta coluna de item existente.",
   "R15-human-working-stop-and-notify": "Task humana em Working capturada pelo Paperclip: parar e avisar o dono.",
   "R16-org-app-only-personal-login-flagged": "Agente só com GitHub App da organização; login pessoal é desvio detectável.",
+  "R17-parked-in-review-frees-working": "Task in_review estacionada no próprio estágio (monitor futuro, sem run e sem dono humano) não segura vaga: não ocupa o teto e sai de Working para Ready; volta pela admissão quando o monitor vence.",
 } as const;
 
 export type RuleId = keyof typeof BOARD_RULES;
@@ -273,6 +274,16 @@ export function parkedOnMonitor(status: string, monitorAt: Date | string | null 
   return status === "todo" && at !== null && at > nowMs;
 }
 
+/**
+ * R17: a task an agent left in_review on its own stage, parked on a future
+ * monitor with no run, is not live work either. Only "in_review": a todo uses
+ * parkedOnMonitor (the legacy count shares it), DevOps is excluded by the caller.
+ */
+export function parkedInReview(task: Pick<BoardTask, "status" | "monitorAt" | "activeRun" | "humanOwned">, nowMs: number): boolean {
+  const at = toMs(task.monitorAt);
+  return task.status === "in_review" && !task.activeRun && !task.humanOwned && at !== null && at > nowMs;
+}
+
 /** Role key of a stage label name: legacy Design/UX names fold into design-ux. */
 export function roleKey(name: string): string {
   const key = normalizeName(name).replace(/^@/, "");
@@ -433,7 +444,7 @@ function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
   const task = item.task;
   // R07: DevOps never parks on a monitor before Deploy; its monitor does not exempt it.
   const devopsBeforeDeploy = task?.assigneeRole === "devops" && !DEPLOY_COLUMNS.has(column ?? "");
-  const parked = !!task && !devopsBeforeDeploy && parkedOnMonitor(task.status, task.monitorAt, nowMs);
+  const parked = !!task && !devopsBeforeDeploy && (parkedOnMonitor(task.status, task.monitorAt, nowMs) || parkedInReview(task, nowMs));
   const humanWorking = column === BOARD_COLUMNS.working && (item.humanAssignees?.length ?? 0) > 0;
   let owner: OwnerDecision | null = null;
   return {
@@ -719,7 +730,13 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
     if (task.assigneeRole === "devops") return none(v, "DevOps run without the gates: re-routed when it ends", "R07-gates-complete-wake-devops-handoff-in-review");
     return none(v, "work running", "R05-working-stays-until-in-review");
   }
-  if (v.parked) return none(v, "parked on a future monitor: no slot", "R08-ceiling-counts-whole-working-column");
+  if (v.parked) {
+    // R17: a card parked in_review leaves Working, so the column shows only live work.
+    if (task.status === "in_review") {
+      return transition(v, "parkedToReady", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.ready, ruleId: "R17-parked-in-review-frees-working" }]);
+    }
+    return none(v, "parked on a future monitor: no slot", "R08-ceiling-counts-whole-working-column");
+  }
   const sameOwner = task.assigneeRole === role;
   const pendingLabels = labelActions(v, role, "R05-working-stays-until-in-review").length > 0;
   if (sameOwner && task.status === "todo" && !pendingLabels) {
@@ -1056,7 +1073,9 @@ export function checkInvariants(before: BoardState, after: BoardState, config: B
     if (!was || was === item) continue;
 
     // R05: Working never goes back to Ready (or Backlog) between gates.
-    if (wasColumn === BOARD_COLUMNS.working && (column === BOARD_COLUMNS.ready || column === BOARD_COLUMNS.backlog)) {
+    // R17: a card parked in_review is the one exception (it was not between gates).
+    const parkedOut = column === BOARD_COLUMNS.ready && !!was.task && parkedInReview(was.task, nowMs);
+    if (wasColumn === BOARD_COLUMNS.working && (column === BOARD_COLUMNS.ready || column === BOARD_COLUMNS.backlog) && !parkedOut) {
       violations.push({ ruleId: "R05-working-stays-until-in-review", key, message: `Working -> ${column}` });
     }
 
