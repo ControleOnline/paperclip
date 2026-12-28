@@ -159,6 +159,14 @@ export interface TaskLink {
   deployRouted?: string | null;
   /** paperclip#348: issue id already returned once from a finished round left in Working with no stage label. */
   strandedReopened?: string | null;
+  /**
+   * agents-brain-community#591: set when this plugin itself moved the card to
+   * Blocked because the agent marked its task blocked (external wait). Such a
+   * Blocked is the agent's, not a person's: a stage-label hand-off to another
+   * agent ends it (see SyncEngine.agentBlockEnded). Cleared when the card
+   * leaves Blocked. A card a person put in Blocked never carries it.
+   */
+  agentBlocked?: { at: string; agentId: string | null } | null;
   expectedExternalState: string | null;
   status: LinkStatus;
   statusBeforePause: LinkStatus | null;
