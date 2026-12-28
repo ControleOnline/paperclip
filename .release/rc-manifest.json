@@ -1,13 +1,13 @@
 {
-  "branch": "rc/348-4",
-  "baseMaster": "733c1c297f64177c8c0692db61a90599c73e3abe",
-  "stackedOn": "rc/203-rc.2 (733c1c297f64177c8c0692db61a90599c73e3abe, installed 2026-12-27 17:56 -03)",
+  "branch": "rc/348-5",
+  "baseMaster": "7bc04c3e5977e53353e85fdb739a2474b62d4b2b",
+  "stackedOn": "rc/348-4 (7bc04c3e5977e53353e85fdb739a2474b62d4b2b, installed 2026-12-27 21:26Z)",
   "baseNote": "Cut on the installed payload SHA so installing this RC keeps everything already in production. Governance repo: gates complete -> publish same round. Other controleonline merges intentionally NOT included.",
   "tasks": [
     "ControleOnline/paperclip#348"
   ],
   "composition": {
-    "ControleOnline/paperclip#348 (PR #361)": "cherry-pick -x -m1 14a8c88be482b50dee94fe47edbfeb39fbcf8fb9 (finished task left with no stage label in an open column returns to todo; heal tasks already stranded in Working, once per task)"
+    "ControleOnline/paperclip#348 (PR #365)": "cherry-pick -x -m1 8bcfc06dfb3b91b1e6872ebbdbeaf4e0549b9e8e (pure board decision machine decideBoard R01-R16 + shadow mode in sync, log only)"
   },
   "frozen": true
 }
