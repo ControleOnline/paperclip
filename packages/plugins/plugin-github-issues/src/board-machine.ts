@@ -7,7 +7,7 @@ import {
   shouldLabelNotApplicable,
   type DesignPolicy,
 } from "./design.js";
-import { repositoryMatches } from "./routing.js";
+import { developerDelivered, repositoryMatches } from "./routing.js";
 
 /**
  * paperclip#348: the board as ONE pure, deterministic decision.
@@ -301,7 +301,7 @@ export function stageLabel(role: string): string {
 export function gatesComplete(labels: Iterable<string>, policy: DesignPolicy = DEFAULT_DESIGN_POLICY): boolean {
   const list = [...labels].map(normalizeName);
   const set = new Set(list);
-  return designReleaseGateSatisfied(list, policy) && set.has("agent:developer:done") && set.has("agent:qa:accepted") && set.has("agent:security:accepted");
+  return designReleaseGateSatisfied(list, policy) && developerDelivered(list) && set.has("agent:qa:accepted") && set.has("agent:security:accepted");
 }
 
 function isHumanColumn(column: string | null, config: BoardConfig): boolean {
@@ -388,7 +388,7 @@ export function ownerOf(item: Pick<BoardItem, "repository" | "labels" | "title" 
   }
   const extraRules: RuleId[] = strayDevops.length ? ["R07-gates-complete-wake-devops-handoff-in-review"] : [];
   // Design/UX approves the implemented screen once QA and Security accepted (#647).
-  if (set.has("agent:developer:done") && set.has("agent:qa:accepted") && set.has("agent:security:accepted") && !designReleaseGateSatisfied(labels, config.design)) {
+  if (developerDelivered([...set]) && set.has("agent:qa:accepted") && set.has("agent:security:accepted") && !designReleaseGateSatisfied(labels, config.design)) {
     return decision("design-ux", ["R06-pipeline-rejection-returns-to-developer", ...extraRules], "QA and Security accepted: Design/UX approves the implemented screen", strayDevops);
   }
   // Repository rule: the first owner only (no delivery progress yet).
@@ -403,7 +403,7 @@ export function ownerOf(item: Pick<BoardItem, "repository" | "labels" | "title" 
   const add = notApplicable ? [notApplicable] : [];
   const rules: RuleId[] = ["R06-pipeline-rejection-returns-to-developer", ...extraRules];
   if (!designOk) return decision("design-ux", rules, "design-first: no accepted prototype", strayDevops);
-  if (!set.has("agent:developer:done")) return decision(progressed ? "developer" : roleKey(config.defaultRole), rules, "developer gate missing", strayDevops, add);
+  if (!developerDelivered([...set])) return decision(progressed ? "developer" : roleKey(config.defaultRole), rules, "developer gate missing", strayDevops, add);
   if (!set.has("agent:qa:accepted")) return decision("qa", rules, "QA gate missing", strayDevops, add);
   return decision("security", rules, "Security gate missing", strayDevops, add);
 }
