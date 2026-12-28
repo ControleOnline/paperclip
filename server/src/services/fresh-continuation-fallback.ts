@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
-  agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
+  activityLog, agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
@@ -28,6 +28,8 @@ import { readRunCancellation } from "./run-cancellation.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isPersonOwnedFailureCode } from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
+import { AUTOMATIC_CONTINUATION_CEILING_ACTION, AUTOMATIC_CONTINUATION_CEILING_REASON, AUTOMATIC_CONTINUATION_CHAIN_CEILING,
+  AUTOMATIC_CONTINUATION_CHAIN_WINDOW_MS, readAutomaticContinuationCeiling } from "./recovery/continuation-chain-ceiling.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
 
@@ -547,6 +549,35 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (!ownsBlock) return { kind: "person_owned", reason: "blocked_by_another_decision" };
     const readiness = await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx);
     if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
+  }
+
+  // (c0) Bounded per task and agent across chains (#197): each continuation
+  // starts a new run with a fresh transient-retry budget, so a cause that can
+  // never succeed would loop forever under the hourly cap below. After
+  // AUTOMATIC_CONTINUATION_CHAIN_CEILING failed chains in a row with no issue
+  // progress, the task is left to a person in the existing "automatic recovery
+  // stopped" blocked state. A person's Retry, comment or agent configuration
+  // change starts the count again.
+  if (!personAsked) {
+    const ceiling = await readAutomaticContinuationCeiling(tx, { companyId, issueId: issue.id, agentId: run.agentId, now });
+    if (ceiling.engaged) {
+      const [announced] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
+        eq(activityLog.action, AUTOMATIC_CONTINUATION_CEILING_ACTION), eq(activityLog.agentId, run.agentId),
+        gt(activityLog.createdAt, ceiling.since))).limit(1);
+      if (!announced) {
+        await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR,
+          action: AUTOMATIC_CONTINUATION_CEILING_ACTION, entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
+          details: { reason: AUTOMATIC_CONTINUATION_CEILING_REASON, failedResets: ceiling.failedResets,
+            ceiling: AUTOMATIC_CONTINUATION_CHAIN_CEILING, windowMs: AUTOMATIC_CONTINUATION_CHAIN_WINDOW_MS,
+            sourceRunId: run.id, failureCode: run.errorCode ?? null,
+            message: `Automatic recovery stopped after ${ceiling.failedResets} failed attempts in a row with no progress. `
+              + "Fix the cause (for example the agent's provider credentials), then retry or comment to continue." } });
+        logger.warn({ runId: run.id, issueId: issue.id, agentId: run.agentId, failedResets: ceiling.failedResets },
+          "Automatic continuation ceiling reached; task left for a person");
+      }
+      return { kind: "person_owned", reason: AUTOMATIC_CONTINUATION_CEILING_REASON };
+    }
   }
 
   // (c) Bounded per task: the restart lane's hourly cap, then back off.
