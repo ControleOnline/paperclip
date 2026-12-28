@@ -16,7 +16,7 @@ import { PackageGrouper } from "./package-grouper.js";
 import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, shadowReport } from "./board-shadow.js";
-import { machineColumnFor, occupancy, parkedOnMonitor, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
+import { decideBoard, machineColumnFor, occupancy, parkedOnMonitor, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -605,6 +605,7 @@ export class SyncEngine {
     stats.reconciled = await this.reconcile(passed);
     await this.promoteBacklog();
     await this.runBoardShadow(entries, shadowBefore);
+    await this.sweepParked();
     if (stats.errors === 0) {
       // A clean sync clears the error the last failure left behind, as the Jira connector does.
       this.health.lastError = null;
@@ -734,6 +735,46 @@ export class SyncEngine {
     } catch (error) {
       this.deps.ctx.logger.warn("[plugin] board-machine decision failed", { companyId: this.deps.companyId, externalKey: link.externalKey, error: errorOf(error).message });
       return null;
+    }
+  }
+
+  /**
+   * paperclip#348 R17 sweep: the in_review hand-off runs once per status
+   * change, so a card parked before R17 shipped (app-community#2255) kept its
+   * Working slot on GitHub. Each pass applies the machine's parkedToReady
+   * moves from the fresh board read; nothing else is moved here.
+   */
+  private async sweepParked(): Promise<void> {
+    const board = this.freshBoard();
+    if (!board || !outboundAllowed(this.deps.config) || !this.deps.config.writeBack.projectStatus) return;
+    let wanted: Map<string, string>;
+    try {
+      wanted = new Map();
+      for (const t of decideBoard(board.state, board.config).transitions) {
+        if (t.name !== "parkedToReady") continue;
+        const move = t.actions.find((a) => a.kind === "moveColumn");
+        if (move?.kind === "moveColumn") wanted.set(t.key, move.to);
+      }
+    } catch (error) {
+      this.deps.ctx.logger.warn("[plugin] board-machine parked sweep failed", { companyId: this.deps.companyId, error: errorOf(error).message });
+      return;
+    }
+    for (let offset = 0, page = 0; wanted.size > 0 && page < 100; page += 1, offset += 1000) {
+      const batch = await this.links.list(1000, offset);
+      if (batch.length === 0) break;
+      for (const link of batch) {
+        const key = normalizeName(`${link.repository}#${link.number}`);
+        const column = wanted.get(key);
+        if (!column || link.status === "unlinked") continue;
+        wanted.delete(key);
+        await this.safeOutbound(async () => {
+          const from = link.baseSnapshot.stateName ?? null;
+          const moved = await this.outbound.machineMove(link, column);
+          if (!moved) return;
+          await this.links.save(link);
+          this.deps.ctx.logger.info("[plugin] board-machine parked to ready", { companyId: this.deps.companyId, externalKey: link.externalKey, from, column: moved, ruleId: "R17-parked-in-review-frees-working" });
+        });
+      }
     }
   }
 
