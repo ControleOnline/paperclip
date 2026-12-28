@@ -949,6 +949,52 @@ export function applyTransition(item: BoardItem, t: BoardTransition, now: string
   return { item: next, published };
 }
 
+/** paperclip#348 cut-over: the column the machine decides for one card. */
+export interface ColumnVerdict {
+  /** Normalized column the card ends in (its current one when nothing moves). */
+  column: string | null;
+  transition: string;
+  ruleIds: RuleId[];
+}
+
+/**
+ * paperclip#348 cut-over: the column the machine decides for one card after
+ * its task changed (status, assignee, run). Pure: the state is patched in a
+ * copy (current column from the link, new task fields), decideBoard() runs on
+ * the whole board (the ceiling needs it) and only this card's transition is
+ * applied. Null when the card is not in the state: no opinion.
+ */
+export function machineColumnFor(
+  state: BoardState,
+  key: string,
+  patch: { column?: string | null; task?: BoardTask | null },
+  config: BoardConfig,
+): ColumnVerdict | null {
+  const wanted = normalizeName(key);
+  const index = state.items.findIndex((i) => itemKey(i) === wanted);
+  if (index < 0) return null;
+  const item = state.items[index]!;
+  const patched: BoardItem = {
+    ...item,
+    column: patch.column !== undefined ? patch.column : item.column,
+    task: patch.task !== undefined ? patch.task : item.task,
+  };
+  const items = state.items.slice();
+  items[index] = patched;
+  const decision = decideBoard({ ...state, items }, config);
+  const t = decision.transitions.find((x) => x.key === wanted);
+  const current = patched.column ? normalizeName(patched.column) : null;
+  if (!t || t.name === "none") return { column: current, transition: "none", ruleIds: t?.ruleIds ?? [] };
+  const applied = applyTransition(patched, t, state.now, { publish: false }).item;
+  return { column: applied.column ? normalizeName(applied.column) : null, transition: t.name, ruleIds: t.ruleIds };
+}
+
+/** Copy of the state with one card moved (what an applied column move leaves). */
+export function withColumn(state: BoardState, key: string, column: string): BoardState {
+  const wanted = normalizeName(key);
+  return { ...state, items: state.items.map((i) => (itemKey(i) === wanted ? { ...i, column } : i)) };
+}
+
 export function applyDecision(state: BoardState, decision: BoardDecision, options: ApplyOptions = {}): BoardState {
   const byKey = new Map(decision.transitions.map((t) => [t.key, t] as const));
   let lastPublicationAt = state.lastPublicationAt ?? null;

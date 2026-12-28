@@ -20,6 +20,14 @@ export interface OutboundDeps {
   instanceId: string;
   now: () => Date;
   projectItemId: (link: TaskLink) => Promise<string | null>;
+  /**
+   * paperclip#348 cut-over: the column the board machine decides for this
+   * card now that its task is `status`. Null = no opinion (shadow mode, no
+   * fresh board read, card unknown): the configured transition applies.
+   */
+  boardColumn?: (link: TaskLink, issue: Issue, status: string) => ColumnVerdict | null;
+  /** Records a column move the machine allowed, so the next decision sees it. */
+  boardMoved?: (link: TaskLink, column: string) => void;
 }
 
 export function issueUrl(config: GitHubConnectorConfig, issue: Pick<Issue, "id" | "identifier">): string | null {
@@ -203,6 +211,25 @@ export class OutboundEngine {
     // Done/closed: projecting Done hid every homologated RC from the owner.
     const homologation = status === "done" && wb.projectStatus ? await this.inFrozenRc(link) : false;
     if (homologation && mapping) mapping = { ...mapping, column: HOMOLOGATION_COLUMN };
+    // paperclip#348 cut-over: the board machine is the authority for the
+    // column. A configured move the machine does not decide is redirected to
+    // the machine's column, or dropped when the card stays where it is (e.g.
+    // Done while the issue is open and not in production, R07/R12).
+    let machineHeld = false;
+    if (wb.projectStatus && mapping?.column) {
+      const verdict = this.deps.boardColumn?.(link, issue, status) ?? null;
+      const current = normalizeName(link.baseSnapshot.stateName ?? "");
+      if (verdict && verdict.column !== normalizeName(mapping.column)) {
+        machineHeld = true;
+        const target = verdict.column && verdict.column !== current ? verdict.column : null;
+        this.deps.ctx.logger.info("[plugin] board-machine decides column", {
+          externalKey: link.externalKey, status, configured: mapping.column, machine: verdict.column, transition: verdict.transition, ruleIds: verdict.ruleIds,
+        });
+        // The machine's own move carries no fromColumns guard: it already
+        // applied R05/R10 (Working stays, human columns untouched).
+        mapping = { ...mapping, column: target, fromColumns: null };
+      }
+    }
     const closureBlocked = status === "done" && !wb.allowPaperclipClosure && !homologation;
     let note: string | null = null;
     if (wb.projectStatus && mapping) {
@@ -214,6 +241,7 @@ export class OutboundEngine {
           externalKey: link.externalKey, status, column: mapping.column, from: link.baseSnapshot.stateName, moved,
         });
         if (moved) {
+          this.deps.boardMoved?.(link, moved);
           link.expectedExternalState = moved;
           stampHandOn(link, moved);
           result.transitioned = moved;
@@ -227,7 +255,7 @@ export class OutboundEngine {
     }
     if (homologation) {
       note = "Paperclip marked the work done and the issue is in a frozen RC: it waits in In Review for homologation.";
-    } else if (status === "done" && wb.projectStatus && wb.allowPaperclipClosure) {
+    } else if (status === "done" && wb.projectStatus && wb.allowPaperclipClosure && !machineHeld) {
       await this.deps.client.closeIssue(link.repository, link.number);
       link.expectedExternalState = "closed";
       result.transitioned ??= "closed";

@@ -16,7 +16,8 @@ import { PackageGrouper } from "./package-grouper.js";
 import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 import { parkedOnMonitor, type BoardState } from "./board-machine.js";
-import { agentRoles, boardConfigFromConnector, boardStateFromRead, shadowReport } from "./board-shadow.js";
+import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, shadowReport } from "./board-shadow.js";
+import { machineColumnFor, occupancy, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -85,6 +86,17 @@ const createdMs = (issue: { createdAt: Date | string }) => new Date(issue.create
 /** A todo parked on a future monitor waits; it is not live work (#203, paperclip#348). */
 export const isParkedOnMonitor = (issue: Pick<Issue, "status" | "monitorNextCheckAt">, now = Date.now()) =>
   parkedOnMonitor(issue.status, issue.monitorNextCheckAt, now);
+/** paperclip#348: an enforce-mode decision uses a board read at most this old (a poll is ~15 min). */
+const BOARD_FRESH_MS = 45 * 60_000;
+/**
+ * paperclip#348: task statuses whose column the machine decides. Blocked
+ * (external wait, agents-brain-community#591) and in_review (the configured
+ * gate-checked hand-off) stay config-driven: the machine has no rule for them.
+ */
+const MACHINE_STATUSES = new Set(["in_progress", "done"]);
+/** paperclip#348: columns the machine drives; elsewhere "no transition" is no opinion. */
+const MACHINE_COLUMNS = new Set(["ready", "working", "done"]);
+
 /** Most divergences/violations listed in one board-machine shadow log line. */
 const SHADOW_LOG_LIMIT = 10;
 /** Columns whose live tasks never occupy the global maxWorking cap (#203). */
@@ -127,6 +139,12 @@ export class SyncEngine {
   private stageWaiting = Number.POSITIVE_INFINITY;
   /** Working-column issue ids for this pass (#203); null = read again. */
   private workingSnapshot: Set<string> | null = null;
+  /**
+   * paperclip#348 cut-over: the last full board read (refreshed every poll,
+   * column moves the plugin made applied on top), its machine config and the
+   * cards admitted since that read. Enforce mode decides from these.
+   */
+  private board: { state: BoardState; config: BoardConfig; roles: Map<string, string>; readAt: number; admitted: number } | null = null;
   private workingSnapshotAt = 0;
   private projectCache = new Map<string, ProjectItemState>();
   private commentCache = new Map<string, ExternalComment[]>();
@@ -157,6 +175,8 @@ export class SyncEngine {
       instanceId: engine.instanceId,
       now: deps.now,
       projectItemId: (link) => engine.projectItemId(link),
+      boardColumn: (link, issue, status) => engine.boardColumn(link, issue, status),
+      boardMoved: (link, column) => engine.boardMoved(link, column),
     });
     engine.serviceAccountLogin = await engine.resolveServiceAccount();
     return engine;
@@ -526,6 +546,7 @@ export class SyncEngine {
     entries = entries.filter((e) => this.inScope(e.repository));
     // paperclip#348 shadow mode: the read state before this pass acts.
     const shadowBefore = await this.boardShadowState(entries, false);
+    await this.rememberBoard(shadowBefore);
     // #311: loose issues with evident siblings enter as one package.
     const packageHeld = await this.groupPackages(entries);
     // Highest priority first, so a free slot goes to it: the agent's place in
@@ -651,10 +672,65 @@ export class SyncEngine {
       if (!after) return;
       const agents = await this.shadowAgents();
       const report = shadowReport(before, after, boardConfigFromConnector(this.deps.config, agents), SHADOW_LOG_LIMIT);
-      this.deps.ctx.logger.info("[plugin] board-machine shadow", { companyId: this.deps.companyId, ...report });
+      this.deps.ctx.logger.info("[plugin] board-machine shadow", { companyId: this.deps.companyId, mode: this.machineMode, ...report });
+      await this.rememberBoard(after);
     } catch (error) {
       this.deps.ctx.logger.warn("[plugin] board-machine shadow failed", { companyId: this.deps.companyId, error: errorOf(error).message });
     }
+  }
+
+  /** paperclip#348: "enforce" unless the config switches the machine back to shadow. */
+  private get machineMode(): "enforce" | "shadow" {
+    return this.deps.config.boardMachine?.mode === "shadow" ? "shadow" : "enforce";
+  }
+
+  /** Keeps a fresh board read for enforce mode; a failed read leaves none (legacy rules apply). */
+  private async rememberBoard(state: BoardState | null): Promise<void> {
+    if (!state) {
+      this.board = null;
+      return;
+    }
+    try {
+      const agents = await this.shadowAgents();
+      const roles = agentRoles(agents);
+      this.board = { state, config: boardConfigFromConnector(this.deps.config, agents, roles), roles, readAt: this.deps.now().getTime(), admitted: 0 };
+    } catch {
+      this.board = null;
+    }
+  }
+
+  /** The board read enforce mode may decide from: fresh (within BOARD_FRESH_MS) or none. */
+  private freshBoard(): NonNullable<SyncEngine["board"]> | null {
+    if (this.machineMode !== "enforce" || !this.board) return null;
+    return this.deps.now().getTime() - this.board.readAt <= BOARD_FRESH_MS ? this.board : null;
+  }
+
+  /**
+   * paperclip#348 cut-over: the column the machine decides for a hand-on /
+   * hand-off, for the statuses in MACHINE_STATUSES. Any failure = no opinion.
+   */
+  boardColumn(link: TaskLink, issue: Issue, status: string): ColumnVerdict | null {
+    if (!MACHINE_STATUSES.has(status)) return null;
+    const board = this.freshBoard();
+    if (!board) return null;
+    try {
+      // The event itself is the run boundary: in_progress is the real start
+      // (checkout), done is the end of the round even if the run id lingers.
+      const task = { ...boardTask(issue, board.roles), status: status as TaskStatus, activeRun: status === "in_progress" };
+      const verdict = machineColumnFor(board.state, `${link.repository}#${link.number}`, { column: link.baseSnapshot.stateName ?? null, task }, board.config);
+      // A column the machine does not drive (Deploy HLG, Deploy, ...) with no
+      // transition is no opinion: the configured move stays (#280 hand-on).
+      if (verdict && verdict.transition === "none" && !MACHINE_COLUMNS.has(verdict.column ?? "")) return null;
+      return verdict;
+    } catch (error) {
+      this.deps.ctx.logger.warn("[plugin] board-machine decision failed", { companyId: this.deps.companyId, externalKey: link.externalKey, error: errorOf(error).message });
+      return null;
+    }
+  }
+
+  /** A column move the plugin made: the cached board follows, so the next decision counts it. */
+  boardMoved(link: TaskLink, column: string): void {
+    if (this.board) this.board.state = withColumn(this.board.state, `${link.repository}#${link.number}`, normalizeName(column));
   }
 
   private defer(reason: string, key: string): void {
@@ -848,7 +924,10 @@ export class SyncEngine {
       this.deferred.set(deferral, keys);
       return "skipped";
     }
-    return this.importTask(task, designNa);
+    const outcome = await this.importTask(task, designNa);
+    // paperclip#348: an admission takes a slot until the next board read sees it.
+    if (this.board && (outcome === "created" || outcome === "linked_existing")) this.board.admitted += 1;
+    return outcome;
   }
 
   /** Place of the agent in admission.stages (lower first); agents outside the list are not gated. */
@@ -1041,7 +1120,12 @@ export class SyncEngine {
     if (this.isDeployRoute(task, route)) return null;
     const companyId = this.deps.companyId;
     const exclusive = exclusiveAgent ? findAgentByName(agents, exclusiveAgent) : null;
-    if (maxWorking && route.agentId !== exclusive?.id && (await this.workingOccupancy(agents, maxWorking)).total >= maxWorking) {
+    // paperclip#348 cut-over: the ceiling is the machine's occupancy (whole
+    // Working column, reserved Ready, monitors and SysAdmin out, R08) plus the
+    // cards admitted since that read. Without a fresh read, the legacy count.
+    const board = this.freshBoard();
+    const occupied = async () => (board ? occupancy(board.state, board.config) + board.admitted : (await this.workingOccupancy(agents, maxWorking!)).total);
+    if (maxWorking && route.agentId !== exclusive?.id && (await occupied()) >= maxWorking) {
       const stage = stages.length > 0 ? this.stageRank(route.agentId, agents) : Number.POSITIVE_INFINITY;
       if (Number.isFinite(stage)) this.stageWaiting = Math.min(this.stageWaiting, stage);
       return "working_limit";
