@@ -122,6 +122,7 @@ export function boardStateFromRead(read: ShadowRead): BoardState {
       inProject: column ? true : null,
       labels: task.labels.map(normalizeName),
       humanAssignees: cardHumans(read.config, task, link),
+      parentKey: task.envelope.parentKey ?? null,
       task: issue ? boardTask(issue, read.roles) : null,
     };
   });
