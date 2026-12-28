@@ -159,6 +159,8 @@ export interface TaskLink {
   deployRouted?: string | null;
   /** paperclip#348: issue id already returned once from a finished round left in Working with no stage label. */
   strandedReopened?: string | null;
+  /** paperclip#348 class (a): when a blocked task on a Ready/Working card was last returned to todo (ISO). */
+  blockedReactivatedAt?: string | null;
   expectedExternalState: string | null;
   status: LinkStatus;
   statusBeforePause: LinkStatus | null;
