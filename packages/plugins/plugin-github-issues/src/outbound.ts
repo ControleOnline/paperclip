@@ -187,7 +187,13 @@ export class OutboundEngine {
     const effect = `status:${status}:${new Date(issue.updatedAt).toISOString()}`;
     if (link.outboundKeys.includes(`${link.id}:${effect}`)) return result;
     let mapping = wb.transitions.find((t) => t.paperclipStatus === status);
-    if (mapping && (mapping.onlyAgents.length > 0 || mapping.excludeAgents.length > 0)) {
+    // paperclip#348 R17: a task parked in_review on its own stage (future
+    // monitor, no run) leaves Working whatever in_review maps to: the machine
+    // decides it, so a parked card never holds a Working slot on GitHub.
+    const parkedOut = wb.projectStatus && status === "in_review" ? this.deps.boardColumn?.(link, issue, status) ?? null : null;
+    if (parkedOut?.transition === "parkedToReady" && parkedOut.column) {
+      mapping = { paperclipStatus: status, addLabels: [], removeLabels: [], column: parkedOut.column, onlyAgents: [], excludeAgents: [], requireLabels: [], fromColumns: null };
+    } else if (mapping && (mapping.onlyAgents.length > 0 || mapping.excludeAgents.length > 0)) {
       // #280: hand-on is for workers, hand-off to In Review/Done is DevOps.
       const agent = issue.assigneeAgentId
         ? await this.deps.ctx.agents.get(issue.assigneeAgentId, this.deps.companyId).catch(() => null)
