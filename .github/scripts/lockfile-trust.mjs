@@ -41,6 +41,11 @@ export const REFRESH_PR_AUTHOR = 'github-actions[bot]';
 // GitHub commits and signs Dependabot commits as web-flow. A verified signature proves only who
 // committed, and anyone can set the author field, so require GitHub as the committer as well.
 export const GITHUB_COMMITTER_LOGIN = 'web-flow';
+// The refresh workflow runs only upstream (ControleOnline/paperclip#199), so a fork has no bot to
+// renew the reporting-lock proof after its own merges change pnpm-lock.yaml. Forks admit a proof
+// PR only when it exactly admits the lock already on the base branch (ControleOnline/paperclip#174).
+export const UPSTREAM_REPOSITORY = 'paperclipai/paperclip';
+export const EMPTY_SHA256 = createHash('sha256').update('').digest('hex');
 
 const RECREATE_HINT = 'Comment `@dependabot recreate` so Dependabot rebuilds the lockfile, instead of merging or editing it by hand.';
 
@@ -74,7 +79,22 @@ export function findDependabotLockCommit({ lockBlob, commits, lockBlobAt }) {
  * its exact bytes, or to null.
  * @returns {{ allowed: boolean, writer: 'none' | 'dependabot' | 'refresh-bot', reason: string }}
  */
-export function classifyPullRequest({ changedPaths, author, headRepo, baseRepo, headRef, dependabotLockCommits = {} }) {
+/**
+ * True when a fork PR's reporting-lock proof admits, unchanged, the root lock the PR inherits from
+ * its base branch: no lockfile edit, an empty correction patch and input = output = that lock's hash.
+ * Such a proof grants nothing the base branch's own reviewers did not already merge.
+ * @param {{ lockSha256?: string, proof?: any, patchEmpty?: boolean } | undefined} forkProof
+ */
+export function isForkBaseLockAdmission({ changedPaths, changedLockfiles, forkProof }) {
+  if (!forkProof || changedLockfiles.length > 0) return false;
+  if (!changedPaths.includes(REPORT_LOCK_FILES[0]) || !forkProof.patchEmpty) return false;
+  const { lockSha256, proof } = forkProof;
+  return typeof lockSha256 === 'string' && /^[0-9a-f]{64}$/.test(lockSha256)
+    && proof?.inputSha256 === lockSha256 && proof?.outputSha256 === lockSha256
+    && proof?.patchSha256 === EMPTY_SHA256;
+}
+
+export function classifyPullRequest({ changedPaths, author, headRepo, baseRepo, headRef, dependabotLockCommits = {}, forkProof }) {
   const changedLockfiles = LOCKFILES.filter((file) => changedPaths.includes(file));
   const proofChanged = changedPaths.some((file) => REPORT_LOCK_FILES.includes(file));
   if (changedLockfiles.length === 0 && !proofChanged) {
@@ -84,6 +104,12 @@ export function classifyPullRequest({ changedPaths, author, headRepo, baseRepo, 
   const sameRepo = Boolean(headRepo) && headRepo === baseRepo;
   if (sameRepo && author === REFRESH_PR_AUTHOR && headRef === REFRESH_BRANCH) {
     return { allowed: true, writer: 'refresh-bot', reason: 'The lockfile refresh workflow opened this pull request.' };
+  }
+
+  if (sameRepo && baseRepo !== UPSTREAM_REPOSITORY
+    && isForkBaseLockAdmission({ changedPaths, changedLockfiles, forkProof })) {
+    return { allowed: true, writer: 'fork-proof',
+      reason: `The reporting-lock proof admits the base branch's ${LOCKFILE} unchanged.` };
   }
 
   if (sameRepo && author === DEPENDABOT_LOGIN) {
@@ -172,9 +198,23 @@ function checkPullRequest() {
     }
   }
 
+  let forkProof;
+  if (repository !== UPSTREAM_REPOSITORY && changedPaths.some((file) => REPORT_LOCK_FILES.includes(file))) {
+    const show = (file) => execFileSync('git', ['show', `${headSha}:${file}`]);
+    try {
+      forkProof = {
+        lockSha256: createHash('sha256').update(show(LOCKFILE)).digest('hex'),
+        proof: JSON.parse(show(REPORT_LOCK_FILES[0]).toString('utf8')),
+        patchEmpty: show(REPORT_LOCK_FILES[1]).length === 0,
+      };
+    } catch {
+      forkProof = undefined;
+    }
+  }
+
   const result = classifyPullRequest({
     changedPaths, author, headRepo: process.env.HEAD_REPO ?? '', baseRepo: repository,
-    headRef: process.env.HEAD_REF ?? '', dependabotLockCommits,
+    headRef: process.env.HEAD_REF ?? '', dependabotLockCommits, forkProof,
   });
   console.log(result.reason);
   writeOutputs({ writer: result.writer });
