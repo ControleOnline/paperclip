@@ -571,6 +571,8 @@ export class SyncEngine {
       this.health.warnings.push(`admission deferred: ${parts.join("; ")}`);
       this.deps.ctx.logger.info("admission deferred", { companyId: this.deps.companyId, deferred: Object.fromEntries([...this.deferred].map(([r, k]) => [r, k])) });
     }
+    // agents-brain-community#654: a project poll lists open issues only.
+    if (columnFilter) for (const id of await this.refreshUnlisted(seen)) passed.add(id);
     await this.catchUpStatus(seen);
     await this.flushDeployBatches();
     await this.dispatchQueued();
@@ -775,6 +777,41 @@ export class SyncEngine {
         recordError(this.health, { ...errorOf(error), message: `project ${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
       }
     }
+  }
+
+  /**
+   * agents-brain-community#654: with a project, the poll lists open issues
+   * only, so a closed issue reached its task through the reconcile window
+   * alone (reconcileBatchSize links a pass, rotating over every link): hours,
+   * while the published task sat in todo/in_review with its agent. A link the
+   * full open listing did not return, whose task is still open and whose last
+   * snapshot was not already closed, is read back in the same pass, so the
+   * close settles it (#571) right away. Bounded by reconcileBatchSize; a link
+   * already seen closed, or in a deletion conflict, is left to the window.
+   */
+  private async refreshUnlisted(seen: Set<string>): Promise<Set<string>> {
+    const refreshed = new Set<string>();
+    const limit = this.deps.config.reconcileBatchSize;
+    for (let offset = 0, page = 0; page < 100 && refreshed.size < limit; page += 1, offset += 1000) {
+      const links = await this.links.list(1000, offset);
+      if (links.length === 0) break;
+      for (const link of links) {
+        if (refreshed.size >= limit) break;
+        if (!link.issueId || link.status === "unlinked" || link.status === "paused") continue;
+        if (seen.has(link.externalTaskId) || !this.inScope(link.repository)) continue;
+        if (link.baseSnapshot.stateCategory === "terminal") continue;
+        if (link.conflicts.some((c) => c.status === "open" && c.kind === "deletion")) continue;
+        const issue = await this.issue(link.issueId, true);
+        if (!issue || CLOSED.has(issue.status)) continue;
+        try {
+          await this.refreshLink(link);
+          refreshed.add(link.externalTaskId);
+        } catch (error) {
+          recordError(this.health, { ...errorOf(error), message: `${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
+        }
+      }
+    }
+    return refreshed;
   }
 
   async reconcile(skip: Set<string>): Promise<number> {
