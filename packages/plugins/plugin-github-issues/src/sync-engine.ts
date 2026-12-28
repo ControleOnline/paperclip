@@ -5,7 +5,7 @@ import { connectorInstanceId, inboundAllowed, normalizeName, outboundAllowed, ty
 import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemState, type ProjectMeta } from "./github-client.js";
 import { humanOwner, linkedHumanOwner, recordSeenHumans, releaseToHuman, resumeFromHuman, type OwnershipPort } from "./human-ownership.js";
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
-import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
+import { normalizeComment, normalizeIssue, repositoryOf, resolveStateCategory, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
 import { findAgentByName, hash, isAgentUnavailable, parseCommand, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, renderPacket, renderPointer, renderRejection, renderTitle } from "./task-packet.js";
@@ -1530,6 +1530,7 @@ export class SyncEngine {
       const decision = this.designNotApplicable(task);
       if (decision) task = await this.applyDesignNotApplicable(link, issue, task, decision);
     }
+    if (!observer) ({ issue, task } = await this.endAgentBlock(link, issue, task));
     if (!observer) issue = await this.syncRouting(link, issue, task);
     if (!observer) issue = await this.syncState(link, issue, task, fresh);
     if (!observer) issue = await this.syncDeploy(link, issue, task);
@@ -1537,6 +1538,11 @@ export class SyncEngine {
     const reopened = this.reopenedLinks.delete(link.id);
     if (!observer && !reopened) issue = await this.reactToComments(link, issue, task, fresh);
 
+    // agents-brain-community#591: the agent's Blocked ends when the card
+    // leaves Blocked; a stale project read right after our own move (still
+    // expected Blocked) does not clear it.
+    if (link.agentBlocked && normalizeName(task.envelope.projectColumn ?? "") !== "blocked"
+      && normalizeName(link.expectedExternalState ?? "") !== "blocked") link.agentBlocked = null;
     link.baseSnapshot.stateName = task.state.name;
     link.baseSnapshot.stateCategory = task.state.category;
     recordSeenHumans(this.deps.config, link, task);
@@ -1768,6 +1774,15 @@ export class SyncEngine {
   private async labelHandoffOutstanding(link: TaskLink, task: ExternalTask): Promise<boolean> {
     if (!this.deps.config.labelsWake || task.state.category === "terminal") return false;
     if (link.routing.ruleKind === "comment_command") return false;
+    // agents-brain-community#591 (CON-1647): an agent's Blocked ended by a
+    // stage-label hand-off (one Paperclip read, only for agent-blocked cards
+    // whose label routes to an agent).
+    if (link.agentBlocked && normalizeName(task.envelope.projectColumn ?? "") === "blocked" && link.issueId) {
+      const route = resolveRoute(task, this.deps.config, await this.agentList());
+      if (!LABEL_ROUTES.has(route.ruleKind) || !route.agentId) return false;
+      const issue = await this.issue(link.issueId, true);
+      return Boolean(issue && this.agentBlockEnded(link, issue, task, route));
+    }
     if (NOT_WORKING_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? ""))) return false;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (LABEL_ROUTES.has(route.ruleKind) && Boolean(route.agentId) && route.agentId !== link.routing.agentId) return true;
@@ -1830,6 +1845,64 @@ export class SyncEngine {
 
   private hasActiveRun(issue: Issue): boolean {
     return Boolean(issue.executionRunId || issue.checkoutRunId);
+  }
+
+  /**
+   * agents-brain-community#591 (CON-1647): the agent marked its task blocked,
+   * so this plugin moved the card to Blocked (link.agentBlocked). The agent
+   * then ended the wait itself with a stage-label hand-off (Developer fixed
+   * the QA rejection and set agent:qa; Security accepted and set
+   * agent:devops). Blocked is skipped by routing as a human column, so the
+   * hand-off never happened and the card sat in Blocked with nobody to run it
+   * (ui-login#85, api-community#921, 27/12/2026). A Blocked a person set (no
+   * marker), a person's task and an owner's comment command are never taken.
+   */
+  private agentBlockEnded(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): boolean {
+    return Boolean(link.agentBlocked) && this.deps.config.labelsWake
+      && normalizeName(task.envelope.projectColumn ?? "") === "blocked"
+      && task.state.category !== "terminal"
+      && link.routing.ruleKind !== "comment_command"
+      && LABEL_ROUTES.has(route.ruleKind) && Boolean(route.agentId)
+      && Boolean(issue.assigneeAgentId) && !issue.assigneeUserId
+      && issue.assigneeAgentId !== route.agentId;
+  }
+
+  /**
+   * Ends an agent's Blocked (see agentBlockEnded): the card goes back to
+   * Ready, which is what #591 asks of whoever resolves the wait, and the label
+   * route is applied to the task (reassign, reactivate, wake). The returned
+   * task reflects the new column for the rest of the pass.
+   */
+  private async endAgentBlock(link: TaskLink, issue: Issue, task: ExternalTask): Promise<{ issue: Issue; task: ExternalTask }> {
+    if (!link.agentBlocked || normalizeName(task.envelope.projectColumn ?? "") !== "blocked") return { issue, task };
+    const route = resolveRoute(task, this.deps.config, await this.agentList());
+    if (!this.agentBlockEnded(link, issue, task, route)) return { issue, task };
+    const project = this.deps.config.project;
+    if (!project) return { issue, task };
+    this.projectMetaCache ??= await this.deps.client.projectMeta(project);
+    const option = this.projectMetaCache.options.find((o) => normalizeName(o.name) === "ready");
+    if (!option) {
+      this.health.warnings.push(`${link.externalKey}: agent block ended but project column "Ready" does not exist`);
+      return { issue, task };
+    }
+    const itemId = task.envelope.projectItemId ?? await this.projectItemId(link);
+    if (!itemId) return { issue, task };
+    await this.deps.client.setProjectColumn(this.projectMetaCache, itemId, option.id);
+    if (task.envelope.nodeId) this.projectCache.set(task.envelope.nodeId, { itemId, column: option.name });
+    link.agentBlocked = null;
+    // Our own move: syncState must not react to Blocked -> Ready again.
+    link.expectedExternalState = option.name;
+    const name = (await this.agentList()).find((a) => a.id === route.agentId)?.name ?? route.agentId;
+    this.deps.ctx.logger.info("github agent block ended by label hand-off", { companyId: this.deps.companyId, externalKey: link.externalKey, agent: name });
+    await this.comment(issue.id, `GitHub ${link.externalKey} was in Blocked only because its agent had blocked the task (external wait, agents-brain-community#591). The stage label now routes it to ${name}, so that wait is over: the card returns to Ready and the hand-off goes ahead.`);
+    const state = resolveStateCategory(this.deps.config, { issueState: task.envelope.issueState, column: option.name });
+    const freed: ExternalTask = {
+      ...task,
+      state: { name: state.name, category: state.category },
+      envelope: { ...task.envelope, projectColumn: option.name, projectItemId: itemId, stateMapped: state.mapped },
+    };
+    const updated = await this.applyLabelRoute(link, issue, freed, route);
+    return { issue: updated, task: freed };
   }
 
   /**

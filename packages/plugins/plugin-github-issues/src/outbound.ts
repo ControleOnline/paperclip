@@ -216,6 +216,12 @@ export class OutboundEngine {
         if (moved) {
           link.expectedExternalState = moved;
           stampHandOn(link, moved);
+          // agents-brain-community#591: this Blocked is the agent's external
+          // wait, not a person's; record it so a later stage-label hand-off
+          // can end it (SyncEngine.agentBlockEnded).
+          if (normalizeName(moved) === "blocked") {
+            link.agentBlocked = { at: this.deps.now().toISOString(), agentId: issue.assigneeAgentId ?? null };
+          }
           result.transitioned = moved;
         } else if (!this.moveSkip(link, mapping)) {
           note = `The configured project column "${mapping.column}" could not be set.`;
