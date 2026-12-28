@@ -577,6 +577,55 @@ suite("controller instance lease: a replaced container's records are provable", 
     } finally { vi.useRealTimers(); }
   });
 
+  it("waits for an answer already sent when the renewal timeout fires late after an event-loop stall (#183)", async () => {
+    let now = 0;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let answer!: (result: "holding") => void;
+      const renew = vi.fn(() => new Promise<"holding">(resolve => { answer = resolve; }));
+      const { lost } = await startHere({ now: () => now, renew }, false);
+      currentControllerProcessStamp();
+      const attempt = tickControllerInstanceLease();
+      // A 66 s GC stall: the 10 s timeout callback runs 56 s late, before the socket is read.
+      now = 66_000;
+      await vi.advanceTimersByTimeAsync(10_000);
+      answer("holding");
+      await attempt;
+      expect(lost).not.toHaveBeenCalled();
+      expect(readTaskDrain(new Date())).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("renews again after a renewal that failed across an event-loop stall, and stops if the responsive retry fails (#183)", async () => {
+    let now = 0, attempts = 0;
+    const renew = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) now += 70_000; // the attempt spans a 70 s stall
+      throw new Error("connection terminated");
+    });
+    const { lost } = await startHere({ now: () => now, renew }, false);
+    currentControllerProcessStamp();
+    await tickControllerInstanceLease();
+    expect(lost).not.toHaveBeenCalled();
+    expect(readTaskDrain(new Date())).not.toBeNull();
+    now += 1_000;
+    await tickControllerInstanceLease();
+    expect(renew).toHaveBeenCalledTimes(2);
+    expect(lost).toHaveBeenCalledWith("lease_lost");
+  });
+
+  it("never defers the self-fence past the lease TTL, even when every attempt spans a stall (#183)", async () => {
+    let now = 0;
+    const renew = vi.fn(async () => { now += 50_000; throw new Error("connection terminated"); });
+    const { lost } = await startHere({ now: () => now, renew }, false);
+    currentControllerProcessStamp();
+    await tickControllerInstanceLease();
+    expect(lost).not.toHaveBeenCalled();
+    await tickControllerInstanceLease();
+    expect(now).toBe(100_000);
+    expect(lost).toHaveBeenCalledWith("lease_lost");
+  });
+
   it("stops after a 70 s outage while holding work, and the successor recovers its work exactly once", async () => {
     let now = 0;
     const { lost } = await startHere({ now: () => now, renew: async () => { throw new Error("down"); } }, false);
