@@ -1,7 +1,7 @@
 {
-  "branch": "rc/348-6-326-363",
+  "branch": "rc/348-7",
   "baseMaster": "9f375ccfd7a8f6a5c80be4ba0c46fda6b57ee519",
-  "stackedOn": "rc/348-6-326 (b81dc4f8f732, x64 payload run 52203024304 failed at server build while arm64 passed -> never installed) on installed rc/348-6 9f375ccf",
+  "stackedOn": "rc/348-6-326-363 (cb15c90e513d, queued in gap unit pc-deploy-gap-cb15, not yet installed) on installed rc/348-6 9f375ccf",
   "baseNote": "Cut on the installed payload SHA so installing this RC keeps everything already in production. Governance repo: gates complete -> publish same round. Other controleonline merges intentionally NOT included.",
   "tasks": [
     "ControleOnline/paperclip#348",
@@ -12,7 +12,8 @@
     "ControleOnline/paperclip#348 (PR #365)": "cherry-pick -x -m1 8bcfc06dfb3b91b1e6872ebbdbeaf4e0549b9e8e (pure board decision machine decideBoard R01-R16 + shadow mode in sync, log only)",
     "ControleOnline/paperclip#348 (PR #366)": "cherry-pick -x -m1 01a4defabc2af6137dbb34ffc2ffa6408576a294 (hand-off: reopened issue on non-default route releases done task; gates-complete without developer:done routes to DevOps)",
     "ControleOnline/paperclip#326 (PR #364)": "cherry-pick -x -m1 12cea8b47e (back off automation wakes while the managed GitHub identity is unavailable)",
-    "ControleOnline/paperclip#363 (PR #367)": "cherry-pick -x -m1 fb7d37978 (retry plugin activation on transient network/DB errors with backoff instead of terminal error)"
+    "ControleOnline/paperclip#363 (PR #367)": "cherry-pick -x -m1 fb7d37978 (retry plugin activation on transient network/DB errors with backoff instead of terminal error)",
+    "ControleOnline/paperclip#348 (PR #368)": "cherry-pick -x -m1 dea0a533a5043da63ee63b821ce0bf0b851c4000 (cut-over: board-machine decides Working ceiling R08 and hand-on/hand-off column; boardMachine.mode=shadow is the rollback)"
   },
   "frozen": true
 }
