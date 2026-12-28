@@ -1801,6 +1801,9 @@ export class SyncEngine {
     if (this.deps.config.runMode !== "symphony_compatible") return issue;
     if (!issue.assigneeAgentId || issue.assigneeUserId || this.hasActiveRun(issue)) return issue;
     if (!fresh.some((c) => ORG_ASSOCIATIONS.has(c.authorAssociation ?? ""))) return issue;
+    // A relation recorded after the follow-up was created (CON-1246: added by
+    // hand on 18/12) is released here too, before the move to todo.
+    await this.releaseSupersededBlockers(link, issue);
     let updated: Issue;
     try {
       updated = await this.updateIssue(issue.id, { status: "todo" });
@@ -1814,6 +1817,30 @@ export class SyncEngine {
     link.baseSnapshot.paperclipStatus = "todo";
     await this.comment(issue.id, `A person answered on GitHub ${link.externalKey} while this task was blocked. It returns to todo: read the new comments; if the wait is still real, block it again with the reason, otherwise continue the delivery.`);
     return updated;
+  }
+
+  /**
+   * agents-brain-community#668 (CON-1243 -> CON-1246): a task that a
+   * follow-up replaced (it is in this link's handoff history) must not block
+   * that follow-up. The server keeps a cancelled blocker unresolved until the
+   * relation is removed, so the relation is removed here; blockers that are
+   * not predecessors of this link are left untouched, and done predecessors
+   * already resolve the follow-up. A failure is recorded and never stops the
+   * sync.
+   */
+  private async releaseSupersededBlockers(link: TaskLink, issue: Issue): Promise<void> {
+    const superseded = new Set(link.handoffHistory.map((h) => h.issueId).filter((id) => id !== issue.id));
+    if (superseded.size === 0) return;
+    try {
+      const relations = await this.deps.ctx.issues.relations.get(issue.id, this.deps.companyId);
+      const stale = relations.blockedBy.filter((b) => superseded.has(b.id) && b.status !== "done");
+      if (stale.length === 0) return;
+      await this.deps.ctx.issues.relations.removeBlockers(issue.id, stale.map((b) => b.id), this.deps.companyId);
+      const names = stale.map((b) => issueLabel({ id: b.id, identifier: b.identifier })).join(", ");
+      await this.comment(issue.id, `Removed ${names} as a blocker of this task: this follow-up replaces it (GitHub ${link.externalKey}).`);
+    } catch (error) {
+      this.health.warnings.push(`release superseded blockers of ${issueLabel(issue)} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   private async syncFields(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
@@ -2448,8 +2475,11 @@ export class SyncEngine {
     });
     this.issueCache.set(followUp.id, followUp);
     // agents-brain-community#668 (CON-1243 -> CON-1246): the follow-up
-    // replaces the previous task. Left in review, it stayed open forever and,
-    // once named as a blocker, kept the follow-up from ever leaving blocked.
+    // replaces the previous task. Left in review, it stayed open forever, so
+    // it is closed here. Cancelling alone does not free the follow-up: the
+    // server only resolves a dependent once its blocker is done, and a
+    // cancelled blocker keeps blocking. releaseSupersededBlockers (below)
+    // removes that relation.
     if (issue.status === "in_review" && !this.hasActiveRun(issue)) {
       try {
         await this.updateIssue(issue.id, { status: "cancelled" });
@@ -2458,6 +2488,7 @@ export class SyncEngine {
       }
     }
     link.handoffHistory.push({ issueId: issue.id, endedAt: this.nowIso(), cause: "external_reopen" });
+    await this.releaseSupersededBlockers(link, followUp);
     link.issueId = followUp.id;
     link.baseSnapshot.paperclipStatus = followUp.status;
     link.baseSnapshot.paperclipDescriptionHash = hash(followUp.description ?? "");
