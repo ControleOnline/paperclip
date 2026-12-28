@@ -42,6 +42,12 @@ const FINISHED = new Set(["done", "in_review"]);
 const WAKEABLE = new Set(["todo", "in_progress"]);
 const NOT_STARTED = new Set(["backlog", "todo"]);
 const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
+/**
+ * paperclip#348 (CON-1558): routes that no stage label drives. A finished
+ * round on one of them in Working has nobody to hand it off (a reopened issue
+ * routes by its "reopened" state rule, not the default route: ui-ppc#144).
+ */
+const FALLBACK_ROUTES = new Set(["default_route", "triage_fallback", "state", "project_column", "user_mapping", "repository"]);
 // Routes a label picked (#131).
 const LABEL_ROUTES = new Set(["label", "agent_label", "delivery_gates"]);
 // Statuses a label route activates to todo; a finished round is reopened.
@@ -1732,7 +1738,7 @@ export class SyncEngine {
     // would hold a Working slot with nobody to run it: waking a done task
     // queues nothing. The open column is the trigger, so the task goes back
     // to todo for the default agent. Not a rejection, so no reopen notice.
-    if (!activate && symphony && DEFAULT_ROUTES.has(route.ruleKind) && FINISHED.has(updated.status)
+    if (!activate && symphony && FALLBACK_ROUTES.has(route.ruleKind) && FINISHED.has(updated.status)
       && task.state.category === "active") {
       await this.comment(updated.id, `GitHub ${link.externalKey} has no stage label left and is still in "${task.envelope.projectColumn}", so the task returns to todo for ${name}. Continue the delivery and hand off with the next stage label (agent:qa, for example).`);
       updated = await this.updateIssue(updated.id, { status: "todo" });
@@ -1771,7 +1777,7 @@ export class SyncEngine {
     // paperclip#348 (CON-1558): a finished round left in Working on the
     // default route holds a slot with nobody to run it (one read, only for
     // default-route cards in Working).
-    if (DEFAULT_ROUTES.has(route.ruleKind) && link.issueId && normalizeName(task.envelope.projectColumn ?? "") === "working") {
+    if (FALLBACK_ROUTES.has(route.ruleKind) && link.issueId && normalizeName(task.envelope.projectColumn ?? "") === "working") {
       const issue = await this.issue(link.issueId, true);
       return Boolean(issue && this.finishedStranded(link, issue, task, route));
     }
@@ -1799,7 +1805,7 @@ export class SyncEngine {
    */
   private finishedStranded(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): boolean {
     return this.deps.config.runMode === "symphony_compatible"
-      && DEFAULT_ROUTES.has(route.ruleKind) && Boolean(route.agentId)
+      && FALLBACK_ROUTES.has(route.ruleKind) && Boolean(route.agentId)
       && normalizeName(task.envelope.projectColumn ?? "") === "working" && task.state.category !== "terminal"
       && issue.status === "done" && !issue.assigneeUserId && !this.hasActiveRun(issue)
       && link.strandedReopened !== issue.id;

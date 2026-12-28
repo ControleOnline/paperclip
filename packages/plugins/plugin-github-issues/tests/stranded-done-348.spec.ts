@@ -51,4 +51,23 @@ describe("a done task stranded in Working returns to todo (paperclip#348)", () =
     await env.sync();
     expect((await env.issues())[0]!.status).toBe("done");
   });
+
+  it("also reopens a stranded task on the state route, not only the default one (ui-ppc#144 reopened)", async () => {
+    const env = await createEnv({
+      labels: [],
+      runMode: "symphony_compatible",
+      openStatuses: ["Ready", "Working"],
+      project: { number: 7, columns: COLUMNS },
+      routing: { triageAgentId: "agent-triage", rules: [{ kind: "state", match: "open", agentId: "agent-dev" }] },
+    });
+    env.fake.projectOptions = COLUMNS.map((name) => ({ id: `opt-${name}`, name }));
+    env.fake.addIssue({ number: 1, title: "Task", labels: [] });
+    env.fake.setColumn(1, "Working");
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    expect(issue.assigneeAgentId).toBe("agent-dev");
+    await env.updateIssue(issue.id, { status: "done", executionRunId: null, checkoutRunId: null });
+    await env.sync();
+    expect((await env.issues())[0]!.status).toBe("todo");
+  });
 });

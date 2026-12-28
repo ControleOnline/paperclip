@@ -33,6 +33,11 @@ describe("delivery gates hand off to DevOps (#272)", () => {
     expect(d.agentId).toBe("devops");
     expect(d.ruleKind).toBe("delivery_gates");
   });
+  it("QA accepted proves the Developer delivered: gates without developer:done still go to DevOps (paperclip#348, ui-common#342)", () => {
+    const d = route(GATES.filter((l) => l !== "agent:developer:done"), "Ready");
+    expect(d.agentId).toBe("devops");
+    expect(d.ruleKind).toBe("delivery_gates");
+  });
   it("design-nao-aplicavel satisfies the design gate", () => {
     expect(route(["agent:design-ux:design-nao-aplicavel", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"], "Ready").agentId).toBe("devops");
   });
