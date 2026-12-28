@@ -300,6 +300,7 @@ import {
   verifyToolArgumentsSignature,
 } from "./tool-content-guards.js";
 import { extendApprovedExecutionWaitDeadline } from "./approved-execution-wait.js";
+import { recordRunGitHubIdentityUnavailable } from "./github-identity-wake-backoff-state.js";
 
 const DEFAULT_SESSION_TTL_MS = 15 * 60 * 1000;
 const MAX_SESSION_TTL_MS = 60 * 60 * 1000;
@@ -3438,12 +3439,19 @@ export function createToolGatewayService(
             allowStandingDelegation: false,
           },
         );
-        if (!selected.grant)
+        if (!selected.grant) {
+          // ControleOnline fork (#326): classify the run so automation wakes back off.
+          await recordRunGitHubIdentityUnavailable(db, {
+            companyId: session.companyId,
+            identityContextId: session.identityContextId,
+            reason: selected.error ?? "No GitHub identity connected",
+          });
           throw new ToolGatewayHttpError(
             409,
             selected.error ?? "No GitHub identity connected",
             "github_identity_unavailable",
           );
+        }
         const original = selected.grant;
         // Acquire before policy evaluation or dispatch. An alternate connection
         // gets its own catalog descriptor and policy checks; never replay a call.
