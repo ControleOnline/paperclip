@@ -4,7 +4,9 @@ import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { applyPendingMigrations, closeRegisteredClients, createDb, plugins } from "@paperclipai/db";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
-import { PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX, pluginLoader, type PluginRuntimeServices } from "../services/plugin-loader.js";
+import {
+  PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX, isTransientPluginActivationFailure, pluginLoader, type PluginRuntimeServices,
+} from "../services/plugin-loader.js";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { pluginRegistryService } from "../services/plugin-registry.js";
 import { bundledImageFixture } from "./helpers/bundled-image-fixture.js";
@@ -16,6 +18,25 @@ const describePostgres = support.supported ? describe : describe.skip;
 
 const initializeTimeout = (pluginId: string) => new Error(`Worker initialize failed for "${pluginId}": RPC call "initialize" timed out after 15000ms`,
   { cause: new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: 'RPC call "initialize" timed out after 15000ms' }) });
+
+// Mirrors the 27/12 incident: a database read over TLS timed out during activation (#363).
+const databaseReadTimeout = () => new Error("Failed query: select ... from plugins",
+  { cause: Object.assign(new Error("read ETIMEDOUT"), { code: "ETIMEDOUT", errno: -110, syscall: "read" }) });
+
+describe("isTransientPluginActivationFailure", () => {
+  it("treats initialize timeouts and transient network/database errors as retryable", () => {
+    expect(isTransientPluginActivationFailure(initializeTimeout("p"))).toBe(true);
+    expect(isTransientPluginActivationFailure(databaseReadTimeout())).toBe(true);
+    expect(isTransientPluginActivationFailure(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }))).toBe(true);
+    expect(isTransientPluginActivationFailure(Object.assign(new Error("terminating connection"), { code: "57P01" }))).toBe(true);
+  });
+
+  it("keeps deterministic failures non-retryable", () => {
+    expect(isTransientPluginActivationFailure(new Error("worker exited with code 1"))).toBe(false);
+    expect(isTransientPluginActivationFailure(Object.assign(new Error("relation missing"), { code: "42P01" }))).toBe(false);
+    expect(isTransientPluginActivationFailure("ETIMEDOUT")).toBe(false);
+  });
+});
 
 describePostgres("plugin activation after a worker initialize timeout", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -36,7 +57,7 @@ describePostgres("plugin activation after a worker initialize timeout", () => {
   });
   afterAll(async () => { await database?.cleanup(); });
 
-  async function setup(startOutcomes: Array<"timeout" | "crash" | "ok">, beforeRecoveredStart?: (pluginId: string) => Promise<void>) {
+  async function setup(startOutcomes: Array<"timeout" | "db-timeout" | "crash" | "ok">, beforeRecoveredStart?: (pluginId: string) => Promise<void>) {
     const image = bundledImageFixture();
     roots.push(image.root);
     const options = {
@@ -57,6 +78,7 @@ describePostgres("plugin activation after a worker initialize timeout", () => {
       if (outcome !== "ok") {
         handle = { status: "crashed" };
         if (outcome === "timeout") throw initializeTimeout(pluginId);
+        if (outcome === "db-timeout") throw databaseReadTimeout();
         throw new Error(`Worker initialize failed for "${pluginId}": worker exited with code 1`);
       }
       if (startWorker.mock.calls.length > 1) await beforeRecoveredStart?.(pluginId);
@@ -181,6 +203,29 @@ if (!process.argv.includes("--source") && !stalledBefore(${JSON.stringify(marker
       await loader.shutdownAll();
     }
   }, 60_000);
+
+  it("retries an activation that failed on a transient database timeout and ends ready without an error", async () => {
+    const { loader, registry, row, startWorker, markError, isRunning } = await setup(["db-timeout", "ok"]);
+    const result = await loader.loadAll();
+    expect(result.failed).toBe(1);
+    expect((await registry.getById(row.id))!.status).toBe("ready");
+    await vi.waitFor(() => expect(isRunning()).toBe(true), { timeout: 5_000 });
+    expect(startWorker).toHaveBeenCalledTimes(2);
+    expect(markError).not.toHaveBeenCalled();
+    await vi.waitFor(async () => expect((await registry.getById(row.id))!).toMatchObject({ status: "ready", lastError: null }));
+    await loader.shutdownAll();
+  });
+
+  it("marks a plugin error once its activation keeps failing on database timeouts past the bound", async () => {
+    const { loader, registry, row, startWorker, markError, isRunning } = await setup(["db-timeout", "db-timeout", "db-timeout"]);
+    await loader.loadAll();
+    await vi.waitFor(() => expect(markError).toHaveBeenCalledOnce(), { timeout: 5_000 });
+    expect(startWorker).toHaveBeenCalledTimes(3);
+    expect(markError).toHaveBeenCalledWith(row.id, expect.stringMatching(/after 2 retries: Failed query/));
+    expect(isRunning()).toBe(false);
+    expect((await registry.getById(row.id))!.status).toBe("error");
+    await loader.shutdownAll();
+  });
 
   it("keeps a deterministic activation failure a permanent error without retrying it", async () => {
     const { loader, registry, row, startWorker, markError } = await setup(["crash", "ok"]);
