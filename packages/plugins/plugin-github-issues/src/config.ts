@@ -58,6 +58,9 @@ export interface RoutingRuleConfig {
   enabled: boolean;
 }
 
+/** paperclip#348: "enforce" = the board machine decides; "shadow" = it only logs. */
+export type BoardMachineMode = "enforce" | "shadow";
+
 export interface TransitionMappingEntry {
   paperclipStatus: string;
   addLabels: string[];
@@ -196,10 +199,13 @@ export interface GitHubConnectorConfig {
    */
   packages?: PackagesConfig;
   /**
-   * paperclip#348: settings of the pure board decision machine (shadow mode
-   * only for now). The publication rule in force, with its explicit expiry.
+   * paperclip#348: settings of the pure board decision machine. The
+   * publication rule in force, with its explicit expiry, and the mode:
+   * "enforce" (default) makes the machine the authority for the Working
+   * ceiling and for every hand-on/hand-off column; "shadow" only logs it
+   * (rollback switch).
    */
-  boardMachine?: { publication: PublicationRule };
+  boardMachine?: { publication: PublicationRule; mode: BoardMachineMode };
 }
 
 export interface ParsedConfig {
@@ -467,7 +473,10 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     design: parseDesignPolicy(input.design),
     watchdog: parseWatchdog(input.watchdog),
     packages: parsePackages(input.packages),
-    boardMachine: { publication: parsePublicationRule(obj(input.boardMachine).publication) },
+    boardMachine: {
+      publication: parsePublicationRule(obj(input.boardMachine).publication),
+      mode: obj(input.boardMachine).mode === "shadow" ? "shadow" : "enforce",
+    },
   };
 
   const rawAdmission = obj(input.admission);
