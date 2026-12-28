@@ -1,6 +1,7 @@
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import { normalizeName, outboundAllowed, type GitHubConnectorConfig, type TransitionMappingEntry } from "./config.js";
 import type { GitHubClient, ProjectMeta } from "./github-client.js";
+import type { ColumnVerdict } from "./board-machine.js";
 import { stampHandOn } from "./human-ownership.js";
 import { syncMarker } from "./task-packet.js";
 import type { ConnectorHealth, TaskLink } from "./types.js";

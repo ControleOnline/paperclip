@@ -15,9 +15,8 @@ import type { WebhookHint } from "./webhook.js";
 import { PackageGrouper } from "./package-grouper.js";
 import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
-import { parkedOnMonitor, type BoardState } from "./board-machine.js";
 import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, shadowReport } from "./board-shadow.js";
-import { machineColumnFor, occupancy, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
+import { machineColumnFor, occupancy, parkedOnMonitor, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
