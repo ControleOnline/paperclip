@@ -1,12 +1,29 @@
 {
-  "rc": "rc/385",
+  "rc": "rc/672",
   "repo": "ControleOnline/paperclip",
-  "base": { "ref": "installed (install.json)", "sha": "d873e3fd4b7390ef65f8d7543972483fc1aa9fd8" },
-  "stackedOn": null,
-  "frozenAt": "2026-12-28T18:32:44Z",
+  "base": {
+    "ref": "installed (install.json)",
+    "sha": "6d0634111d391b3505c161153ecc4d939b4eee9e"
+  },
+  "stackedOn": "rc/385",
+  "frozenAt": "2026-12-28T19:49:45Z",
   "tasks": [
-    { "issue": 385, "pr": 389, "merge": "639c81ad1b1598db3ef201c3943a6aa164cd209c", "cherryPick": "ace4c41842dba15a339811ae9dbe2506accd9ac6",
-      "gates": ["agent:developer:done","agent:qa:accepted","agent:security:accepted","agent:design-ux:accepted"] }
+    {
+      "issue": "ControleOnline/agents-brain-community#672",
+      "pr": 391,
+      "merge": "7b7a3fe235d72c034681f30567f1a5cb98ad71ba",
+      "cherryPick": "18aa4c595fe7962a5b73aa3e0d21c59a30e64f7c",
+      "gates": [
+        "governance-direct (agents-brain-community)",
+        "agent:design-ux:design-nao-aplicavel"
+      ]
+    }
   ],
-  "excluded": [ { "issue": 174, "pr": 303, "reason": "on controleonline but not gated (agent:cto only)" } ]
+  "excluded": [
+    {
+      "issue": 174,
+      "pr": 303,
+      "reason": "on controleonline but not gated (agent:cto only)"
+    }
+  ]
 }
