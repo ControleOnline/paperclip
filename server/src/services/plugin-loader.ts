@@ -349,6 +349,34 @@ export function isPluginActivationTimeout(error: unknown): boolean {
   return false;
 }
 
+// Socket/DNS codes from Node and connection codes from the postgres driver.
+// These clear up on their own (a restart racing the database, a TLS read that
+// stalled), so an activation that failed on one of them is retried like an
+// initialize timeout instead of leaving the plugin in a terminal error (#363).
+const TRANSIENT_ACTIVATION_ERROR_CODES: ReadonlySet<string> = new Set([
+  "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EPIPE", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "ENETDOWN",
+  "CONNECT_TIMEOUT", "CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED",
+  // Postgres SQLSTATE: admin_shutdown, crash_shutdown, cannot_connect_now, too_many_connections.
+  "57P01", "57P02", "57P03", "53300",
+]);
+
+/**
+ * True when an activation failed for a reason worth retrying: a worker
+ * `initialize` RPC timeout, or a transient network/database error anywhere in
+ * the `cause` chain. Deterministic failures (bad manifest, crashing worker)
+ * stay false so they keep surfacing as a permanent error.
+ */
+export function isTransientPluginActivationFailure(error: unknown): boolean {
+  if (isPluginActivationTimeout(error)) return true;
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current instanceof Error; depth++) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && TRANSIENT_ACTIVATION_ERROR_CODES.has(code)) return true;
+    current = current.cause;
+  }
+  return false;
+}
+
 export function isPluginActivationTimeoutError(plugin: { status: string; lastError: string | null }): boolean {
   return plugin.status === "error" && plugin.lastError?.startsWith(PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX) === true;
 }
@@ -2626,7 +2654,10 @@ export function pluginLoader(
         "plugin-loader: failed to activate plugin",
       );
 
-      const timedOut = isPluginActivationTimeout(err);
+      // Transient network/database failures share the timeout retry budget and
+      // the "Activation timed out" prefix, so the on-demand recovery hooks keyed
+      // on that prefix also revive them once the retries run out (#363).
+      const timedOut = isTransientPluginActivationFailure(err);
       const timeoutRetry = options.activationTimeoutRetry ?? 0;
       if (options.markErrorOnFailure && timedOut && timeoutRetry < activationTimeoutRetryDelaysMs.length && !shuttingDown) {
         const delayMs = activationTimeoutRetryDelaysMs[timeoutRetry]!;
@@ -2642,14 +2673,31 @@ export function pluginLoader(
         }
         log.warn({ pluginId, pluginKey, delayMs, retry: timeoutRetry + 1 },
           "plugin-loader: plugin activation timed out; retrying");
-        activationRetryScheduler.schedule(`plugin-activation:${pluginId}`, Date.now() + delayMs, () => {
-          trackActivationRecovery(async () => {
-            const current = (await registry.getById(pluginId)) as PluginRecord | null;
-            if (shuttingDown || !current || current.status !== "ready" || workerManager.isRunning(pluginId)) return;
-            await discardFailedWorkerHandle(pluginId);
-            await activateForRecovery(current, timeoutRetry + 1);
-          }, "plugin-loader: timed-out activation retry failed", pluginId);
-        });
+        const scheduleRetry = (retry: number, waitMs: number): void => {
+          activationRetryScheduler.schedule(`plugin-activation:${pluginId}`, Date.now() + waitMs, () => {
+            trackActivationRecovery(async () => {
+              let current: PluginRecord | null = null;
+              try {
+                current = (await registry.getById(pluginId)) as PluginRecord | null;
+                if (shuttingDown || !current || current.status !== "ready" || workerManager.isRunning(pluginId)) return;
+                await discardFailedWorkerHandle(pluginId);
+              } catch (readErr) {
+                // The database can still be unreachable when the retry fires.
+                // Spend the next retry slot instead of dropping the recovery,
+                // which would leave a "ready" row with no running worker (#363).
+                if (shuttingDown || !isTransientPluginActivationFailure(readErr)
+                  || retry + 1 >= activationTimeoutRetryDelaysMs.length) throw readErr;
+                log.warn({ pluginId, pluginKey, retry: retry + 1,
+                  err: readErr instanceof Error ? readErr.message : String(readErr) },
+                  "plugin-loader: could not prepare an activation retry; rescheduling it");
+                scheduleRetry(retry + 1, activationTimeoutRetryDelaysMs[retry + 1]!);
+                return;
+              }
+              if (current) await activateForRecovery(current, retry + 1);
+            }, "plugin-loader: timed-out activation retry failed", pluginId);
+          });
+        };
+        scheduleRetry(timeoutRetry, delayMs);
       } else if (options.markErrorOnFailure) {
         // Mark the plugin as errored in the database. The running process
         // leaves it inactive; the next boot's loadAll retries it once, and the
