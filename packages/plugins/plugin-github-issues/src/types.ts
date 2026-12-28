@@ -93,6 +93,8 @@ export interface ExternalTask {
 export interface ExternalComment {
   externalCommentId: string;
   actor: ExternalActor;
+  /** GitHub author_association, upper case; null when the provider has none. */
+  authorAssociation?: string | null;
   body: string;
   url: string | null;
   createdAt: string | null;

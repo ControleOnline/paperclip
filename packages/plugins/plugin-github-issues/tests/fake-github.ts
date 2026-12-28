@@ -27,6 +27,8 @@ export interface FakeComment {
   id: number;
   issueId: number;
   login: string;
+  /** GitHub author_association; omitted from the payload when unset. */
+  association?: string;
   body: string;
   created_at: string;
   updated_at: string;
@@ -107,9 +109,10 @@ export class FakeGitHub {
     else this.columns.set(issue.node_id, column);
   }
 
-  addComment(number: number, login: string, body: string, repo = REPO): FakeComment {
+  addComment(number: number, login: string, body: string, repo = REPO, association?: string): FakeComment {
     const issue = this.byNumber(repo, number);
-    const comment = { id: ++this.seq, issueId: issue.id, login, body, created_at: this.tick(), updated_at: this.tick() };
+    const comment: FakeComment = { id: ++this.seq, issueId: issue.id, login, body, created_at: this.tick(), updated_at: this.tick() };
+    if (association) comment.association = association;
     this.comments.push(comment);
     issue.updated_at = this.tick();
     return comment;
@@ -277,7 +280,7 @@ export class FakeGitHub {
       }
       if (sub === "/comments" && method === "GET") {
         return json(this.comments.filter((c) => c.issueId === issue.id).map((c) => ({
-          id: c.id, body: c.body, user: { login: c.login }, html_url: `https://github.com/${issue.repo}/issues/${issue.number}#issuecomment-${c.id}`, created_at: c.created_at, updated_at: c.updated_at,
+          id: c.id, body: c.body, user: { login: c.login }, ...(c.association ? { author_association: c.association } : {}), html_url: `https://github.com/${issue.repo}/issues/${issue.number}#issuecomment-${c.id}`, created_at: c.created_at, updated_at: c.updated_at,
         })));
       }
       if (sub === "/comments" && method === "POST") {

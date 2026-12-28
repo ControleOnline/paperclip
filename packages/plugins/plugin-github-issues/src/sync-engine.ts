@@ -39,6 +39,12 @@ const CLOSED = new Set(["done", "cancelled"]);
 const REOPENABLE = new Set(["done", "cancelled", "in_review"]);
 // A status that reopens a task acts on a finished round only.
 const FINISHED = new Set(["done", "in_review"]);
+/**
+ * agents-brain-community#668: GitHub author associations of a person of the
+ * organization. Only their comment answers a blocked task's question; anyone
+ * can comment on a public repository.
+ */
+const ORG_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const WAKEABLE = new Set(["todo", "in_progress"]);
 const NOT_STARTED = new Set(["backlog", "todo"]);
 const DEFAULT_ROUTES = new Set(["default_route", "triage_fallback"]);
@@ -1776,8 +1782,38 @@ export class SyncEngine {
       const url = fresh[fresh.length - 1]!.url ?? task.url ?? link.externalUrl ?? this.keyOf(link, task);
       await this.comment(issue.id, renderNewComments(this.keyOf(link, task), url));
     }
+    if (issue.status === "blocked") issue = await this.unblockOnAnswer(link, issue, fresh);
     if (this.deps.config.wakeOnExternalComment) await this.wake(link, issue, "github_external_comment");
     return issue;
+  }
+
+  /**
+   * agents-brain-community#668 (CON-1505, CON-1246): a person answered on
+   * GitHub, but the task stayed blocked and its owner was never woken (wake
+   * only reaches todo/in_progress). A new comment from a person of the
+   * organization on a blocked agent task returns it to todo, so the wake that
+   * follows reaches the owner; if the wait is still real, the agent blocks it
+   * again with the reason. At most once per comment: a comment is fresh once.
+   * A person's task, a task with a live run and a comment from outside the
+   * organization are left as they are.
+   */
+  private async unblockOnAnswer(link: TaskLink, issue: Issue, fresh: ExternalComment[]): Promise<Issue> {
+    if (this.deps.config.runMode !== "symphony_compatible") return issue;
+    if (!issue.assigneeAgentId || issue.assigneeUserId || this.hasActiveRun(issue)) return issue;
+    if (!fresh.some((c) => ORG_ASSOCIATIONS.has(c.authorAssociation ?? ""))) return issue;
+    let updated: Issue;
+    try {
+      updated = await this.updateIssue(issue.id, { status: "todo" });
+    } catch (error) {
+      // e.g. 409 unresolved blockers: the task waits on another task, not on the person.
+      const reason = error instanceof Error ? error.message : String(error);
+      this.health.warnings.push(`unblock on answer ${link.externalKey} refused: ${reason}`);
+      await this.comment(issue.id, `A person answered on GitHub ${link.externalKey}, but this task could not return to todo: ${reason}. Resolve or remove the blocking task, then continue.`);
+      return issue;
+    }
+    link.baseSnapshot.paperclipStatus = "todo";
+    await this.comment(issue.id, `A person answered on GitHub ${link.externalKey} while this task was blocked. It returns to todo: read the new comments; if the wait is still real, block it again with the reason, otherwise continue the delivery.`);
+    return updated;
   }
 
   private async syncFields(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
@@ -2411,6 +2447,16 @@ export class SyncEngine {
       originId,
     });
     this.issueCache.set(followUp.id, followUp);
+    // agents-brain-community#668 (CON-1243 -> CON-1246): the follow-up
+    // replaces the previous task. Left in review, it stayed open forever and,
+    // once named as a blocker, kept the follow-up from ever leaving blocked.
+    if (issue.status === "in_review" && !this.hasActiveRun(issue)) {
+      try {
+        await this.updateIssue(issue.id, { status: "cancelled" });
+      } catch (error) {
+        this.health.warnings.push(`cancel superseded ${issueLabel(issue)} failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     link.handoffHistory.push({ issueId: issue.id, endedAt: this.nowIso(), cause: "external_reopen" });
     link.issueId = followUp.id;
     link.baseSnapshot.paperclipStatus = followUp.status;
