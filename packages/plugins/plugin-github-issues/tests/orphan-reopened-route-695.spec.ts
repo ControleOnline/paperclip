@@ -57,4 +57,17 @@ describe("an ownerless task on a reopened Working card goes to the reopened fixe
     const after = await reopenedOrphan("Working", ["agent:qa", "agent:developer:done"]);
     expect(after.assigneeAgentId).not.toBe("agent-dev");
   });
+
+  // CON-1807: the delivered round is the stage label's work, so the ownerless
+  // Working task goes to QA instead of sitting with nobody (dead Working slot).
+  it("hands the ownerless delivered reopened round to the stage-label agent (QA)", async () => {
+    const after = await reopenedOrphan("Working", ["agent:qa", "agent:developer:done"]);
+    expect(after.assigneeAgentId).toBe("agent-qa");
+    expect(after.status).toBe("todo");
+  });
+
+  it("still sends an undelivered reopened round to the reopened fixer", async () => {
+    const after = await reopenedOrphan("Working", ["agent:qa"]);
+    expect(after.assigneeAgentId).toBe("agent-dev");
+  });
 });
