@@ -18,7 +18,7 @@ import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, shadowReport } from "./board-shadow.js";
 import { addEdge, inheritedRanks, parseDependencyRefs, refKey, type BlockingEdges, type IssueRef } from "./dependency-priority.js";
-import { BOARD_COLUMNS, decideBoard, gatesComplete, machineColumnFor, occupancy, parkedOnMonitor, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
+import { BOARD_COLUMNS, decideBoard, gatesComplete, isDocumentationRole, machineColumnFor, occupancy, parkedOnMonitor, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -2098,6 +2098,16 @@ export class SyncEngine {
     // explicit owner order through `/paperclip assign` (handleCommand), both
     // outside this path. The fingerprint is left as it was, so the standing
     // routing applies again once the card returns to an operational column.
+    // CON-1807 (api-platform-integration#455): documentation runs in Done
+    // (owner rule 2026-12-28, agents-brain-community#685). A published card in
+    // Done with a documenter stage label is handed to that agent; nothing else
+    // routes in Done.
+    if (this.documentationInDone(task)) {
+      const route = await this.documentationRoute(task);
+      if (!route || route.agentId === issue.assigneeAgentId || this.hasActiveRun(issue)) return issue;
+      link.routing.fingerprint = route.fingerprint;
+      return this.applyLabelRoute(link, issue, task, route);
+    }
     if (NOT_WORKING_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? ""))) return issue;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     // Handled before the fingerprint check so tasks already looping when this
@@ -2238,6 +2248,24 @@ export class SyncEngine {
     return updated;
   }
 
+  /** CON-1807: open, in Done, published to production, with a documentation-role stage label. */
+  private documentationInDone(task: ExternalTask): boolean {
+    if (task.state.category === "terminal") return false;
+    if (normalizeName(task.envelope.projectColumn ?? "") !== "done") return false;
+    const labels = task.labels.map((l) => normalizeName(l));
+    return labels.includes(PRODUCTION_LABEL) && stageRoles(labels).some((role) => isDocumentationRole(role));
+  }
+
+  /** The stage-label route to a documentation agent (documenter/Manager), or null (CON-1807). */
+  private async documentationRoute(task: ExternalTask): Promise<RoutingDecision | null> {
+    const agents = await this.agentList();
+    const route = resolveRoute(task, this.deps.config, agents);
+    const target = agents.find((a) => a.id === route.agentId);
+    if (!target || !LABEL_ROUTES.has(route.ruleKind)) return null;
+    const documentation = [target.urlKey, target.name, target.role].some((n) => Boolean(n) && isDocumentationRole(String(n).replace(/\s+/g, "-")));
+    return documentation ? route : null;
+  }
+
   /**
    * paperclip#203 (CON-1500): the label route points at another agent than the
    * standing decision, in an operational column, and that decision is not an
@@ -2247,6 +2275,11 @@ export class SyncEngine {
   private async labelHandoffOutstanding(link: TaskLink, task: ExternalTask): Promise<boolean> {
     if (!this.deps.config.labelsWake || task.state.category === "terminal") return false;
     if (link.routing.ruleKind === "comment_command") return false;
+    // CON-1807: a documenter label on a published card in Done is a hand-off.
+    if (this.documentationInDone(task)) {
+      const route = await this.documentationRoute(task);
+      return Boolean(route && route.agentId !== link.routing.agentId);
+    }
     if (NOT_WORKING_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? ""))) return false;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (LABEL_ROUTES.has(route.ruleKind) && Boolean(route.agentId) && route.agentId !== link.routing.agentId) return true;
