@@ -18,7 +18,7 @@ import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, shadowReport } from "./board-shadow.js";
 import { addEdge, inheritedRanks, parseDependencyRefs, refKey, type BlockingEdges, type IssueRef } from "./dependency-priority.js";
-import { BOARD_COLUMNS, decideBoard, gatesComplete, machineColumnFor, occupancy, parkedOnMonitor, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
+import { BOARD_COLUMNS, decideBoard, gatesComplete, machineColumnFor, occupancy, parkedOnMonitor, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -845,7 +845,10 @@ export class SyncEngine {
     const candidates = new Set<string>();
     for (const item of board.state.items) {
       const task = item.task;
-      if (item.state !== "open" || item.column !== "blocked" || !task || task.humanOwned || !task.assigneeRole) continue;
+      if (item.state !== "open" || item.column !== "blocked" || !task || task.humanOwned) continue;
+      // CON-1778: an unassigned todo task with a stage label (agent:<role>) is
+      // still agent work: admission assigns it only after the card leaves Blocked.
+      if (!task.assigneeRole && stageRoles(item.labels).length === 0) continue;
       if (task.status !== "todo" && task.status !== "in_progress") continue;
       if ((item.humanAssignees ?? []).length > 0) continue;
       candidates.add(normalizeName(`${item.repository}#${item.number}`));
