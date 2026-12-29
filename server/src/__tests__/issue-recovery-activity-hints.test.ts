@@ -12,6 +12,26 @@ import { seedRecoveryPopulation } from "./helpers/recovery-population.js";
 
 vi.hoisted(() => { process.env.PAPERCLIP_DEBUG_WORK_SIGNALS = "stranded-assignments:1,assigned-work-invariant:1"; });
 
+// The claim writes the lease with the database clock (clock_timestamp() + 60 s, wall time), and
+// the watch arms its local deadline as `controllerLeaseExpiresAt - Date.now()`. Under this test's
+// fake Date, simulated time runs minutes ahead of the database, so every run claimed after the
+// warm-up started with a negative deadline: it survived only if its immediate renewal returned
+// before the next advance step, otherwise it failed with controller_lease_lost (#692, shard log
+// at simulated 11:17 vs wall 11:09). Translate the claimed lease into simulated time, keeping its
+// real remaining duration; renewals and the database-side checks are unchanged.
+vi.mock("../services/legacy-controller-lease.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../services/legacy-controller-lease.js")>();
+  const wallNow = () => performance.timeOrigin + performance.now();
+  return {
+    ...original,
+    watchLegacyControllerLease: ((db, run, ...rest) => original.watchLegacyControllerLease(db,
+      run.controllerLeaseExpiresAt
+        ? { ...run, controllerLeaseExpiresAt: new Date(Date.now() + run.controllerLeaseExpiresAt.getTime() - wallNow()) }
+        : run,
+      ...rest)) as typeof original.watchLegacyControllerLease,
+  };
+});
+
 const MINUTE = 60_000;
 const measuring = Boolean(process.env.RECOVERY_ACTIVITY_REPORT);
 const report = (label: string, summary: unknown) => {
@@ -20,7 +40,7 @@ const report = (label: string, summary: unknown) => {
 // Captured before the test fakes timers, so pacing below waits on the wall clock.
 const realSetTimeout = globalThis.setTimeout;
 const wallSleep = (ms: number) => new Promise<void>(resolve => { realSetTimeout(resolve, ms); });
-// The test fakes Date and setTimeout but not setInterval, so a run's lease deadline
+// Besides the claim translation above: the test fakes Date and setTimeout but not setInterval, so a run's lease deadline
 // (LEGACY_CONTROLLER_LEASE_MS, fake clock) and its renewal tick (LEGACY_CONTROLLER_RENEW_MS,
 // real setInterval) run on different clocks. If simulated time outruns the wall clock by more
 // than LEASE/RENEW (6x), a healthy run loses its lease before its first renewal
