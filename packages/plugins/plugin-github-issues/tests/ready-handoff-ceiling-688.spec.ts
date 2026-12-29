@@ -30,6 +30,8 @@ async function board() {
   const ready = (await env.issues()).find((i) => i.title.includes("Ready card"))!;
   expect(ready.assigneeAgentId).toBe("agent-dev");
   await env.updateIssue(ready.id, { status: "done", executionRunId: null, checkoutRunId: null });
+  // The board read uses the status the last pass synced: one pass records "done".
+  await env.sync();
   // Card 1 is live in Working and takes the only slot.
   env.fake.addIssue({ number: 1, title: "Working card", labels: ["agent:developer"] });
   env.fake.setColumn(1, "Working");

@@ -27,7 +27,10 @@ async function publishedIn(column: string, status: string) {
   await env.sync();
   const issue = (await env.issues())[0]!;
   await env.updateIssue(issue.id, { status, executionRunId: null, checkoutRunId: null });
-  env.fake.touch(1, { labels: ["agent:devops:production", "agent:devops:done"] });
+  await env.sync();
+  // The stage label stays (like agent:technical-documenter on #586), so the
+  // route does not change and the finished task is not reopened.
+  env.fake.touch(1, { labels: ["agent:developer", "agent:devops:production", "agent:devops:done"] });
   await env.sync();
   await env.sync();
   return { env, item: `item-${env.fake.byNumber(REPO, 1).node_id}` };
