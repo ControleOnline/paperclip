@@ -30,6 +30,21 @@ describe("lean admission", () => {
     expect(await env.issues()).toHaveLength(2);
   });
 
+  it("does not count a todo whose card sits in a human column against maxOpenPerAgent (#691)", async () => {
+    const env = await createEnv({ ...BOARD, openStatuses: ["Ready", "Blocked"], admission: { maxOpenPerAgent: 1 } });
+    await ready(env, 1, "Parked");
+    await env.sync();
+    const [parked] = await env.issues();
+    env.fake.setColumn(1, "Blocked");
+    await env.sync();
+    // The card stays todo in Paperclip while a person holds it in Blocked.
+    await env.updateIssue(parked!.id, { status: "todo" });
+    await ready(env, 2, "Next");
+    await env.sync();
+    const titles = (await env.issues()).map((i) => i.title);
+    expect(titles.some((t) => t.includes("Next"))).toBe(true);
+  });
+
   it("gives the free slot to the highest priority task", async () => {
     const env = await createEnv({ ...BOARD, admission: { maxOpenPerAgent: 1, priority: ["governanca"] } });
     await ready(env, 1, "Feature");
