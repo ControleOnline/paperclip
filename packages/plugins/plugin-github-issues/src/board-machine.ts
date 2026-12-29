@@ -594,6 +594,17 @@ function assignTransition(v: ItemView, name: string, role: string, ruleId: RuleI
   return transition(v, name, actions, [...extra, ...v.owner.ruleIds]);
 }
 
+/**
+ * Roles that work a delivery after production (agents-brain-community#685):
+ * the documenters (technical-documenter, functional-documenter, ...) and the
+ * Manager, who closes the documentation. They work the card in Done.
+ */
+export function isDocumentationRole(role: string | null): boolean {
+  if (!role) return false;
+  const key = roleKey(role);
+  return key === "manager" || /(^|-)documenter$/.test(key);
+}
+
 /** Per-item rules; null = the item waits for the admission pass (an eligible Ready card). */
 function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): BoardTransition | null {
   const { item, column } = v;
@@ -659,7 +670,13 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
 
   // R12: production published -> Done, even before the issue closes. A finished,
   // idle task on an open issue labelled agent:devops:production is not homologation.
-  const published = labels.has(PRODUCTION_LABEL) && !task?.activeRun && (!task || task.status === "done");
+  // agents-brain-community#685: documentation happens in Done (owner rule,
+  // 2026-12-28), so a documenter or the Manager holding the task (running or
+  // waiting) never keeps a published card in Ready/Working: it goes to Done
+  // and takes no Working slot.
+  const production = labels.has(PRODUCTION_LABEL);
+  const documenting = isDocumentationRole(task?.assigneeRole ?? null);
+  const published = production && (!task || documenting || (!task.activeRun && task.status === "done"));
   if (published && (column === BOARD_COLUMNS.working || column === BOARD_COLUMNS.ready)) {
     return transition(v, "productionToDone", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.done, ruleId: "R12-deploy-only-devops-production-to-done" }]);
   }
@@ -674,6 +691,9 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
   }
 
   if (column === BOARD_COLUMNS.done) {
+    // R12 over R04 (agents-brain-community#685): a card published to production
+    // never leaves Done; the documenter working the open issue stays there.
+    if (production) return none(v, "published to production: documentation runs in Done", "R12-deploy-only-devops-production-to-done");
     // R04: a worker (not DevOps) running an open issue left in Done moves it to Working.
     if (task && task.status === "in_progress" && task.activeRun && task.assigneeRole && task.assigneeRole !== "devops") {
       return transition(v, "handOn", [
