@@ -778,7 +778,8 @@ export class SyncEngine {
    * paperclip#348 R17 sweep: the in_review hand-off runs once per status
    * change, so a card parked before R17 shipped (app-community#2255) kept its
    * Working slot on GitHub. Each pass applies the machine's parkedToReady
-   * moves from the fresh board read; nothing else is moved here.
+   * and productionToDone (R12, agents-brain-community#673) moves from the
+   * fresh board read; nothing else is moved here.
    */
   private async sweepParked(): Promise<void> {
     const board = this.freshBoard();
@@ -787,7 +788,10 @@ export class SyncEngine {
     try {
       wanted = new Map();
       for (const t of decideBoard(board.state, board.config).transitions) {
-        if (t.name !== "parkedToReady") continue;
+        // agents-brain-community#673: productionToDone (R12) was only logged in
+        // enforce mode (api-platform-integration#586 sat in Ready with
+        // agent:devops:production): the sweep applies it like parkedToReady.
+        if (t.name !== "parkedToReady" && t.name !== "productionToDone") continue;
         const move = t.actions.find((a) => a.kind === "moveColumn");
         if (move?.kind === "moveColumn") wanted.set(t.key, move.to);
       }
@@ -808,7 +812,8 @@ export class SyncEngine {
           const moved = await this.outbound.machineMove(link, column);
           if (!moved) return;
           await this.links.save(link);
-          this.deps.ctx.logger.info("[plugin] board-machine parked to ready", { companyId: this.deps.companyId, externalKey: link.externalKey, from, column: moved, ruleId: "R17-parked-in-review-frees-working" });
+          const toDone = normalizeName(moved) === "done";
+          this.deps.ctx.logger.info(toDone ? "[plugin] board-machine production to done" : "[plugin] board-machine parked to ready", { companyId: this.deps.companyId, externalKey: link.externalKey, from, column: moved, ruleId: toDone ? "R12-deploy-only-devops-production-to-done" : "R17-parked-in-review-frees-working" });
         });
       }
     }
