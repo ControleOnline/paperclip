@@ -9,7 +9,7 @@ function send(message) {
 
 function sendNestedHostRequest(originalRequest, invocationId) {
   const nestedId = `nested-${nextRequestId++}`;
-  const params = originalRequest.params?.params ?? originalRequest.params?.parameters ?? originalRequest.params?.job?.probe ?? {};
+  const params = originalRequest.params?.params ?? originalRequest.params?.parameters ?? originalRequest.params?.job?.probe ?? originalRequest.params?.parsedBody?.probe ?? {};
   const mode = params.mode;
   const requestedCompanyId = params.requestedCompanyId;
   const hostMethod = params.hostMethod || "companies.get";
@@ -110,7 +110,7 @@ rl.on("line", (line) => {
       id: message.id,
       result: {
         ok: true,
-        supportedMethods: ["getData", "performAction", "resourceLifecycle", "workspaceOperation", "workspacePrepare", "executeTool", "runJob", "onEvent"],
+        supportedMethods: ["getData", "performAction", "resourceLifecycle", "workspaceOperation", "workspacePrepare", "executeTool", "runJob", "handleWebhook", "onEvent"],
       },
     });
     return;
@@ -120,7 +120,7 @@ rl.on("line", (line) => {
   // on the host until its TTL ends.
   if (message.id === undefined) return;
 
-  if (["getData", "performAction", "resourceLifecycle", "workspaceOperation", "workspacePrepare", "executeTool", "runJob"].includes(method)) {
+  if (["getData", "performAction", "resourceLifecycle", "workspaceOperation", "workspacePrepare", "executeTool", "runJob", "handleWebhook"].includes(method)) {
     sendNestedHostRequest(message, message.paperclipInvocation?.id);
     return;
   }

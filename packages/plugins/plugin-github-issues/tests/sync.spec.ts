@@ -257,6 +257,36 @@ describe("inbound import", () => {
     expect(await env.issues()).toHaveLength(1);
   });
 
+  it("does not hold a webhook behind a running sync; the sync applies the hint before it ends (paperclip#348)", async () => {
+    const env = await createEnv();
+    const original = env.fake.fetch.bind(env.fake);
+    let release!: () => void;
+    let reached!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const pollStarted = new Promise<void>((resolve) => { reached = resolve; });
+    let gated = true;
+    env.fake.fetch = (async (url: string, init?: unknown) => {
+      if (gated) {
+        gated = false;
+        reached();
+        await gate;
+      }
+      return original(url as never, init as never);
+    }) as typeof env.fake.fetch;
+    let syncDone = false;
+    const job = env.harness.runJob("github-issues-sync", { trigger: "schedule" }).then(() => { syncDone = true; });
+    await pollStarted;
+    // Before the fix the webhook waited for the lock and this await never returned.
+    seedIssue(env);
+    const payload = JSON.stringify({ action: "opened", issue: { number: 1 }, repository: { full_name: REPO, owner: { login: "acme" } } });
+    await env.plugin.definition.onWebhook!({ endpointKey: "github", headers: { "X-GitHub-Event": "issues" }, rawBody: payload, requestId: "during-sync" });
+    expect(syncDone).toBe(false);
+    expect(await env.issues()).toHaveLength(0);
+    release();
+    await job;
+    expect(await env.issues()).toHaveLength(1);
+  });
+
   it("resolves project item webhooks through the issue node id", async () => {
     const env = await createEnv({ labels: [], project: { number: 7, columns: ["Ready"] } });
     const gh = env.fake.addIssue({ number: 3, title: "moved" });

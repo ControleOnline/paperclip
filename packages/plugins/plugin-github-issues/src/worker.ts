@@ -7,7 +7,7 @@ import type { ErrorCategory } from "./types.js";
 import { HealthStore, LinkStore, emptyHealth, recordError } from "./link-store.js";
 import { PLUGIN_ID, SYNC_JOB_KEY } from "./manifest.js";
 import { SyncEngine, linkScope } from "./sync-engine.js";
-import { parseWebhook, verifySignature } from "./webhook.js";
+import { parseWebhook, verifySignature, type WebhookHint } from "./webhook.js";
 import { Watchdog } from "./watchdog.js";
 
 export interface GitHubIssuesPluginOptions {
@@ -44,6 +44,41 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
   let host: PluginContext | null = null;
   const locks = new Map<string, Promise<unknown>>();
   const now = options.now ?? (() => new Date());
+
+  // paperclip#348: a webhook that arrives while the scheduled sync holds the
+  // company lock does not wait behind it. The host times the webhook call out
+  // after 30 s and a poll takes minutes, so the hint would fail and the hand-off
+  // would wait for the next poll. The hint is kept here and the running sync
+  // applies it before it releases the lock, inside its own job scope.
+  const syncing = new Set<string>();
+  const pendingHints = new Map<string, Map<string, { hint: WebhookHint; verified: boolean }>>();
+
+  function deferHint(companyId: string, hint: WebhookHint, verified: boolean): void {
+    const key = hint.repository && hint.number ? `${hint.repository.toLowerCase()}#${hint.number}` : `node:${hint.nodeId ?? ""}`;
+    const queue = pendingHints.get(companyId) ?? new Map();
+    queue.set(key, { hint, verified });
+    pendingHints.set(companyId, queue);
+  }
+
+  async function drainHints(companyId: string, engine: SyncEngine): Promise<number> {
+    let applied = 0;
+    for (;;) {
+      const queue = pendingHints.get(companyId);
+      if (!queue || queue.size === 0) break;
+      pendingHints.delete(companyId);
+      for (const { hint, verified } of queue.values()) {
+        try {
+          engine.health.lastWebhookAt = now().toISOString();
+          engine.health.webhookVerified = verified;
+          await engine.applyHint(hint);
+          applied += 1;
+        } catch (error) {
+          engine.health.warnings.push(`deferred webhook failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+    return applied;
+  }
 
   function serialize<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const previous = locks.get(key) ?? Promise.resolve();
@@ -209,11 +244,20 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
         const failures: string[] = [];
         for (const { companyId } of companies) {
           try {
+            syncing.add(companyId);
             const stats = await withEngine(ctx, companyId, async (engine) => {
-              const polled = await engine.poll(full);
-              await runWatchdog(ctx, companyId, engine);
-              return { ...polled, lastError: engine.health.lastError?.message ?? null };
-            });
+              try {
+                const polled = await engine.poll(full);
+                await runWatchdog(ctx, companyId, engine);
+                // From here new webhooks queue on the lock again; the hints
+                // that arrived during the poll are applied before it is released.
+                syncing.delete(companyId);
+                const deferredHints = await drainHints(companyId, engine);
+                return { ...polled, deferredHints, lastError: engine.health.lastError?.message ?? null };
+              } finally {
+                syncing.delete(companyId);
+              }
+            }).finally(() => syncing.delete(companyId));
             if (stats) ctx.logger.info("github issues sync finished", { companyId, ...stats });
             if (stats && stats.errors > 0) failures.push(`${companyId}: ${stats.errors} error(s)${stats.lastError ? `, last: ${stats.lastError}` : ""}`);
           } catch (error) {
@@ -320,6 +364,10 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
             continue;
           }
           verified = true;
+        }
+        if (syncing.has(companyId)) {
+          deferHint(companyId, hint, verified);
+          continue;
         }
         await withEngine(ctx, companyId, async (engine) => {
           engine.health.lastWebhookAt = now().toISOString();
