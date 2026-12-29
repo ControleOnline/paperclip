@@ -322,6 +322,21 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     expect(action(at(decision, 5), "handOn")).toMatchObject({ from: done, to: working });
   });
 
+  it("R12: card publicado em produção parado em In Review (antes do fix R12 x R04) vai para Done e não é republicado (agents-brain-community#685)", () => {
+    const prod = [...GATES, "agent:devops:done", "agent:devops:production"];
+    const decision = decideBoard(board([
+      // api-platform-integration#455: handed to In Review with the documenter assigned.
+      item(1, { column: inReview, labels: [...prod, "agent:technical-documenter"], task: task({ status: "todo", assigneeRole: "technical-documenter" }) }),
+      // Not published: In Review stays frozen for the publication rule.
+      item(2, { column: inReview, labels: [...GATES, "rc/1.0.0-rc.1"], task: task({ status: "done", assigneeRole: "devops" }) }),
+    ]), cfg());
+    const t = at(decision, 1);
+    expect(t.name).toBe("productionToDone");
+    expect(action(t, "moveColumn")).toMatchObject({ from: inReview, to: done });
+    expect(kinds(t).some((k) => k === "publish" || k === "wake")).toBe(false);
+    expect(at(decision, 2).name).not.toBe("productionToDone");
+  });
+
   it("R13: cota estourada: Developer/DevOps/CTO param sem fallback e retomam a mesma execução; SysAdmin usa a cadeia de reserva dele", () => {
     const decision = decideBoard(board([
       item(1),

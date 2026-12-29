@@ -641,6 +641,13 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
   // R10: human columns are untouchable (promotion is decided later, by group).
   if (isHumanColumn(column, config)) return none(v, `${column} is a human column`, "R10-human-columns-untouchable-in-review-frozen");
 
+  // R12 (agents-brain-community#685): a card already published to production
+  // that was handed to In Review before the R12 x R04 fix (the documenter
+  // path) is not waiting for publication: it lands in Done, never re-published.
+  if (column === BOARD_COLUMNS.inReview && labels.has(PRODUCTION_LABEL)) {
+    return transition(v, "productionToDone", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.done, ruleId: "R12-deploy-only-devops-production-to-done" }]);
+  }
+
   // R10/R11: In Review only waits for the publication rule (decided later).
   if (column === BOARD_COLUMNS.inReview) return none(v, "In Review waits for the publication rule", "R10-human-columns-untouchable-in-review-frozen");
 
@@ -887,6 +894,8 @@ export function decideBoard(state: BoardState, config: BoardConfig): BoardDecisi
     for (let i = 0; i < views.length; i += 1) {
       const v = views[i]!;
       if (!v.open || v.column !== BOARD_COLUMNS.inReview) continue;
+      // Already in production: R12 moves it to Done (agents-brain-community#685).
+      if (v.item.labels.map(normalizeName).includes(PRODUCTION_LABEL)) continue;
       if (publication.active === "human-approval-sunday-0900" && !v.item.labels.map(normalizeName).includes(config.publication.approvalLabel)) continue;
       if (quota.has("devops")) {
         transitions[i] = none(v, "quota exhausted for devops: publication waits", "R13-quota-stops-without-fallback");
