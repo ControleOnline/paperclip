@@ -2102,6 +2102,7 @@ export class SyncEngine {
     // (owner rule 2026-12-28, agents-brain-community#685). A published card in
     // Done with a documenter stage label is handed to that agent; nothing else
     // routes in Done.
+    if (process.env.VITEST) console.log("DBG1807 syncRouting", JSON.stringify({ col: task.envelope.projectColumn, cat: task.state.category, labels: task.labels, inDone: this.documentationInDone(task), route: await resolveRoute(task, this.deps.config, await this.agentList()), agents: (await this.agentList()).map((a) => a.id), assignee: issue.assigneeAgentId, run: [issue.executionRunId, issue.checkoutRunId] }));
     if (this.documentationInDone(task)) {
       const route = await this.documentationRoute(task);
       if (!route || route.agentId === issue.assigneeAgentId || this.hasActiveRun(issue)) return issue;
