@@ -7,6 +7,7 @@ import { createLiveRunEventRedactor } from "./live-run-event-redaction.js";
 import { projectInstanceSecretService } from "./project-instance-secrets.js";
 import { pluginAgentRuntimeState, pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
+import { executionHeldIssueIds } from "./execution-blocker.js";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -902,6 +903,13 @@ export function buildHostServices(
       }
     }
     return null;
+  };
+
+  // agents-brain-community#678: plugins see whether a recovery action holds a
+  // task's execution, so a held todo does not reserve a board slot.
+  const withExecutionHeld = async (companyId: string, rows: Issue[]): Promise<Issue[]> => {
+    const held = await executionHeldIssueIds(db, companyId, rows.map((r) => r.id));
+    return rows.map((r) => ({ ...r, executionHeld: held.has(r.id) }));
   };
 
   const applyWindow = <T>(rows: T[], params?: { limit?: unknown; offset?: unknown }): T[] => {
@@ -2062,10 +2070,11 @@ export function buildHostServices(
         // Push the non-member visibility predicate into the list query so private
         // issues are filtered at the SQL layer before they can reach a plugin.
         const readCondition = await issueReadSqlCondition(db, pluginIssuePrivacyActor);
-        return applyWindow(
+        const rows = applyWindow(
           (await issues.list(companyId, { ...(params as any), readCondition })) as Issue[],
           params,
         );
+        return withExecutionHeld(companyId, rows);
       },
       async get(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -2073,7 +2082,7 @@ export function buildHostServices(
         const issue = await issues.getById(params.issueId);
         if (!inCompany(issue, companyId)) return null;
         if (!(await pluginCanReadIssue(issue))) return null;
-        return issue as Issue;
+        return (await withExecutionHeld(companyId, [issue as Issue]))[0] ?? null;
       },
       async create(params) {
         const companyId = ensureCompanyId(params.companyId);

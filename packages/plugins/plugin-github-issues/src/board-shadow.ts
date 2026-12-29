@@ -63,6 +63,11 @@ function iso(value: Date | string | null | undefined): string | null {
   return Number.isNaN(t) ? null : new Date(t).toISOString();
 }
 
+/** agents-brain-community#678: the host flags a task whose execution a recovery action holds. */
+export function isExecutionHeld(issue: Issue): boolean {
+  return Boolean((issue as { executionHeld?: boolean }).executionHeld);
+}
+
 export function boardTask(issue: Issue, roles: Map<string, string>): BoardTask {
   const monitor = (issue as { monitorNextCheckAt?: Date | string | null }).monitorNextCheckAt;
   return {
@@ -72,6 +77,7 @@ export function boardTask(issue: Issue, roles: Map<string, string>): BoardTask {
     humanOwned: Boolean(issue.assigneeUserId),
     activeRun: Boolean(issue.executionRunId || issue.checkoutRunId),
     monitorAt: iso(monitor),
+    held: isExecutionHeld(issue),
   };
 }
 

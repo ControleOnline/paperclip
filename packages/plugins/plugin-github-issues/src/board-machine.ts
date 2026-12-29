@@ -96,6 +96,12 @@ export interface BoardTask {
   activeRun: boolean;
   /** ISO time of the next scheduled monitor check, if any. */
   monitorAt: string | null;
+  /**
+   * agents-brain-community#678: the orchestrator holds the task's execution
+   * (executionBlocker, e.g. legacy_execution_requires_reconciliation): it
+   * cannot run until a person resolves the recovery action.
+   */
+  held?: boolean;
 }
 
 export interface BoardItem {
@@ -470,7 +476,8 @@ function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
  * Working column counts (manual/person cards, done-but-not-moved, in_progress
  * between gates), plus a Ready card already given to a worker (reserved:
  * assigned waiting stays Ready, R03). Not counted: a task parked on a future
- * monitor, a SysAdmin task, anything outside Ready/Working (Deploy included).
+ * monitor, a Ready task held by a recovery action (#678), a SysAdmin task,
+ * anything outside Ready/Working (Deploy included).
  */
 function occupiesSlot(v: ItemView, config: BoardConfig): boolean {
   if (!v.open) return false;
@@ -482,6 +489,9 @@ function occupiesSlot(v: ItemView, config: BoardConfig): boolean {
     if (!task || !LIVE.has(task.status)) return false;
     // Gates complete: DevOps homologates in place without a slot (R07).
     if (task.assigneeRole === "devops" || v.owner.role === "devops") return false;
+    // agents-brain-community#678: a task held by a recovery action cannot run,
+    // so it reserves nothing; three such CTO todos froze admission at 3/5.
+    if (task.held) return false;
     return true;
   }
   return false;

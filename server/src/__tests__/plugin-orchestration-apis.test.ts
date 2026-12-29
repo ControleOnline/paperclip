@@ -21,6 +21,7 @@ import {
   issueAttachments,
   issueComments,
   issueDocuments,
+  issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
   issues,
@@ -1403,6 +1404,24 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
       const ids = listed.map((issue) => issue.id);
       expect(ids).toContain(openIssueId);
       expect(ids).not.toContain(privateIssueId);
+    });
+
+    it("flags issues whose execution a recovery action holds (agents-brain-community#678)", async () => {
+      const { companyId, openIssueId } = await seedOpenAndPrivate();
+      const resolvedIssueId = randomUUID();
+      await db.insert(issues).values({ id: resolvedIssueId, companyId, title: "Recovered", status: "todo", priority: "medium", visibility: "open" });
+      const hold = { companyId, kind: "active_run_watchdog", ownerType: "board", cause: "legacy_execution_requires_reconciliation",
+        nextAction: "Reconcile the legacy execution before running again.", evidence: {} };
+      await db.insert(issueRecoveryActions).values([
+        { ...hold, sourceIssueId: openIssueId, status: "active", fingerprint: randomUUID() },
+        { ...hold, sourceIssueId: resolvedIssueId, status: "resolved", outcome: "restored", fingerprint: randomUUID(), resolvedAt: new Date() },
+      ]);
+      const services = buildHostServices(db, "plugin-record-id", "paperclip.github-issues", createEventBusStub());
+      const listed = await services.issues.list({ companyId });
+      expect(listed.find((issue) => issue.id === openIssueId)?.executionHeld).toBe(true);
+      expect(listed.find((issue) => issue.id === resolvedIssueId)?.executionHeld).toBe(false);
+      await expect(services.issues.get({ issueId: openIssueId, companyId })).resolves.toMatchObject({ executionHeld: true });
+      await expect(services.issues.get({ issueId: resolvedIssueId, companyId })).resolves.toMatchObject({ executionHeld: false });
     });
 
     it("returns null from issues.get for a private issue", async () => {
