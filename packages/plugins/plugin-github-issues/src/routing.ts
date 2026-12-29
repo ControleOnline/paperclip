@@ -162,6 +162,13 @@ export function developerDelivered(labels: readonly string[]): boolean {
   return labels.includes("agent:developer:done") || labels.includes("agent:qa:accepted");
 }
 
+/** A reopened issue whose new round the Developer already delivered to a later stage (CON-1807). */
+export function reopenedRoundDelivered(raw: readonly string[]): boolean {
+  const labels = raw.map((l) => normalizeName(l));
+  if (labels.includes("agent:developer") || !developerDelivered(labels)) return false;
+  return labels.some((l) => /^agent:[^:]+$/.test(l) && l !== "agent:developer");
+}
+
 export function deliveryGatesReady(task: ExternalTask, config: GitHubConnectorConfig): boolean {
   const labels = task.labels.map((l) => normalizeName(l));
   const has = (l: string) => labels.includes(l);
@@ -387,8 +394,13 @@ export function resolveRoute(
   const enabled = config.routingRules.filter((r) => r.enabled);
   // A reopened issue goes back to its fixer, whatever label or column it still
   // carries; only a comment command overrides it.
+  // CON-1807 (ui-ppc#144 / CON-1610): only until the Developer delivers the
+  // reopened round again. Delivered (developer:done or qa:accepted) with a
+  // stage label other than agent:developer is the next stage's work, so the
+  // stage label routes it (the board machine says QA, and #686 hands an
+  // ownerless Working task to that agent).
   for (const rule of stateRules) {
-    if (stateKey === "reopened" && normalizeName(rule.match) === "reopened" && usable(rule.agentId, `state ${rule.match}`)) return decide(rule.agentId, "state");
+    if (stateKey === "reopened" && !reopenedRoundDelivered(task.labels) && normalizeName(rule.match) === "reopened" && usable(rule.agentId, `state ${rule.match}`)) return decide(rule.agentId, "state");
   }
   for (const rule of enabled.filter((r) => r.kind === "label")) {
     if (task.labels.includes(normalizeName(rule.match)) && usable(rule.agentId, `label ${rule.match}`)) return decide(rule.agentId, "label");
