@@ -24,12 +24,10 @@ async function publishedInDone(labels: string[]) {
   const issue = (await env.issues())[0]!;
   await env.updateIssue(issue.id, { status: "in_review", assigneeAgentId: "agent-dev", executionRunId: null, checkoutRunId: null });
   env.fake.setColumn(1, "Done");
-  env.fake.touch(1, { labels: labels.map((name) => ({ name })) } as never);
+  env.fake.touch(1, { labels });
   await env.sync();
   await env.sync();
-  const out = (await env.issues()).find((i) => i.id === issue.id)!;
-  console.log("DEBUG1807", JSON.stringify({ status: out.status, assignee: out.assigneeAgentId, comments: (await env.comments(issue.id)).map((c: any) => c.body), entities: await (env.harness as any).ctx.entities?.list?.({}) }, null, 1));
-  return out;
+  return (await env.issues()).find((i) => i.id === issue.id)!;
 }
 
 describe("a published card in Done goes to the documenter (CON-1807)", () => {
