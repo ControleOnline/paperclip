@@ -66,6 +66,27 @@ describe("an open card the built-in workflow left in Done goes back (paperclip#3
     expect(env.fake.columnMoves.filter((m) => m.itemId === item)).toEqual([]);
   });
 
+  it("also returns a card with no Paperclip task (11 of the 12 had none)", async () => {
+    const env = await createEnv({
+      syncMode: "bidirectional",
+      labels: [],
+      runMode: "symphony_compatible",
+      openStatuses: ["Ready", "Working"],
+      project: { number: 7, columns: COLUMNS },
+      routing: { triageAgentId: "agent-triage", deliveryAgent: "Developer", rules: [] },
+      writeBack: { postBacklink: false, projectStatus: true, allowPaperclipClosure: false, transitions: [] },
+    });
+    env.fake.projectOptions = [...COLUMNS, "Done", "Backlog", "Blocked"].map((name) => ({ id: `opt-${name}`, name }));
+    env.fake.addIssue({ number: 2, title: "Never imported", labels: [] });
+    env.fake.setColumn(2, "Done");
+    const node = env.fake.byNumber(REPO, 2).node_id;
+    env.fake.statusHistory.set(node, { previous: "Ready", status: "Done", actor: "github-project-automation" });
+    await env.sync();
+    await env.sync();
+    expect(await env.issues()).toHaveLength(0);
+    expect(env.fake.columnMoves).toContainEqual({ itemId: `item-${node}`, optionId: "opt-Ready" });
+  });
+
   it("leaves a card whose origin is unknown", async () => {
     const { env, item } = await strandedDone({ previous: null, actor: "github-project-automation" });
     expect(env.fake.columnMoves.filter((m) => m.itemId === item)).toEqual([]);

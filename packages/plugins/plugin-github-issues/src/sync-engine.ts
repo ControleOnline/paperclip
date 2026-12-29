@@ -899,40 +899,58 @@ export class SyncEngine {
     const board = this.freshBoard();
     const project = this.deps.config.project;
     if (!board || !project || !outboundAllowed(this.deps.config) || !this.deps.config.writeBack.projectStatus) return;
-    const candidates = new Set<string>();
+    const candidates = new Map<string, { repository: string; number: number }>();
     for (const item of board.state.items) {
       if (item.state !== "open" || item.column !== BOARD_COLUMNS.done) continue;
       if (item.labels.some((l) => normalizeName(l) === PRODUCTION_LABEL)) continue;
       if ((item.humanAssignees ?? []).length > 0 || item.task?.humanOwned) continue;
-      candidates.add(normalizeName(`${item.repository}#${item.number}`));
+      candidates.set(normalizeName(`${item.repository}#${item.number}`), { repository: item.repository, number: item.number });
       if (candidates.size >= STRANDED_DONE_LIMIT) break;
     }
     if (candidates.size === 0) return;
-    for (let offset = 0, page = 0; candidates.size > 0 && page < 100; page += 1, offset += 1000) {
+    // Most stranded cards have no task yet (the issue was never imported or
+    // its task is done): the card moves either way; a linked one keeps its link in step.
+    const linked = new Map<string, TaskLink>();
+    for (let offset = 0, page = 0; linked.size < candidates.size && page < 100; page += 1, offset += 1000) {
       const batch = await this.links.list(1000, offset);
       if (batch.length === 0) break;
       for (const link of batch) {
         const key = normalizeName(`${link.repository}#${link.number}`);
-        if (!candidates.has(key) || link.status === "unlinked") continue;
-        candidates.delete(key);
-        await this.safeOutbound(async () => {
-          const raw = await this.deps.client.getIssue(link.repository, link.number);
-          if (!raw?.node_id || raw.state !== "open") return;
-          const history = await this.deps.client.projectStatusHistory(raw.node_id, project);
-          if (!history || normalizeName(history.column ?? "") !== BOARD_COLUMNS.done) return;
-          if (normalizeName(history.login ?? "") !== "github-project-automation") return;
-          const previous = normalizeName(history.previous ?? "");
-          if (!previous || previous === BOARD_COLUMNS.done) return;
-          const target = previous === BOARD_COLUMNS.working ? BOARD_COLUMNS.ready : history.previous!;
-          link.baseSnapshot.stateName = history.column ?? "Done";
-          const moved = await this.outbound.machineMove(link, target);
-          if (!moved) return;
-          await this.links.save(link);
-          this.deps.ctx.logger.info("[plugin] board-machine restored stranded done", { companyId: this.deps.companyId, externalKey: link.externalKey, from: history.column, previous: history.previous, column: moved, ruleId: "R12-deploy-only-devops-production-to-done" });
-        });
+        if (candidates.has(key) && link.status !== "unlinked") linked.set(key, link);
       }
     }
-    if (candidates.size > 0) this.deps.ctx.logger.info("[plugin] open cards in Done without a task link", { companyId: this.deps.companyId, keys: [...candidates] });
+    for (const [key, ref] of candidates) {
+      await this.safeOutbound(async () => {
+        const raw = await this.deps.client.getIssue(ref.repository, ref.number);
+        if (!raw?.node_id || raw.state !== "open") return;
+        const history = await this.deps.client.projectStatusHistory(raw.node_id, project);
+        if (!history || normalizeName(history.column ?? "") !== BOARD_COLUMNS.done) return;
+        if (normalizeName(history.login ?? "") !== "github-project-automation") return;
+        const previous = normalizeName(history.previous ?? "");
+        if (!previous || previous === BOARD_COLUMNS.done) return;
+        const target = previous === BOARD_COLUMNS.working ? BOARD_COLUMNS.ready : history.previous!;
+        const link = linked.get(key) ?? null;
+        let moved: string | null = null;
+        if (link) {
+          link.baseSnapshot.stateName = history.column ?? "Done";
+          moved = await this.outbound.machineMove(link, target);
+          if (moved) await this.links.save(link);
+        } else {
+          this.projectMetaCache ??= await this.deps.client.projectMeta(project);
+          const option = this.projectMetaCache.options.find((o) => normalizeName(o.name) === normalizeName(target));
+          this.projectCache.delete(raw.node_id);
+          await this.loadProjectStates([{ raw, repository: repositoryOf(raw, ref.repository) }]);
+          const itemId = this.projectCache.get(raw.node_id)?.itemId ?? null;
+          if (!option || !itemId) return;
+          await this.deps.client.setProjectColumn(this.projectMetaCache, itemId, option.id);
+          moved = option.name;
+          this.passMoves.set(key, normalizeName(option.name));
+          if (this.board) this.board.state = withColumn(this.board.state, `${ref.repository}#${ref.number}`, normalizeName(option.name));
+        }
+        if (!moved) return;
+        this.deps.ctx.logger.info("[plugin] board-machine restored stranded done", { companyId: this.deps.companyId, externalKey: key, linked: link !== null, from: history.column, previous: history.previous, column: moved, ruleId: "R12-deploy-only-devops-production-to-done" });
+      });
+    }
   }
 
   /** A column move the plugin made: the cached board follows, so the next decision counts it. */
