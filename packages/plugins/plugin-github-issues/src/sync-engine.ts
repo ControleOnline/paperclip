@@ -117,6 +117,8 @@ const MACHINE_COLUMNS = new Set(["ready", "working", "done"]);
 const SHADOW_LOG_LIMIT = 10;
 /** Columns whose live tasks never occupy the global maxWorking cap (#203). */
 const NOT_WORKING_COLUMNS = new Set([...DEPLOY_COLUMNS, "backlog", "blocked", "in review", "done"]);
+/** Human columns: a todo parked there is never dispatched nor counted as live work (#691). */
+const HUMAN_HOLD_COLUMNS = new Set(["backlog", "blocked", "in review"]);
 /** paperclip#348 class (a): operational columns where a blocked agent task is reactivated. */
 const OPEN_QUEUE_COLUMNS = new Set(["ready", "working"]);
 /** paperclip#348 class (a): one reactivation per link per day, so a task that blocks again cannot loop. */
@@ -1213,9 +1215,18 @@ export class SyncEngine {
     // A todo parked on a future monitor is not live work: it must not occupy
     // the agent queue or the global Working cap while it waits (#203).
     const now = Date.now();
-    const todo = (await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "todo", limit: Math.max(limit, 100) }))
-      .filter((i) => !isParkedOnMonitor(i, now))
-      .slice(0, limit);
+    const todo: Issue[] = [];
+    for (const i of await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "todo", limit: Math.max(limit, 100) })) {
+      if (todo.length >= limit) break;
+      if (isParkedOnMonitor(i, now)) continue;
+      // agents-brain-community#691: a todo whose card sits in a human column
+      // (Backlog/Blocked/In Review) is never dispatched (dispatchQueued), so
+      // it must not fill the agent queue either: five such cards froze
+      // Developer, CTO and Design/UX in agent_queue_full with Working 1/5.
+      const link = await this.links.getByIssue(i.id);
+      if (link && HUMAN_HOLD_COLUMNS.has(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
+      todo.push(i);
+    }
     if (todo.length >= limit) return todo;
     const inProgress = await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "in_progress", limit });
     // The global cap counts the Working column: once Working, a task stays
@@ -1497,7 +1508,7 @@ export class SyncEngine {
         // and silently dropped older queues from dispatch (#280).
         const link = await this.links.getByIssue(next.id);
         if (!link) continue;
-        if (["backlog", "blocked", "in review"].includes(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
+        if (HUMAN_HOLD_COLUMNS.has(normalizeName(link.baseSnapshot.stateName ?? ""))) continue;
         // Dispatch must not create a new Working entry above the global cap
         // (#203): waking a task outside Working hand-ons it into Working
         // (dispatchFits). A task already in Working may always wake so the
