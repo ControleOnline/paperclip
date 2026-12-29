@@ -50,6 +50,8 @@ export class FakeGitHub {
   columnMoves: Array<{ itemId: string; optionId: string }> = [];
   /** CON-1778: last writer of the status value, by issue node id (absent = no creator). */
   statusSetters = new Map<string, { login: string; bot: boolean }>();
+  /** paperclip#399: last project status change by issue node id. */
+  statusHistory = new Map<string, { previous: string | null; status: string; actor: string }>();
   /** Sub-issue parent by child node id (#262). */
   parents = new Map<string, string>();
   projectAdds: string[] = [];
@@ -363,6 +365,11 @@ export class FakeGitHub {
 
   private graphql(body: { query: string; variables: Record<string, unknown> }, json: (value: unknown, status?: number) => Response): Response {
     const q = body.query;
+    if (q.includes("query statusHistory")) {
+      const event = this.statusHistory.get(String(body.variables.id));
+      const nodes = event ? [{ project: { number: 7 }, previousStatus: event.previous, status: event.status, actor: { login: event.actor } }] : [];
+      return json({ data: { node: { timelineItems: { nodes } } } });
+    }
     if (q.includes("query statusSetter")) {
       const id = String(body.variables.id);
       const column = this.columns.get(id);

@@ -107,6 +107,8 @@ export const isParkedOnMonitor = (issue: Pick<Issue, "status" | "monitorNextChec
 const BOARD_FRESH_MS = 45 * 60_000;
 /** CON-1778: Blocked cards checked per pass for a release (one GraphQL read each). */
 const BLOCKED_RELEASE_LIMIT = 10;
+/** paperclip#399: open cards in Done (no production) restored per pass. */
+const STRANDED_DONE_LIMIT = 20;
 /**
  * paperclip#348: task statuses whose column the machine decides. Blocked
  * (external wait, agents-brain-community#591) stays config-driven. in_review
@@ -649,6 +651,7 @@ export class SyncEngine {
     await this.runBoardShadow(entries, shadowBefore);
     await this.sweepParked();
     await this.sweepReleasedBlocked();
+    await this.sweepStrandedDone();
     if (stats.errors === 0) {
       // A clean sync clears the error the last failure left behind, as the Jira connector does.
       this.health.lastError = null;
@@ -878,6 +881,58 @@ export class SyncEngine {
         });
       }
     }
+  }
+
+  /**
+   * paperclip#399 / R12 (CON-1818): only production lands in Done. When an
+   * issue is closed, GitHub's built-in "Item closed" workflow moves its card
+   * to Done; reopening it does not move it back (12 issues closed as not
+   * planned and reopened at 03:33Z on 2026-12-29 sat in Done for ~16 h, out
+   * of every queue, because nothing routes in Done). An open card in Done
+   * without agent:devops:production whose Done was set by the built-in
+   * workflow goes back to the column it came from. Working comes back as
+   * Ready, so admission and the R08 ceiling decide when it is worked. A Done
+   * a person or the App set, a card with a person on it, or one whose origin
+   * is unknown, is never touched (R10).
+   */
+  private async sweepStrandedDone(): Promise<void> {
+    const board = this.freshBoard();
+    const project = this.deps.config.project;
+    if (!board || !project || !outboundAllowed(this.deps.config) || !this.deps.config.writeBack.projectStatus) return;
+    const candidates = new Set<string>();
+    for (const item of board.state.items) {
+      if (item.state !== "open" || item.column !== BOARD_COLUMNS.done) continue;
+      if (item.labels.some((l) => normalizeName(l) === PRODUCTION_LABEL)) continue;
+      if ((item.humanAssignees ?? []).length > 0 || item.task?.humanOwned) continue;
+      candidates.add(normalizeName(`${item.repository}#${item.number}`));
+      if (candidates.size >= STRANDED_DONE_LIMIT) break;
+    }
+    if (candidates.size === 0) return;
+    for (let offset = 0, page = 0; candidates.size > 0 && page < 100; page += 1, offset += 1000) {
+      const batch = await this.links.list(1000, offset);
+      if (batch.length === 0) break;
+      for (const link of batch) {
+        const key = normalizeName(`${link.repository}#${link.number}`);
+        if (!candidates.has(key) || link.status === "unlinked") continue;
+        candidates.delete(key);
+        await this.safeOutbound(async () => {
+          const raw = await this.deps.client.getIssue(link.repository, link.number);
+          if (!raw?.node_id || raw.state !== "open") return;
+          const history = await this.deps.client.projectStatusHistory(raw.node_id, project);
+          if (!history || normalizeName(history.column ?? "") !== BOARD_COLUMNS.done) return;
+          if (normalizeName(history.login ?? "") !== "github-project-automation") return;
+          const previous = normalizeName(history.previous ?? "");
+          if (!previous || previous === BOARD_COLUMNS.done) return;
+          const target = previous === BOARD_COLUMNS.working ? BOARD_COLUMNS.ready : history.previous!;
+          link.baseSnapshot.stateName = history.column ?? "Done";
+          const moved = await this.outbound.machineMove(link, target);
+          if (!moved) return;
+          await this.links.save(link);
+          this.deps.ctx.logger.info("[plugin] board-machine restored stranded done", { companyId: this.deps.companyId, externalKey: link.externalKey, from: history.column, previous: history.previous, column: moved, ruleId: "R12-deploy-only-devops-production-to-done" });
+        });
+      }
+    }
+    if (candidates.size > 0) this.deps.ctx.logger.info("[plugin] open cards in Done without a task link", { companyId: this.deps.companyId, keys: [...candidates] });
   }
 
   /** A column move the plugin made: the cached board follows, so the next decision counts it. */
