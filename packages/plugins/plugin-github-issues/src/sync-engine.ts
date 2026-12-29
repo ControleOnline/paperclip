@@ -2197,11 +2197,6 @@ export class SyncEngine {
   }
 
   /**
-   * paperclip#348: every delivery gate is accepted (route delivery_gates), but
-   * the task is still with another agent and nothing runs it. A person's task,
-   * a blocked/finished task and a task with a live run are left alone.
-   */
-  /**
    * agents-brain-community#688 (R08): api-platform-integration#486 was handed
    * from Developer to QA while its card sat in Ready; the QA run started and
    * the hand-on took it to Working as the 6th card. A label hand-off on a
@@ -2243,6 +2238,11 @@ export class SyncEngine {
     return true;
   }
 
+  /**
+   * paperclip#348: every delivery gate is accepted (route delivery_gates), but
+   * the task is still with another agent and nothing runs it. A person's task,
+   * a blocked/finished task and a task with a live run are left alone.
+   */
   private gatesStray(issue: Issue, route: RoutingDecision): boolean {
     return route.ruleKind === "delivery_gates" && Boolean(route.agentId)
       && issue.assigneeAgentId !== route.agentId && !issue.assigneeUserId
