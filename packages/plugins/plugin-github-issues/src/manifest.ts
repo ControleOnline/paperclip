@@ -198,6 +198,13 @@ const manifest: PaperclipPluginManifestV1 = {
             description: "On: an open issue that is not in the project yet but carries a routing label (a label rule or an agent: label) is added to the project in the first open status (e.g. Ready) and imported in the same sync. Issues already in the project are never moved by this, and unlabelled issues are not added. Needs a write-capable sync mode and Projects write permission.",
             "x-paperclip-show-when": { field: "number", notEmpty: true },
           },
+          mergedPrStageLabel: {
+            type: "string",
+            title: "Stage label for issues of merged pull requests",
+            default: "agent:qa",
+            description: "With auto-add on: when a merged pull request references (Closes/Fixes/Resolves/Refs #n, owner/repo#n or (#n)) an open issue of the owner that has no stage label, this label is added and the issue joins the project in the same sync. Issues in Backlog, Blocked or In Review are left alone. Empty turns it off.",
+            "x-paperclip-show-when": { field: "number", notEmpty: true },
+          },
         },
       },
       openStatuses: {

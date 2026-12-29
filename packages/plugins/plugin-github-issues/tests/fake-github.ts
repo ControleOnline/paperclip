@@ -17,6 +17,8 @@ export interface FakeIssue {
   updated_at: string;
   created_at: string;
   pull_request?: boolean;
+  /** agents-brain-community#696: merge time of a pull request. */
+  merged_at?: string;
   /** #311: login that opened the issue (absent = no user in the payload). */
   author?: string;
   /** #311: REST id of the parent, when the issue is a sub-issue. */
@@ -73,7 +75,7 @@ export class FakeGitHub {
     return new Date(this.now() + this.bump).toISOString();
   }
 
-  addIssue(input: { number: number; title: string; body?: string | null; labels?: string[]; assignees?: string[]; repo?: string; state?: "open" | "closed"; pullRequest?: boolean; author?: string; createdAt?: string }): FakeIssue {
+  addIssue(input: { number: number; title: string; body?: string | null; labels?: string[]; assignees?: string[]; repo?: string; state?: "open" | "closed"; pullRequest?: boolean; author?: string; createdAt?: string; mergedAt?: string }): FakeIssue {
     const natural = 500000 + input.number;
     const id = this.issues.has(natural) ? 700000 + (this.seq += 1) : natural;
     const issue: FakeIssue = {
@@ -90,6 +92,7 @@ export class FakeGitHub {
       created_at: input.createdAt ?? this.tick(),
       updated_at: this.tick(),
       ...(input.pullRequest ? { pull_request: true } : {}),
+      ...(input.mergedAt ? { merged_at: input.mergedAt } : {}),
       ...(input.author ? { author: input.author } : {}),
     };
     this.issues.set(id, issue);
@@ -155,7 +158,7 @@ export class FakeGitHub {
       assignees: issue.assignees.map((login) => ({ login })),
       created_at: issue.created_at,
       updated_at: issue.updated_at,
-      ...(issue.pull_request ? { pull_request: { url: "x" } } : {}),
+      ...(issue.pull_request ? { pull_request: { url: "x", merged_at: issue.merged_at ?? null } } : {}),
       ...(issue.author ? { user: { login: issue.author } } : {}),
       parent_issue_url: this.parentUrl(issue),
       sub_issues_summary: { total: this.childrenOf(issue).length, completed: this.childrenOf(issue).filter((c) => c.state === "closed").length },
@@ -213,6 +216,14 @@ export class FakeGitHub {
       const repo = /repo:(\S+)/.exec(q)?.[1];
       const author = /author:(\S+)/.exec(q)?.[1]?.toLowerCase();
       this.searches.push(q);
+      if (/\bis:pr\b/.test(q)) {
+        // agents-brain-community#696: merged pull requests since a time.
+        const since = /merged:>=(\S+)/.exec(q)?.[1];
+        const pulls = [...this.issues.values()]
+          .filter((i) => i.pull_request && i.merged_at && (!since || i.merged_at >= since))
+          .map((i) => this.render(i));
+        return json({ total_count: pulls.length, items: pulls });
+      }
       const items = [...this.issues.values()]
         .filter((i) => !i.pull_request && i.state === "open")
         .filter((i) => !repo || i.repo === repo)

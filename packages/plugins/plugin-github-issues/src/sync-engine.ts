@@ -14,6 +14,7 @@ import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, Tas
 import { PROVIDER_KEY } from "./types.js";
 import type { WebhookHint } from "./webhook.js";
 import { PackageGrouper } from "./package-grouper.js";
+import { mergedPrRefs } from "./merged-pr-refs.js";
 import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, shadowReport } from "./board-shadow.js";
@@ -401,6 +402,74 @@ export class SyncEngine {
     return added;
   }
 
+  /**
+   * agents-brain-community#696: code merged from an issue without a stage
+   * label skipped every gate, and the Manager only caught it hours later
+   * (detector 13). Each poll reads the pull requests merged since the last
+   * check; an open issue of the owner they reference with no stage label
+   * gets `project.mergedPrStageLabel` (agent:qa), so auto-add takes it to the
+   * project and the same poll imports and routes it. Issues in a human column
+   * (Backlog, Blocked, In Review) are never touched (R10). Capped per poll.
+   */
+  private async labelMergedPrIssues(entries: RawEntry[]): Promise<number> {
+    const project = this.deps.config.project;
+    const label = project?.mergedPrStageLabel ?? "";
+    if (!project?.autoAddLabelled || !label || !outboundAllowed(this.deps.config)) return 0;
+    const key = { scopeKind: "company" as const, scopeId: this.deps.companyId, namespace: "github-issues", stateKey: `merged-pr-stage-label:v1:${this.deps.config.host}` };
+    const nowMs = this.deps.now().getTime();
+    const last = await this.deps.ctx.state.get(key) as { checkedAt?: string } | null;
+    const lastMs = last?.checkedAt ? Date.parse(last.checkedAt) : Number.NaN;
+    const sinceMs = Number.isNaN(lastMs) ? nowMs - 3 * 3_600_000 : lastMs - 10 * 60_000;
+    const since = new Date(sinceMs).toISOString().replace(/\.\d{3}Z$/, "Z");
+    let pulls: GitHubRawIssue[];
+    try {
+      pulls = await this.deps.client.searchPullRequests(`org:${this.deps.config.owner} is:pr is:merged merged:>=${since}`);
+    } catch (error) {
+      this.health.warnings.push(`merged pull request scan failed: ${errorOf(error).message}`);
+      return 0;
+    }
+    const humanColumns = new Set<string>([BOARD_COLUMNS.backlog, BOARD_COLUMNS.blocked, BOARD_COLUMNS.inReview]);
+    const done = new Set<string>();
+    let labelled = 0;
+    for (const pull of pulls) {
+      const pullRepo = repositoryOf(pull, "");
+      if (!pullRepo) continue;
+      const refs = mergedPrRefs(`${pull.title ?? ""}\n${pull.body ?? ""}`, pullRepo, this.deps.config.owner);
+      for (const ref of refs) {
+        if (labelled >= 25) break;
+        const refKeyText = `${normalizeName(ref.repository)}#${ref.number}`;
+        if (done.has(refKeyText) || !this.inScope(ref.repository)) continue;
+        done.add(refKeyText);
+        try {
+          const raw = await this.deps.client.getIssue(ref.repository, ref.number);
+          if (!raw || raw.pull_request || raw.state !== "open") continue;
+          const names = (raw.labels ?? []).map((l) => normalizeName(typeof l === "string" ? l : l.name ?? ""));
+          if (stageRoles(names).length > 0) continue;
+          if (raw.node_id) {
+            let state = this.projectCache.get(raw.node_id);
+            if (!state) {
+              state = (await this.deps.client.projectStates([raw.node_id], project).catch(() => null))?.get(raw.node_id);
+              if (state) this.projectCache.set(raw.node_id, state);
+            }
+            if (state && humanColumns.has(normalizeName(state.column ?? ""))) continue;
+          }
+          await this.deps.client.addLabels(ref.repository, ref.number, [label]);
+          await this.deps.client.addComment(ref.repository, ref.number, `Merged pull request ${pullRepo}#${pull.number} references this issue, which had no stage label. Added \`${label}\` so the delivery goes through the gates (agents-brain-community#696).`).catch(() => undefined);
+          const labels = [...(raw.labels ?? []), { name: label }];
+          const existing = entries.find((e) => e.raw.id === raw.id);
+          if (existing) existing.raw = { ...existing.raw, labels };
+          else entries.push({ raw: { ...raw, labels }, repository: repositoryOf(raw, ref.repository) });
+          labelled += 1;
+          this.deps.ctx.logger.info("merged pull request issue labelled", { companyId: this.deps.companyId, repository: ref.repository, number: ref.number, pull: `${pullRepo}#${pull.number}`, label });
+        } catch (error) {
+          this.health.warnings.push(`merged pull request label failed for ${ref.repository}#${ref.number}: ${errorOf(error).message}`);
+        }
+      }
+    }
+    await this.deps.ctx.state.set(key, { checkedAt: new Date(nowMs).toISOString() });
+    return labelled;
+  }
+
   private async projectItemId(link: TaskLink): Promise<string | null> {
     const raw = await this.deps.client.getIssue(link.repository, link.number);
     if (!raw?.node_id) return null;
@@ -573,6 +642,7 @@ export class SyncEngine {
         entries.push(...raws.map((raw) => ({ raw, repository: repositoryOf(raw, repository) })));
       }
       await this.loadProjectStates(entries);
+      await this.labelMergedPrIssues(entries);
       await this.autoAddLabelledToProject(entries);
     } catch (error) {
       recordError(this.health, { ...errorOf(error), at: this.nowIso() });
