@@ -18,7 +18,7 @@ import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, shadowReport } from "./board-shadow.js";
 import { addEdge, inheritedRanks, parseDependencyRefs, refKey, type BlockingEdges, type IssueRef } from "./dependency-priority.js";
-import { decideBoard, gatesComplete, machineColumnFor, occupancy, parkedOnMonitor, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
+import { BOARD_COLUMNS, decideBoard, gatesComplete, machineColumnFor, occupancy, parkedOnMonitor, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -103,6 +103,8 @@ export const isParkedOnMonitor = (issue: Pick<Issue, "status" | "monitorNextChec
   parkedOnMonitor(issue.status, issue.monitorNextCheckAt, now);
 /** paperclip#348: an enforce-mode decision uses a board read at most this old (a poll is ~15 min). */
 const BOARD_FRESH_MS = 45 * 60_000;
+/** CON-1778: Blocked cards checked per pass for a release (one GraphQL read each). */
+const BLOCKED_RELEASE_LIMIT = 10;
 /**
  * paperclip#348: task statuses whose column the machine decides. Blocked
  * (external wait, agents-brain-community#591) stays config-driven. in_review
@@ -644,6 +646,7 @@ export class SyncEngine {
     await this.promoteBacklog();
     await this.runBoardShadow(entries, shadowBefore);
     await this.sweepParked();
+    await this.sweepReleasedBlocked();
     if (stats.errors === 0) {
       // A clean sync clears the error the last failure left behind, as the Jira connector does.
       this.health.lastError = null;
@@ -816,6 +819,57 @@ export class SyncEngine {
           await this.links.save(link);
           const toDone = normalizeName(moved) === "done";
           this.deps.ctx.logger.info(toDone ? "[plugin] board-machine production to done" : "[plugin] board-machine parked to ready", { companyId: this.deps.companyId, externalKey: link.externalKey, from, column: moved, ruleId: toDone ? "R12-deploy-only-devops-production-to-done" : "R17-parked-in-review-frees-working" });
+        });
+      }
+    }
+  }
+
+  /**
+   * CON-1778 (ui-ppc#144, CON-1610): when an agent blocks its task the card
+   * goes to Blocked. When the task leaves blocked without a person touching
+   * the card (a person answered on GitHub, unblockOnAnswer, or the agent
+   * resumed), the card stayed in Blocked. dispatchQueued never wakes a card
+   * in a human column, so the task sat in todo forever and only a person
+   * dragging the card freed it. R10 protects a person's decision, so this
+   * sweep releases only a Blocked the orchestrator App set itself (the last
+   * writer of the status value is a Bot, not GitHub's built-in project
+   * workflows) on an open card whose agent task is todo/in_progress, with no
+   * person on the task or the card. The card goes to Ready. Admission and
+   * the R08 ceiling decide when it is worked. A Blocked a person set, or any
+   * Backlog card, is never touched.
+   */
+  private async sweepReleasedBlocked(): Promise<void> {
+    const board = this.freshBoard();
+    const project = this.deps.config.project;
+    if (!board || !project || !outboundAllowed(this.deps.config) || !this.deps.config.writeBack.projectStatus) return;
+    const candidates = new Set<string>();
+    for (const item of board.state.items) {
+      const task = item.task;
+      if (item.state !== "open" || item.column !== "blocked" || !task || task.humanOwned || !task.assigneeRole) continue;
+      if (task.status !== "todo" && task.status !== "in_progress") continue;
+      if ((item.humanAssignees ?? []).length > 0) continue;
+      candidates.add(normalizeName(`${item.repository}#${item.number}`));
+      if (candidates.size >= BLOCKED_RELEASE_LIMIT) break;
+    }
+    if (candidates.size === 0) return;
+    for (let offset = 0, page = 0; candidates.size > 0 && page < 100; page += 1, offset += 1000) {
+      const batch = await this.links.list(1000, offset);
+      if (batch.length === 0) break;
+      for (const link of batch) {
+        const key = normalizeName(`${link.repository}#${link.number}`);
+        if (!candidates.has(key) || link.status === "unlinked") continue;
+        candidates.delete(key);
+        await this.safeOutbound(async () => {
+          const raw = await this.deps.client.getIssue(link.repository, link.number);
+          if (!raw?.node_id) return;
+          const setter = await this.deps.client.projectStatusSetter(raw.node_id, project);
+          if (!setter || normalizeName(setter.column) !== "blocked") return;
+          if (!setter.isBot || !setter.login || normalizeName(setter.login) === "github-project-automation") return;
+          link.baseSnapshot.stateName = setter.column;
+          const moved = await this.outbound.machineMove(link, BOARD_COLUMNS.ready, true);
+          if (!moved) return;
+          await this.links.save(link);
+          this.deps.ctx.logger.info("[plugin] board-machine released blocked", { companyId: this.deps.companyId, externalKey: link.externalKey, setBy: setter.login, column: moved, ruleId: "R10-human-columns-untouchable-in-review-frozen" });
         });
       }
     }

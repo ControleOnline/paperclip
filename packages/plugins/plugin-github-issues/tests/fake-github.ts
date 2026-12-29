@@ -48,6 +48,8 @@ export class FakeGitHub {
   columns = new Map<string, string>();
   projectOptions = [{ id: "opt-ready", name: "Ready" }, { id: "opt-review", name: "In review" }, { id: "opt-done", name: "Done" }];
   columnMoves: Array<{ itemId: string; optionId: string }> = [];
+  /** CON-1778: last writer of the status value, by issue node id (absent = no creator). */
+  statusSetters = new Map<string, { login: string; bot: boolean }>();
   /** Sub-issue parent by child node id (#262). */
   parents = new Map<string, string>();
   projectAdds: string[] = [];
@@ -361,6 +363,13 @@ export class FakeGitHub {
 
   private graphql(body: { query: string; variables: Record<string, unknown> }, json: (value: unknown, status?: number) => Response): Response {
     const q = body.query;
+    if (q.includes("query statusSetter")) {
+      const id = String(body.variables.id);
+      const column = this.columns.get(id);
+      const setter = this.statusSetters.get(id) ?? null;
+      const creator = setter ? { __typename: setter.bot ? "Bot" : "User", login: setter.login } : null;
+      return json({ data: { node: { projectItems: { nodes: column ? [{ project: { number: 7, owner: { login: OWNER } }, fieldValueByName: { name: column, creator } }] : [] } } } });
+    }
     if (q.includes("items(first: 1, query:")) {
       return json({ data: { organization: { projectV2: { items: { totalCount: this.itemsIn(String(body.variables.query), false).length } } } } });
     }
