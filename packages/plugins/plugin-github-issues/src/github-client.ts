@@ -388,6 +388,17 @@ export class GitHubClient {
     return (result?.items ?? []).filter((issue) => !issue.pull_request);
   }
 
+  /**
+   * agents-brain-community#696: one page of merged pull requests from the
+   * issue search (the query carries `is:pr is:merged merged:>=...`). Pull
+   * requests are kept, unlike searchIssues.
+   */
+  async searchPullRequests(query: string, limit = 100): Promise<GitHubRawIssue[]> {
+    const params = new URLSearchParams({ q: query, per_page: String(Math.min(100, limit)), sort: "updated", order: "desc" });
+    const result = await this.request<{ items?: GitHubRawIssue[] }>("GET", `/search/issues?${params.toString()}`);
+    return (result?.items ?? []).filter((issue) => Boolean(issue.pull_request));
+  }
+
   /** #311: the sub-issues of a parent. */
   async listSubIssues(repository: string, number: number, limit = 100): Promise<GitHubRawIssue[]> {
     return this.paginate<GitHubRawIssue>(`${repoPath(repository)}/issues/${number}/sub_issues?per_page=100`, limit);

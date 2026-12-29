@@ -104,6 +104,12 @@ export interface ProjectConfig {
    * write-capable syncMode. Default false.
    */
   autoAddLabelled: boolean;
+  /**
+   * agents-brain-community#696: stage label put on an open issue without a
+   * stage label when a merged pull request references it (auto-add must be
+   * on). Empty turns it off.
+   */
+  mergedPrStageLabel: string;
 }
 
 export type AuthMode = "token" | "connection" | "app";
@@ -410,6 +416,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
       statusField: str(projectRaw.statusField) || "Status",
       columns: strings(projectRaw.columns),
       autoAddLabelled: bool(projectRaw.autoAddLabelled, false),
+      mergedPrStageLabel: typeof projectRaw.mergedPrStageLabel === "string" ? normalizeName(projectRaw.mergedPrStageLabel) : "agent:qa",
     }
     : null;
 
