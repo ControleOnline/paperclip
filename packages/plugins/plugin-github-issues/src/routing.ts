@@ -162,6 +162,22 @@ export function developerDelivered(labels: readonly string[]): boolean {
   return labels.includes("agent:developer:done") || labels.includes("agent:qa:accepted");
 }
 
+/**
+ * A reopened issue whose new round the Developer already delivered and handed
+ * to the next stage (agents-brain-community#695, ui-ppc#144 / CON-1610): no
+ * agent:developer stage label, a delivery proof (developerDelivered) and a
+ * stage label for another role (agent:qa, agent:security, ...).
+ */
+export function reopenedRoundDelivered(rawLabels: readonly string[]): boolean {
+  const labels = rawLabels.map((l) => normalizeName(l));
+  if (labels.includes("agent:developer") || !developerDelivered(labels)) return false;
+  return labels.some((l) => {
+    if (!l.startsWith("agent:")) return false;
+    const name = l.slice("agent:".length);
+    return Boolean(name) && !name.includes(":") && name !== "developer";
+  });
+}
+
 export function deliveryGatesReady(task: ExternalTask, config: GitHubConnectorConfig): boolean {
   const labels = task.labels.map((l) => normalizeName(l));
   const has = (l: string) => labels.includes(l);
@@ -386,9 +402,13 @@ export function resolveRoute(
 
   const enabled = config.routingRules.filter((r) => r.enabled);
   // A reopened issue goes back to its fixer, whatever label or column it still
-  // carries; only a comment command overrides it.
+  // carries; only a comment command overrides it. Once the fixer delivered the
+  // new round and handed it on by stage label, the stage label routes it
+  // (ui-ppc#144 / CON-1610: QA never received the hand-off and the Working
+  // slot sat with nobody to run it).
+  const reopenedOpen = stateKey === "reopened" && !reopenedRoundDelivered(task.labels);
   for (const rule of stateRules) {
-    if (stateKey === "reopened" && normalizeName(rule.match) === "reopened" && usable(rule.agentId, `state ${rule.match}`)) return decide(rule.agentId, "state");
+    if (reopenedOpen && normalizeName(rule.match) === "reopened" && usable(rule.agentId, `state ${rule.match}`)) return decide(rule.agentId, "state");
   }
   for (const rule of enabled.filter((r) => r.kind === "label")) {
     if (task.labels.includes(normalizeName(rule.match)) && usable(rule.agentId, `label ${rule.match}`)) return decide(rule.agentId, "label");

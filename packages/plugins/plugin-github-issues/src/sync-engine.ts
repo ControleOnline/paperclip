@@ -8,7 +8,7 @@ import { humanOwner, linkedHumanOwner, recordSeenHumans, releaseToHuman, resumeF
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
-import { developerDelivered, findAgentByName, hash, isAgentUnavailable, parseCommand, repositoryMatches, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { developerDelivered, findAgentByName, hash, isAgentUnavailable, parseCommand, reopenedRoundDelivered, repositoryMatches, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, renderPacket, renderPointer, renderRejection, renderTitle } from "./task-packet.js";
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
@@ -2309,9 +2309,7 @@ export class SyncEngine {
 
   /** A reopened issue whose new round the Developer already delivered (#695). */
   private reopenedRoundDelivered(task: ExternalTask): boolean {
-    const labels = task.labels.map((l) => normalizeName(l));
-    if (labels.includes("agent:developer") || !developerDelivered(labels)) return false;
-    return stageRoles(labels).some((role) => role !== "developer");
+    return reopenedRoundDelivered(task.labels);
   }
 
   /**

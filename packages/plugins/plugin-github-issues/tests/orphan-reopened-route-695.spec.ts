@@ -57,4 +57,17 @@ describe("an ownerless task on a reopened Working card goes to the reopened fixe
     const after = await reopenedOrphan("Working", ["agent:qa", "agent:developer:done"]);
     expect(after.assigneeAgentId).not.toBe("agent-dev");
   });
+
+  // paperclip#348 (CON-1558, 29/12 14:34): the delivered reopened round must
+  // reach the stage label's agent, or the Working slot stays with nobody.
+  it("hands a delivered reopened round to the stage label's agent", async () => {
+    const after = await reopenedOrphan("Working", ["agent:qa", "agent:developer:done"]);
+    expect(after.assigneeAgentId).toBe("agent-qa");
+    expect(after.status).toBe("todo");
+  });
+
+  it("a QA rejection on a reopened issue still goes back to the fixer", async () => {
+    const after = await reopenedOrphan("Working", ["agent:developer", "agent:developer:done", "agent:qa:rejected"]);
+    expect(after.assigneeAgentId).toBe("agent-dev");
+  });
 });
