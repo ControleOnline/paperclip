@@ -159,6 +159,25 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     expect(stray.ruleIds).toContain("R07-gates-complete-wake-devops-handoff-in-review");
   });
 
+  it("R08 (#678): task retida por recovery não reserva vaga; abaixo do teto, repõe com Ready elegível", () => {
+    const held = (n: number) => item(n, { labels: ["agent:cto", NA], task: task({ status: "todo", assigneeRole: "cto", held: true }) });
+    const state = board([
+      item(1, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) }),
+      item(2, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", assigneeRole: "qa", activeRun: true }) }),
+      held(3), held(4), held(5),
+      item(6, { labels: ["agent:developer", NA], task: task({ status: "todo" }) }),
+      ...Array.from({ length: 5 }, (_, i) => item(100 + i)),
+    ]);
+    const c = cfg({ maxWorking: 5 });
+    const decision = decideBoard(state, c);
+    // 2 Working + 1 reserved Ready (item 6); the three held todos count nothing.
+    expect(decision.summary.occupancy).toBe(3);
+    expect(decision.summary.admitted).toBe(2);
+    const after = applyDecision(state, decision);
+    expect(occupancy(after, c)).toBe(5);
+    expect(checkInvariants(state, after, c)).toEqual([]);
+  });
+
   it("R08: teto configurável conta a coluna Working inteira; Deploy e SysAdmin fora; estacionado em monitor não ocupa; abaixo do teto com Ready elegível, repõe", () => {
     const state = board([
       item(1, { column: working, humanAssignees: ["some-person"] }),

@@ -328,6 +328,22 @@ const blockerIssueFields = {
   executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
 };
 
+/**
+ * agents-brain-community#678: which of these issues a recovery action holds
+ * (the same effective hold getExecutionBlocker reads), in one query. Plugins
+ * get this as `executionHeld` so a held task does not reserve a board slot.
+ */
+export async function executionHeldIssueIds(db: Db, companyId: string, issueIds: string[]): Promise<Set<string>> {
+  if (!issueIds.length) return new Set();
+  const rows = await db.selectDistinct({ issueId: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, companyId),
+    inArray(issueRecoveryActions.sourceIssueId, issueIds),
+    executionBlockerPredicate(),
+    not(restoreHoldReleasedForCurrentOwnerPredicate()),
+  ));
+  return new Set(rows.map((r) => r.issueId).filter((id): id is string => !!id));
+}
+
 export async function getExecutionOwnershipBlocker(db: Db, companyId: string, issueId: string): Promise<ExecutionBlocker | null> {
   const ownership = await getConversationOwnershipBlocker(db, companyId, issueId);
   return ownership ? { ...ownership, recoveryActionId: null } : null;

@@ -16,7 +16,7 @@ import type { WebhookHint } from "./webhook.js";
 import { PackageGrouper } from "./package-grouper.js";
 import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
-import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, shadowReport } from "./board-shadow.js";
+import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, shadowReport } from "./board-shadow.js";
 import { addEdge, inheritedRanks, parseDependencyRefs, refKey, type BlockingEdges, type IssueRef } from "./dependency-priority.js";
 import { decideBoard, gatesComplete, machineColumnFor, occupancy, parkedOnMonitor, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
@@ -1219,6 +1219,9 @@ export class SyncEngine {
     for (const i of await this.deps.ctx.issues.list({ companyId, assigneeAgentId: agentId, status: "todo", limit: Math.max(limit, 100) })) {
       if (todo.length >= limit) break;
       if (isParkedOnMonitor(i, now)) continue;
+      // agents-brain-community#678: a todo held by a recovery action cannot
+      // run until a person resolves it, so it holds no queue or Working slot.
+      if (isExecutionHeld(i)) continue;
       // agents-brain-community#691: a todo whose card sits in a human column
       // (Backlog/Blocked/In Review) is never dispatched (dispatchQueued), so
       // it must not fill the agent queue either: five such cards froze
