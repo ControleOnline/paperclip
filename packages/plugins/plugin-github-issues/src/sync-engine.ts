@@ -2128,6 +2128,9 @@ export class SyncEngine {
     if (this.gatesStray(issue, route)) return this.applyLabelRoute(link, issue, task, route);
     if (this.finishedStranded(link, issue, task, route)) return this.reopenStranded(link, issue, task, route);
     if (this.blockedInOpenColumn(link, issue, task, route)) return this.reactivateBlocked(link, issue, task, route);
+    // agents-brain-community#686: an ownerless task on a Working card with a
+    // stage label is handed to that label's agent on every pass.
+    if (this.orphanedLabelRoute(issue, task, route)) return this.applyLabelRoute(link, issue, task, route);
     // CON-1500: the label's agent already holds the task (handed off in
     // Paperclip). Record the decision as applied so the link is skipped as
     // unchanged again instead of a full pass on every poll.
@@ -2256,9 +2259,31 @@ export class SyncEngine {
       const issue = await this.issue(link.issueId, true);
       return Boolean(issue && this.finishedStranded(link, issue, task, route));
     }
+    // agents-brain-community#686: a stage-label card in Working whose task lost
+    // its owner (one read, only for label-route cards in Working).
+    if (LABEL_ROUTES.has(route.ruleKind) && route.agentId && link.issueId
+      && normalizeName(task.envelope.projectColumn ?? "") === "working") {
+      const issue = await this.issue(link.issueId, true);
+      if (issue && this.orphanedLabelRoute(issue, task, route)) return true;
+    }
     if (route.ruleKind !== "delivery_gates" || !link.issueId) return false;
     const issue = await this.issue(link.issueId, true);
     return Boolean(issue && this.gatesStray(issue, route));
+  }
+
+  /**
+   * agents-brain-community#686 (ui-ppc#170 / CON-1748): the Developer released
+   * the checkout before swapping labels. The release left the task with no
+   * owner and cancelled the run (issue_reassigned) before the swap, so the card
+   * held a Working slot with a stage label and nobody to run it. The label
+   * fingerprint never changed, so nothing re-routed it. An open (todo/backlog)
+   * task with no assignee on a Working card goes to the label's agent.
+   */
+  private orphanedLabelRoute(issue: Issue, task: ExternalTask, route: RoutingDecision): boolean {
+    if (!LABEL_ROUTES.has(route.ruleKind) || !route.agentId || task.state.category === "terminal") return false;
+    if (normalizeName(task.envelope.projectColumn ?? "") !== "working") return false;
+    if (issue.assigneeAgentId || issue.assigneeUserId || this.hasActiveRun(issue)) return false;
+    return issue.status === "todo" || issue.status === "backlog";
   }
 
   /**
