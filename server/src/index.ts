@@ -250,6 +250,7 @@ import {
   type SupervisedEmbeddedPostgres,
 } from "./embedded-postgres-supervisor.js";
 import { registerProviderLimitRecoveryWork } from "./services/provider-limit-recovery.js";
+import { adapterChangedRetryWake } from "./services/adapter-changed-startup.js";
 import { registerTeamPassVersionCheckWork } from "./services/teampass-vault-work.js";
 import { registerDeadlineWork } from "./services/deadline-work.js";
 import { INSTANCE_SETTINGS_CHANGED_TOPIC } from "./services/instance-settings-cache.js";
@@ -1504,6 +1505,15 @@ async function startServerWithDatabaseTeardown(
       canRun: () => !heartbeatSchedulerStopped && !isWarmStandby(),
       onRecovered: async (recovered) => {
         logger.info({ agents: recovered }, "agents recovered from provider limit errors");
+        // agents-brain-community#532: the task a superseded adapter failed on
+        // starts again on the current adapter.
+        for (const agent of recovered) {
+          if (agent.kind !== "adapter_changed" || !agent.issueId || !agent.previousRunId) continue;
+          const wake = adapterChangedRetryWake({ id: agent.previousRunId, contextSnapshot: { issueId: agent.issueId } },
+            { claimed: "previous", current: "current" });
+          if (wake) await providerLimitHeartbeat.wakeup(agent.agentId, wake).catch((err: unknown) =>
+            logger.warn({ err, agentId: agent.agentId, issueId: agent.issueId }, "adapter change recovery wake failed"));
+        }
         await providerLimitHeartbeat.resumeQueuedRuns();
       },
     });

@@ -159,4 +159,38 @@ describeEmbeddedPostgres("routine execution slot and provider limit recovery (Co
     expect(recovered).toEqual([expect.objectContaining({ agentId, kind: "quota" })]);
     expect((await db.select().from(agents).where(eq(agents.id, agentId)))[0]).toMatchObject({ status: "idle", errorReason: null });
   });
+
+  it("returns an agent to idle when its last run was refused because the model fallback switched the adapter during startup (abc#532)", async () => {
+    await seed({ status: "error", errorReason: "Agent adapter changed during startup; start a new turn with the updated agent.",
+      adapterType: "opencode_local", updatedAt: new Date("2026-12-29T18:32:05Z") });
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "documentation", status: "todo", assigneeAgentId: agentId });
+    const failedRun = await run("failed", { errorCode: "setup_failed",
+      error: "Agent adapter changed during startup; start a new turn with the updated agent.",
+      runnerProfileJson: { adapterDispatch: { adapterType: "gemini_local" } }, contextSnapshot: { issueId },
+      createdAt: new Date("2026-12-29T18:31:48Z") });
+    const recovered = await recoverAgentsFromProviderLimitErrors(db, new Date("2026-12-29T18:33:00Z"));
+    expect(recovered).toEqual([expect.objectContaining({ agentId, kind: "adapter_changed", issueId, previousRunId: failedRun })]);
+    expect((await db.select().from(agents).where(eq(agents.id, agentId)))[0]).toMatchObject({ status: "idle", errorReason: null });
+    const activity = await db.select().from(activityLog).where(eq(activityLog.entityId, agentId));
+    expect(activity.map((row) => row.action)).toContain("agent.recovered_from_adapter_change");
+  });
+
+  it("returns an agent to idle when its last run failed on the adapter the model fallback already replaced (abc#532)", async () => {
+    await seed({ status: "error", errorReason: "API key not valid", adapterType: "opencode_local",
+      updatedAt: new Date("2026-12-29T18:32:05Z") });
+    await run("failed", { errorCode: "acpx_auth_required", error: "400 API key not valid. Please pass a valid API key.",
+      runnerProfileJson: { adapterDispatch: { adapterType: "gemini_local" } }, createdAt: new Date("2026-12-29T18:31:46Z") });
+    const recovered = await recoverAgentsFromProviderLimitErrors(db, new Date("2026-12-29T18:33:00Z"));
+    expect(recovered).toEqual([expect.objectContaining({ agentId, kind: "adapter_changed", issueId: null })]);
+  });
+
+  it("keeps an agent in error when its current adapter is the one that failed (abc#532, no retry loop)", async () => {
+    await seed({ status: "error", errorReason: "API key not valid", adapterType: "opencode_local",
+      updatedAt: new Date("2026-12-29T18:40:00Z") });
+    await run("failed", { errorCode: "adapter_failed", error: "opencode: model not found",
+      runnerProfileJson: { adapterDispatch: { adapterType: "opencode_local" } }, createdAt: new Date("2026-12-29T18:39:00Z") });
+    expect(await recoverAgentsFromProviderLimitErrors(db, new Date("2026-12-29T18:45:00Z"))).toEqual([]);
+    expect((await db.select().from(agents).where(eq(agents.id, agentId)))[0]).toMatchObject({ status: "error" });
+  });
 });

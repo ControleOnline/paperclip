@@ -7,16 +7,27 @@ import { logActivity } from "./activity-log.js";
 import { registerDeadlineWork } from "./deadline-work.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "./delivery-work-notifications.js";
+import { failureSupersededByAdapterChange } from "./adapter-changed-startup.js";
 
 /**
  * ControleOnline fork (#43): an agent that a provider quota or rate limit put
  * in `error` (before #15, or through a path #15 does not cover) stays there
  * until someone resumes it. This sweep returns it to `idle` once the limit has
  * passed: the provider's stated reset, else the model fallback restore time
- * (`modelFallback.restoreAfterMinutes`), else the default quota wait. Other
- * errors are left alone.
+ * (`modelFallback.restoreAfterMinutes`), else the default quota wait.
+ * agents-brain-community#532: an agent whose last failed run is superseded by
+ * an adapter change (refused because the model fallback switched the adapter
+ * during its startup, or failed on the adapter the fallback replaced) goes
+ * back to `idle` right away, and that run's task is woken on the current
+ * adapter. Other errors are left alone.
  */
-export interface RecoveredAgent { agentId: string; companyId: string; name: string; kind: "rate_limit" | "quota" }
+export interface RecoveredAgent {
+  agentId: string; companyId: string; name: string;
+  kind: "rate_limit" | "quota" | "adapter_changed";
+  /** adapter_changed: the task of the superseded run, to wake on the current adapter. */
+  issueId?: string | null;
+  previousRunId?: string;
+}
 
 export async function recoverAgentsFromProviderLimitErrors(
   db: Db,
@@ -33,7 +44,8 @@ export async function recoverAgentsFromProviderLimitErrors(
     const fallbackWaitMs = typeof restoreAfterMinutes === "number" ? restoreAfterMinutes * 60_000 : null;
     // The error reason can be a generic exit message (#67); the failed run
     // that put the agent in error then names the quota.
-    const [lastFailed] = await db.select({ error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode })
+    const [lastFailed] = await db.select({ id: heartbeatRuns.id, error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode,
+      runnerProfileJson: heartbeatRuns.runnerProfileJson, contextSnapshot: heartbeatRuns.contextSnapshot })
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
         inArray(heartbeatRuns.status, ["failed", "timed_out"])))
@@ -41,6 +53,28 @@ export async function recoverAgentsFromProviderLimitErrors(
     const limit = classifyProviderLimitFailure({ errorMessage: agent.errorReason, now: agent.updatedAt, fallbackWaitMs })
       ?? (lastFailed ? classifyProviderLimitFailure({ errorMessage: lastFailed.error, errorCode: lastFailed.errorCode,
         now: agent.updatedAt, fallbackWaitMs }) : null);
+    if (!limit && lastFailed && failureSupersededByAdapterChange(lastFailed, agent.adapterType)) {
+      const failedIssueId = lastFailed.contextSnapshot?.issueId;
+      const issueId = typeof failedIssueId === "string" && failedIssueId ? failedIssueId : null;
+      const updated = await db
+        .update(agents)
+        .set({ status: "idle", errorReason: null, updatedAt: now })
+        .where(and(eq(agents.id, agent.id), eq(agents.lifecycleState, "ready"), eq(agents.status, "error"), eq(agents.updatedAt, agent.updatedAt)))
+        .returning({ id: agents.id });
+      if (updated.length === 0) continue;
+      await logActivity(db, {
+        companyId: agent.companyId,
+        actorType: "system",
+        actorId: "provider-limit-recovery",
+        action: "agent.recovered_from_adapter_change",
+        entityType: "agent",
+        entityId: agent.id,
+        details: { runId: lastFailed.id, adapterType: agent.adapterType, issueId, resumedAt: now.toISOString() },
+      });
+      recovered.push({ agentId: agent.id, companyId: agent.companyId, name: agent.name, kind: "adapter_changed",
+        issueId, previousRunId: lastFailed.id });
+      continue;
+    }
     if (!limit) continue;
     if (limit.retryAt.getTime() > now.getTime()) {
       if (agent.lifecycleState === "ready") options.onWaiting?.(limit.retryAt);
