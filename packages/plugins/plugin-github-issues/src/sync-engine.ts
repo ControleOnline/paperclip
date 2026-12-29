@@ -2026,6 +2026,11 @@ export class SyncEngine {
     // shipped (labels unchanged since the repository fallback) are parked too.
     if (route.ruleKind === "release_hold") return this.applyReleaseHold(link, issue, route);
     if (!route.agentId) return issue;
+    // agents-brain-community#688 (R08): a stage-label hand-off on a Ready card
+    // starts a new execution, so it takes a Working slot like an admission.
+    // With the ceiling reached it waits in Ready with its label. The
+    // fingerprint is not consumed, so the next pass checks the ceiling again.
+    if (this.ceilingHoldsReadyHandoff(link, issue, task, route)) return issue;
     // #236: the fingerprint covers labels/column/assignee only, so it does not
     // change when a deploy or a code fix alters the decision for an issue that
     // already carried those labels when it was last synced under the old
@@ -2191,6 +2196,48 @@ export class SyncEngine {
    * the task is still with another agent and nothing runs it. A person's task,
    * a blocked/finished task and a task with a live run are left alone.
    */
+  /**
+   * agents-brain-community#688 (R08): api-platform-integration#486 was handed
+   * from Developer to QA while its card sat in Ready; the QA run started and
+   * the hand-on took it to Working as the 6th card. A label hand-off on a
+   * Ready card is held while the rest of the board (this card's own slot left
+   * out, plus the cards admitted since the read) already fills maxWorking.
+   * Working cards keep their slot, so they are never held; DevOps (gates
+   * complete, R07) and roles outside the ceiling are never held either.
+   * Without a fresh board read the legacy behaviour stays.
+   */
+  private ceilingHoldsReadyHandoff(link: TaskLink, issue: Issue, task: ExternalTask, route: RoutingDecision): boolean {
+    const maxWorking = this.deps.config.admission.maxWorking;
+    if (!maxWorking || !route.agentId || !LABEL_ROUTES.has(route.ruleKind) || route.ruleKind === "delivery_gates") return false;
+    if (normalizeName(task.envelope.projectColumn ?? "") !== "ready") return false;
+    if (issue.assigneeAgentId === route.agentId || issue.assigneeUserId) return false;
+    const board = this.freshBoard();
+    if (!board) return false;
+    const role = board.roles.get(route.agentId) ?? null;
+    if (!role || role === "devops" || board.config.outsideCeilingRoles.includes(role)) return false;
+    const key = normalizeName(`${link.repository}#${link.number}`);
+    const others = board.state.items.filter((item) => normalizeName(`${item.repository}#${item.number}`) !== key);
+    const occupiedByOthers = occupancy({ ...board.state, items: others }, board.config) + board.admitted;
+    if (occupiedByOthers < maxWorking) {
+      // The hand-off goes ahead: a card that held no slot now takes one until
+      // the next read sees it, so the other Ready hand-offs of this pass count it.
+      const own = occupancy(board.state, board.config) - occupancy({ ...board.state, items: others }, board.config);
+      if (own <= 0 && this.board) this.board.admitted += 1;
+      return false;
+    }
+    this.defer("working_limit", link.externalKey ?? key);
+    this.deps.ctx.logger.info("github label hand-off held by working limit", {
+      companyId: this.deps.companyId,
+      externalKey: link.externalKey,
+      issue: issue.identifier ?? issue.id,
+      toAgent: route.agentId,
+      occupied: occupiedByOthers,
+      maxWorking,
+      ruleId: "R08-ceiling-counts-whole-working-column",
+    });
+    return true;
+  }
+
   private gatesStray(issue: Issue, route: RoutingDecision): boolean {
     return route.ruleKind === "delivery_gates" && Boolean(route.agentId)
       && issue.assigneeAgentId !== route.agentId && !issue.assigneeUserId
