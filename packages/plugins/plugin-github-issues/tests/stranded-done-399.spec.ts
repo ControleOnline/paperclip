@@ -82,9 +82,10 @@ describe("an open card the built-in workflow left in Done goes back (paperclip#3
     const node = env.fake.byNumber(REPO, 2).node_id;
     env.fake.statusHistory.set(node, { previous: "Ready", status: "Done", actor: "github-project-automation" });
     await env.sync();
-    await env.sync();
-    expect(await env.issues()).toHaveLength(0);
     expect(env.fake.columnMoves).toContainEqual({ itemId: `item-${node}`, optionId: "opt-Ready" });
+    // Back in Ready (an open status), the next poll imports it: the card rejoins the flow.
+    await env.sync();
+    expect(await env.issues()).toHaveLength(1);
   });
 
   it("leaves a card whose origin is unknown", async () => {
