@@ -26,9 +26,10 @@ describe("adapter changed during startup (agents-brain-community#532)", () => {
   });
 
   it("does not wake again when the run already was the retry, or has no task", () => {
-    expect(adapterChangedRetryWake({ id: "run-2", contextSnapshot: { issueId: "issue-1", wakeReason: ADAPTER_CHANGED_RETRY_REASON } })).toBeNull();
-    expect(adapterChangedRetryWake({ id: "run-3", contextSnapshot: {} })).toBeNull();
-    expect(adapterChangedRetryWake({ id: "run-4", contextSnapshot: null })).toBeNull();
+    const swap = { claimed: "gemini_local", current: "opencode_local" };
+    expect(adapterChangedRetryWake({ id: "run-2", contextSnapshot: { issueId: "issue-1", wakeReason: ADAPTER_CHANGED_RETRY_REASON } }, swap)).toBeNull();
+    expect(adapterChangedRetryWake({ id: "run-3", contextSnapshot: {} }, swap)).toBeNull();
+    expect(adapterChangedRetryWake({ id: "run-4", contextSnapshot: null }, swap)).toBeNull();
   });
 
   it("treats only a failure of a replaced adapter as superseded", () => {
