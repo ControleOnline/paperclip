@@ -184,8 +184,11 @@ export async function applyModelFallbackAfterFailure(db: Db, input: {
   const state = readModelFallbackState(agent);
   const now = input.now ?? new Date();
   // #91: an option that cannot run (401, missing credential or command) is
-  // left for the next one, or for the primary once none is left.
-  const optionBroken = Boolean(state) && isBrokenOptionFailure(input);
+  // left for the next one, or for the primary once none is left. A broken
+  // primary moves to the first option too, instead of leaving the agent in
+  // `error` until a person swaps the key (agents-brain-community: Technical
+  // Documenter stuck on gemini API_KEY_INVALID, 2026-12-28).
+  const optionBroken = isBrokenOptionFailure(input);
   if (!optionBroken && !(input.longLimit || shouldSwitchModelAfterFailure(input))) return null;
   if (!state && readExhausted(agent, policy, now)) return null;
   const nextIndex = (state?.activeIndex ?? -1) + 1;

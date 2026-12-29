@@ -133,10 +133,8 @@ const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPos
     const { load } = await seed({ modelFallback: { restoreAfterMinutes: 60, options } });
     const t0 = new Date();
     const denied = { errorCode: "adapter_failed", errorMessage: "401 Invalid or expired credentials" };
-    // The primary model does not move on a credential failure of its own.
-    expect(await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...denied, now: t0 })).toBeNull();
-
-    expect((await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...quota, now: t0 }))?.label)
+    // A credential failure of the primary model moves it to the first option.
+    expect((await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...denied, now: t0 }))?.label)
       .toBe("grok_local/grok-4");
     expect((await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...denied, now: t0 }))?.label)
       .toBe("codex_local/llama");
