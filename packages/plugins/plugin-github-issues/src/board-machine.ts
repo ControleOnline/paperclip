@@ -492,6 +492,10 @@ function occupiesSlot(v: ItemView, config: BoardConfig): boolean {
     // agents-brain-community#678: a task held by a recovery action cannot run,
     // so it reserves nothing; three such CTO todos froze admission at 3/5.
     if (task.held) return false;
+    // paperclip#348 (29/12): a todo left with no agent (a label hand-off held
+    // by the ceiling unassigns it) cannot run, so it reserves nothing. Counting
+    // it made the held hand-off hold itself: occupancy 6/5 with 2 cards in Working.
+    if (!task.assigneeRole) return false;
     return true;
   }
   return false;

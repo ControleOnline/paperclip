@@ -178,6 +178,24 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     expect(checkInvariants(state, after, c)).toEqual([]);
   });
 
+  it("R08 (#348, 29/12): todo sem agente em Ready (hand-off retido pelo teto) não reserva vaga; repõe até o teto", () => {
+    const orphan = (n: number) => item(n, { labels: ["agent:qa", NA], task: task({ status: "todo", assigneeRole: null }) });
+    const state = board([
+      item(1, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) }),
+      item(2, { column: working, labels: ["agent:qa", NA], task: task({ status: "in_progress", assigneeRole: "qa", activeRun: true }) }),
+      orphan(3), orphan(4),
+      ...Array.from({ length: 5 }, (_, i) => item(100 + i)),
+    ]);
+    const c = cfg({ maxWorking: 5 });
+    const decision = decideBoard(state, c);
+    // Only the 2 Working cards occupy; the unassigned todos used to make it 4/5 (prod: 6/5).
+    expect(decision.summary.occupancy).toBe(2);
+    expect(decision.summary.admitted).toBeGreaterThan(0);
+    const after = applyDecision(state, decision);
+    expect(occupancy(after, c)).toBeLessThanOrEqual(5);
+    expect(checkInvariants(state, after, c)).toEqual([]);
+  });
+
   it("R08: teto configurável conta a coluna Working inteira; Deploy e SysAdmin fora; estacionado em monitor não ocupa; abaixo do teto com Ready elegível, repõe", () => {
     const state = board([
       item(1, { column: working, humanAssignees: ["some-person"] }),
