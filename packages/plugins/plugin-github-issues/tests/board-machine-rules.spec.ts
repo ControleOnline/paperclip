@@ -274,6 +274,35 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     expect(decision.summary.admitted).toBe(5);
   });
 
+  it("R12 x R04: card em produção não sai de Done para o documentador; Ready/Working vão para Done mesmo com run de documentador (agents-brain-community#685)", () => {
+    const prod = [...GATES, "agent:devops:done", "agent:devops:production"];
+    const docRun = (role = "technical-documenter") => task({ status: "in_progress", assigneeRole: role, activeRun: true });
+    const decision = decideBoard(board([
+      // app-community#2330: open in Done, the documenter works the issue.
+      item(1, { column: done, labels: [...prod, "agent:technical-documenter"], task: docRun() }),
+      // app-community#2339 / ui-common#349: in Working with the documenter running.
+      item(2, { column: working, labels: [...prod, "agent:technical-documenter"], task: docRun() }),
+      // api-platform-integration#586: in Ready, documenter assigned but not running yet.
+      item(3, { labels: [...prod, "agent:technical-documenter"], task: task({ status: "todo", assigneeRole: "technical-documenter" }) }),
+      // The Manager closing the documentation works in Done too.
+      item(4, { column: done, labels: [...prod, "agent:manager"], task: docRun("manager") }),
+      // Not published: R04 still moves a worker running an open issue out of Done.
+      item(5, { column: done, labels: ["agent:developer", NA], task: docRun("developer") }),
+    ]), cfg());
+    for (const n of [1, 4]) {
+      const t = at(decision, n);
+      expect(t.name).toBe("none");
+      expect(t.ruleIds).toContain("R12-deploy-only-devops-production-to-done");
+    }
+    for (const n of [2, 3]) {
+      const t = at(decision, n);
+      expect(t.name).toBe("productionToDone");
+      expect(action(t, "moveColumn")).toMatchObject({ to: done });
+      expect(kinds(t).some((k) => k === "handOn" || k === "assign" || k === "wake" || k === "handOff")).toBe(false);
+    }
+    expect(action(at(decision, 5), "handOn")).toMatchObject({ from: done, to: working });
+  });
+
   it("R13: cota estourada: Developer/DevOps/CTO param sem fallback e retomam a mesma execução; SysAdmin usa a cadeia de reserva dele", () => {
     const decision = decideBoard(board([
       item(1),
