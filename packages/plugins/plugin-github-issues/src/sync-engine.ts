@@ -8,7 +8,7 @@ import { humanOwner, linkedHumanOwner, recordSeenHumans, releaseToHuman, resumeF
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
-import { findAgentByName, hash, isAgentUnavailable, parseCommand, repositoryMatches, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { developerDelivered, findAgentByName, hash, isAgentUnavailable, parseCommand, repositoryMatches, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, renderPacket, renderPointer, renderRejection, renderTitle } from "./task-packet.js";
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
@@ -2265,7 +2265,10 @@ export class SyncEngine {
     // default-route cards in Working).
     if (FALLBACK_ROUTES.has(route.ruleKind) && link.issueId && normalizeName(task.envelope.projectColumn ?? "") === "working") {
       const issue = await this.issue(link.issueId, true);
-      return Boolean(issue && this.finishedStranded(link, issue, task, route));
+      if (!issue) return false;
+      if (this.finishedStranded(link, issue, task, route)) return true;
+      // #695: a reopened (state-route) card is also checked for an ownerless task.
+      return route.ruleKind === "state" && this.orphanedLabelRoute(issue, task, route);
     }
     // agents-brain-community#686: a stage-label card in Working whose task lost
     // its owner (one read, only for label-route cards in Working). #695: the
@@ -2296,7 +2299,19 @@ export class SyncEngine {
     if (!ORPHAN_ROUTES.has(route.ruleKind) || !route.agentId || task.state.category === "terminal") return false;
     if (normalizeName(task.envelope.projectColumn ?? "") !== "working") return false;
     if (issue.assigneeAgentId || issue.assigneeUserId || this.hasActiveRun(issue)) return false;
+    // #695 (ui-ppc#144 / CON-1610): the reopened rule only holds until the
+    // Developer delivers again. Delivered (developer:done or qa:accepted) with
+    // a stage label other than agent:developer is the next stage's work, as
+    // the board machine says, so the reopened fixer does not take it back.
+    if (route.ruleKind === "state" && this.reopenedRoundDelivered(task)) return false;
     return issue.status === "todo" || issue.status === "backlog";
+  }
+
+  /** A reopened issue whose new round the Developer already delivered (#695). */
+  private reopenedRoundDelivered(task: ExternalTask): boolean {
+    const labels = task.labels.map((l) => normalizeName(l));
+    if (labels.includes("agent:developer") || !developerDelivered(labels)) return false;
+    return stageRoles(labels).some((role) => role !== "developer");
   }
 
   /**

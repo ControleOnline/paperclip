@@ -7,7 +7,7 @@ import { createEnv } from "./env.js";
 // sat in Working, and #686 only covered label routes, so nobody took it.
 const COLUMNS = ["Ready", "Working", "In Review", "Deploy"];
 
-async function reopenedOrphan(column: string) {
+async function reopenedOrphan(column: string, labels = ["agent:developer", "agent:qa:rejected"]) {
   const env = await createEnv({
     syncMode: "bidirectional",
     labels: [],
@@ -23,7 +23,7 @@ async function reopenedOrphan(column: string) {
       transitions: [{ paperclipStatus: "in_progress", column: "Working" }],
     },
   });
-  env.fake.addIssue({ number: 1, title: "Task", labels: ["agent:developer", "agent:qa:rejected"] });
+  env.fake.addIssue({ number: 1, title: "Task", labels });
   env.fake.setColumn(1, "Working");
   env.fake.touch(1, { state: "open", state_reason: "reopened" });
   await env.sync();
@@ -49,5 +49,12 @@ describe("an ownerless task on a reopened Working card goes to the reopened fixe
   it("leaves human columns (R10)", async () => {
     const after = await reopenedOrphan("In Review");
     expect(after.assigneeAgentId).toBeNull();
+  });
+
+  // ui-ppc#144 / CON-1610: reopened, then the Developer delivered again and
+  // handed it to QA. The reopened fixer must not take the round back.
+  it("does not hand a delivered reopened round back to the Developer", async () => {
+    const after = await reopenedOrphan("Working", ["agent:qa", "agent:developer:done"]);
+    expect(after.assigneeAgentId).not.toBe("agent-dev");
   });
 });
