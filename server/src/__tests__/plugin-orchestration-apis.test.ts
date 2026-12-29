@@ -1424,6 +1424,35 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
       await expect(services.issues.get({ issueId: resolvedIssueId, companyId })).resolves.toMatchObject({ executionHeld: false });
     });
 
+    it("flags a todo blocked by an open blocker as held, like requestWakeup refuses it (paperclip#348)", async () => {
+      const { companyId } = await seedOpenAndPrivate();
+      const blockedId = randomUUID();
+      const freedId = randomUUID();
+      const openBlockerId = randomUUID();
+      const doneBlockerId = randomUUID();
+      const runningBlockedId = randomUUID();
+      await db.insert(issues).values([
+        { id: blockedId, companyId, title: "SSO 3/5", status: "todo", priority: "medium", visibility: "open" },
+        { id: freedId, companyId, title: "Blocker done", status: "todo", priority: "medium", visibility: "open" },
+        { id: runningBlockedId, companyId, title: "Already running", status: "in_progress", priority: "medium", visibility: "open" },
+        { id: openBlockerId, companyId, title: "SSO 2/5", status: "in_review", priority: "medium", visibility: "open" },
+        { id: doneBlockerId, companyId, title: "SSO 4/5", status: "done", priority: "medium", visibility: "open" },
+      ]);
+      await db.insert(issueRelations).values([
+        { companyId, issueId: openBlockerId, relatedIssueId: blockedId, type: "blocks" },
+        { companyId, issueId: doneBlockerId, relatedIssueId: blockedId, type: "blocks" },
+        { companyId, issueId: doneBlockerId, relatedIssueId: freedId, type: "blocks" },
+        { companyId, issueId: openBlockerId, relatedIssueId: runningBlockedId, type: "blocks" },
+      ]);
+      const services = buildHostServices(db, "plugin-record-id", "paperclip.github-issues", createEventBusStub());
+      const listed = await services.issues.list({ companyId });
+      expect(listed.find((issue) => issue.id === blockedId)?.executionHeld).toBe(true);
+      expect(listed.find((issue) => issue.id === freedId)?.executionHeld).toBe(false);
+      // Only a todo waits on its blocker; a Working card keeps its slot.
+      expect(listed.find((issue) => issue.id === runningBlockedId)?.executionHeld).toBe(false);
+      await expect(services.issues.get({ issueId: blockedId, companyId })).resolves.toMatchObject({ executionHeld: true });
+    });
+
     it("returns null from issues.get for a private issue", async () => {
       const { companyId, openIssueId, privateIssueId } = await seedOpenAndPrivate();
       const services = buildHostServices(db, "plugin-record-id", "paperclip.slack-digest", createEventBusStub());

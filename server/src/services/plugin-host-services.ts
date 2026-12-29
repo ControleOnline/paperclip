@@ -18,6 +18,7 @@ import {
   costEvents,
   heartbeatRuns,
   invites,
+  issueRelations,
   issues as issuesTable,
   pluginLogs,
   principalPermissionGrants,
@@ -907,9 +908,30 @@ export function buildHostServices(
 
   // agents-brain-community#678: plugins see whether a recovery action holds a
   // task's execution, so a held todo does not reserve a board slot.
+  // paperclip#348 (CON-1558): a todo blocked by an open blocker is refused by
+  // requestWakeup ("Issue is blocked by unresolved blockers"), so it cannot run
+  // either: app-community#2331 held the 5th Working slot from Ready for hours
+  // while every dispatch wake was refused. Flag it held like a recovery hold.
+  const todoBlockedIssueIds = async (companyId: string, rows: Issue[]): Promise<Set<string>> => {
+    const todoIds = rows.filter((r) => r.status === "todo").map((r) => r.id);
+    if (!todoIds.length) return new Set();
+    const blocked = await db.selectDistinct({ issueId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .innerJoin(issuesTable, eq(issueRelations.issueId, issuesTable.id))
+      .where(and(
+        eq(issueRelations.companyId, companyId),
+        eq(issueRelations.type, "blocks"),
+        inArray(issueRelations.relatedIssueId, todoIds),
+        sql`${issuesTable.status} <> 'done'`,
+      ));
+    return new Set(blocked.map((r) => r.issueId));
+  };
   const withExecutionHeld = async (companyId: string, rows: Issue[]): Promise<Issue[]> => {
-    const held = await executionHeldIssueIds(db, companyId, rows.map((r) => r.id));
-    return rows.map((r) => ({ ...r, executionHeld: held.has(r.id) }));
+    const [held, blocked] = await Promise.all([
+      executionHeldIssueIds(db, companyId, rows.map((r) => r.id)),
+      todoBlockedIssueIds(companyId, rows),
+    ]);
+    return rows.map((r) => ({ ...r, executionHeld: held.has(r.id) || blocked.has(r.id) }));
   };
 
   const applyWindow = <T>(rows: T[], params?: { limit?: unknown; offset?: unknown }): T[] => {
