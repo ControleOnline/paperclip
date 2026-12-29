@@ -10,7 +10,7 @@ import { REPO } from "./fake-github.js";
 // the agent task is no longer blocked. A Blocked a person set is R10: untouched.
 const COLUMNS = ["Ready", "Working", "In Review", "Deploy"];
 
-async function blockedCard(options: { setter: { login: string; bot: boolean } | null; status: string; column?: string }) {
+async function blockedCard(options: { setter: { login: string; bot: boolean } | null; status: string; column?: string; unassigned?: boolean; labels?: string[] }) {
   const env = await createEnv({
     syncMode: "bidirectional",
     labels: [],
@@ -24,14 +24,14 @@ async function blockedCard(options: { setter: { login: string; bot: boolean } | 
     },
   });
   env.fake.projectOptions = [...COLUMNS, "Done", "Backlog", "Blocked"].map((name) => ({ id: `opt-${name}`, name }));
-  env.fake.addIssue({ number: 1, title: "Task", labels: ["agent:developer"] });
+  env.fake.addIssue({ number: 1, title: "Task", labels: options.labels ?? ["agent:developer"] });
   env.fake.setColumn(1, "Ready");
   await env.sync();
   const issue = (await env.issues())[0]!;
   const node = env.fake.byNumber(REPO, 1).node_id;
   env.fake.setColumn(1, options.column ?? "Blocked");
   if (options.setter) env.fake.statusSetters.set(node, options.setter);
-  await env.updateIssue(issue.id, { status: options.status, executionRunId: null, checkoutRunId: null });
+  await env.updateIssue(issue.id, { status: options.status, executionRunId: null, checkoutRunId: null, ...(options.unassigned ? { assigneeAgentId: null } : {}) });
   env.fake.touch(1, {});
   await env.sync();
   await env.sync();
@@ -61,6 +61,16 @@ describe("a Blocked the App set is released once the agent task is unblocked (CO
 
   it("never touches Backlog, whoever set it", async () => {
     const { env, item } = await blockedCard({ setter: { login: "cto-controle-online", bot: true }, status: "todo", column: "Backlog" });
+    expect(env.fake.columnMoves).not.toContainEqual({ itemId: item, optionId: "opt-Ready" });
+  });
+
+  it("releases an unassigned todo task that still carries a stage label (CON-1636)", async () => {
+    const { env, item } = await blockedCard({ setter: { login: "cto-controle-online", bot: true }, status: "todo", unassigned: true });
+    expect(env.fake.columnMoves).toContainEqual({ itemId: item, optionId: "opt-Ready" });
+  });
+
+  it("leaves an unassigned task with no stage label", async () => {
+    const { env, item } = await blockedCard({ setter: { login: "cto-controle-online", bot: true }, status: "todo", unassigned: true, labels: ["agent:developer:done"] });
     expect(env.fake.columnMoves).not.toContainEqual({ itemId: item, optionId: "opt-Ready" });
   });
 });
