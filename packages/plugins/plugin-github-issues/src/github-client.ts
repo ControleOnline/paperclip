@@ -447,6 +447,24 @@ export class GitHubClient {
   }
 
   /**
+   * CON-1778 (ui-ppc#144): who set the card's current status value on the
+   * project. GitHub keeps the last writer as the value's creator: a person
+   * dragging the card shows as a User, the orchestrator App as a Bot. Null
+   * when the issue is not on the project or the value has no column.
+   */
+  async projectStatusSetter(nodeId: string, project: { owner: string; number: number; statusField: string }): Promise<{ column: string; login: string | null; isBot: boolean } | null> {
+    const data = await this.graphql<{ node?: { projectItems?: { nodes?: Array<{ project?: { number?: number; owner?: { login?: string } }; fieldValueByName?: { name?: string; creator?: { __typename?: string; login?: string } | null } | null }> } } | null }>(
+      `query statusSetter($id: ID!, $field: String!) { node(id: $id) { ... on Issue { projectItems(first: 5) { nodes { project { number owner { ... on Organization { login } ... on User { login } } } fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name creator { __typename login } } } } } } } }`,
+      { id: nodeId, field: project.statusField },
+    );
+    const item = data.node?.projectItems?.nodes?.find((candidate) =>
+      candidate.project?.number === project.number && (candidate.project.owner?.login ?? "").toLowerCase() === project.owner.toLowerCase());
+    const value = item?.fieldValueByName;
+    if (!value?.name) return null;
+    return { column: value.name, login: value.creator?.login ?? null, isBot: value.creator?.__typename === "Bot" };
+  }
+
+  /**
    * Every item of the project in a few paginated queries, keyed by issue node
    * id. One poll over hundreds of open issues used to ask nodes(50) x
    * projectItems for each of them and burned the GraphQL budget (#280); the

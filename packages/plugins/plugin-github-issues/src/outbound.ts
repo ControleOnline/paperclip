@@ -97,9 +97,12 @@ export class OutboundEngine {
   private static readonly HUMAN_COLUMNS = new Set(["backlog", "blocked"]);
 
   /** True when moveColumn left the issue alone on purpose (not a failure). */
-  private moveSkip(link: TaskLink, mapping: TransitionMappingEntry, machine = false): boolean {
+  private moveSkip(link: TaskLink, mapping: TransitionMappingEntry, machine = false, releaseBlocked = false): boolean {
     if (!mapping.column) return true;
     const current = normalizeName(link.baseSnapshot.stateName ?? "");
+    // CON-1778: only releaseBlocked (a Blocked the App itself set, the task no
+    // longer blocked) may leave Blocked; Backlog and person-set Blocked stay.
+    if (releaseBlocked && current === "blocked") return normalizeName(mapping.column) === current;
     if (OutboundEngine.HUMAN_COLUMNS.has(current)) return true;
     // paperclip#348 R17: a parked in_review card leaves Working for Ready by
     // the board machine's decision; the write-back guards below (Working never
@@ -125,14 +128,14 @@ export class OutboundEngine {
     return order.length > 0 && target >= 0 && (at < 0 || at >= target);
   }
 
-  private async moveColumn(link: TaskLink, mapping: TransitionMappingEntry, machine = false): Promise<string | null> {
+  private async moveColumn(link: TaskLink, mapping: TransitionMappingEntry, machine = false, releaseBlocked = false): Promise<string | null> {
     const column = mapping.column!;
     const project = this.deps.config.project;
     if (!project) {
       this.deps.health.warnings.push(`transition column "${column}" needs project config`);
       return null;
     }
-    if (this.moveSkip(link, mapping, machine)) return null;
+    if (this.moveSkip(link, mapping, machine, releaseBlocked)) return null;
     this.projectMeta ??= await this.deps.client.projectMeta(project);
     const option = this.projectMeta.options.find((o) => normalizeName(o.name) === normalizeName(column));
     if (!option) {
@@ -153,10 +156,10 @@ export class OutboundEngine {
    * decided on a full board read (parked in_review -> Ready), outside any
    * status event. Returns the column set, or null when nothing moved.
    */
-  async machineMove(link: TaskLink, column: string): Promise<string | null> {
+  async machineMove(link: TaskLink, column: string, releaseBlocked = false): Promise<string | null> {
     if (!this.enabled || !this.deps.config.writeBack.projectStatus) return null;
     const mapping: TransitionMappingEntry = { paperclipStatus: "in_review", addLabels: [], removeLabels: [], column, onlyAgents: [], excludeAgents: [], requireLabels: [], fromColumns: null };
-    const moved = await this.moveColumn(link, mapping, true);
+    const moved = await this.moveColumn(link, mapping, true, releaseBlocked);
     if (moved) {
       this.deps.boardMoved?.(link, moved);
       link.expectedExternalState = moved;
