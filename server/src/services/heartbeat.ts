@@ -342,6 +342,7 @@ import {
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
+import { AdapterChangedDuringStartupError, adapterChangedRetryWake } from "./adapter-changed-startup.js";
 import { deferUndeliveredCommentsOfStaleRun } from "./heartbeat/stale-comment-continuation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 
@@ -2241,7 +2242,7 @@ export function heartbeatService(
       // execute a newly selected adapter under a previous adapter's claim.
       const selectedAdapter = claimedAdapterType(run);
       if (selectedAdapter && selectedAdapter !== agent.adapterType) {
-        throw new Error("Agent adapter changed during startup; start a new turn with the updated agent.");
+        throw new AdapterChangedDuringStartupError(selectedAdapter, agent.adapterType);
       }
 
       const dispatchIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
@@ -4100,6 +4101,18 @@ export function heartbeatService(
           eventMessage: "stale execution continuation cancelled before dispatch",
           suppressImmediateRecovery: true,
         });
+      } else if (outerErr instanceof AdapterChangedDuringStartupError) {
+        // agents-brain-community#532: the model fallback switched the adapter
+        // while this run was starting. Not an agent failure: cancel the run
+        // (the agent stays idle) and wake its task once on the current adapter.
+        await cancelRunInternal(run.id, outerErr.message, {
+          errorCode: outerErr.code,
+          eventMessage: "agent adapter changed during startup; run restarts on the current adapter",
+          suppressImmediateRecovery: true,
+        });
+        const wake = adapterChangedRetryWake(run, { claimed: outerErr.claimedAdapter, current: outerErr.currentAdapter });
+        if (wake) await enqueueWakeup(run.agentId, wake).catch(error =>
+          logger.warn({ err: error, runId: run.id }, "could not wake the task after an adapter change during startup"));
       } else if (outerErr instanceof AgentDirectoryPreparationDeferral && await finalizeAgentDirectoryBusyDeferral(run, outerErr)
         .catch(deferralErr => {
           logger.error({ err: deferralErr, runId }, "failed to finalize agent-directory deferral");
