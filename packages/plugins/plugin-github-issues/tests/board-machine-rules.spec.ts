@@ -196,6 +196,36 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     expect(checkInvariants(state, after, c)).toEqual([]);
   });
 
+  it("R08 (#348, 29/12 20:35): card de pessoa em Working sem agente não ocupa vaga; repõe até 5 execuções de agente", () => {
+    const human = (n: number) => item(n, { column: working, humanAssignees: ["some-person"], labels: ["enhancement"] });
+    const state = board([
+      item(1, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) }),
+      human(2), human(3), human(4),
+      ...Array.from({ length: 6 }, (_, i) => item(100 + i)),
+    ]);
+    const c = cfg({ maxWorking: 5 });
+    const decision = decideBoard(state, c);
+    // Only the agent card occupies; the three person-owned cards used to make it 4/5.
+    expect(decision.summary.occupancy).toBe(1);
+    expect(decision.summary.admitted).toBe(4);
+    for (const n of [2, 3, 4]) expect(at(decision, n).ruleIds).toEqual(["R15-human-working-stop-and-notify"]);
+    const after = applyDecision(state, decision);
+    expect(occupancy(after, c)).toBe(5);
+    expect(checkInvariants(state, after, c)).toEqual([]);
+  });
+
+  it("R03 (#697, 29/12): issue reaberta em Done com label de estágio e sem produção volta a Ready para a admissão", () => {
+    const state = board([
+      item(1, { column: BOARD_COLUMNS.done, labels: ["agent:qa", "enhancement"], task: task({ status: "done", assigneeRole: "devops" }) }),
+      item(2, { column: BOARD_COLUMNS.done, labels: ["agent:qa", "agent:devops:production"] }),
+      item(3, { column: BOARD_COLUMNS.done, labels: ["enhancement"] }),
+    ]);
+    const decision = decideBoard(state, cfg({ maxWorking: 5 }));
+    expect(at(decision, 1).name).toBe("reopenedToReady");
+    expect(at(decision, 2).name).not.toBe("reopenedToReady");
+    expect(at(decision, 3).name).not.toBe("reopenedToReady");
+  });
+
   it("R08: teto configurável conta a coluna Working inteira; Deploy e SysAdmin fora; estacionado em monitor não ocupa; abaixo do teto com Ready elegível, repõe", () => {
     const state = board([
       item(1, { column: working, humanAssignees: ["some-person"] }),
@@ -209,15 +239,16 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     ]);
     const c = cfg({ maxWorking: 5 });
     const decision = decideBoard(state, c);
-    expect(decision.summary.occupancy).toBe(2);
-    expect(decision.summary.admitted).toBe(4);
+    // Card 1 é de pessoa sem agente (R15): fora do teto, que conta execuções de agente.
+    expect(decision.summary.occupancy).toBe(1);
+    expect(decision.summary.admitted).toBe(5);
     expect(at(decision, 200).name).toBe("admit");
-    expect([100, 101, 102].map((n) => at(decision, n).name)).toEqual(["admit", "admit", "admit"]);
-    expect(at(decision, 103).name).toBe("none");
+    expect([100, 101, 102, 103].map((n) => at(decision, n).name)).toEqual(["admit", "admit", "admit", "admit"]);
+    expect(at(decision, 104).name).toBe("none");
     const after = applyDecision(state, decision);
     expect(occupancy(after, c)).toBe(5);
     expect(checkInvariants(state, after, c)).toEqual([]);
-    expect(decideBoard(state, cfg({ maxWorking: 2 })).summary.admitted).toBe(1);
+    expect(decideBoard(state, cfg({ maxWorking: 2 })).summary.admitted).toBe(2);
   });
 
   it("R09: prioridade SysAdmin > CTO > DevOps; governança Ready antes de tudo exceto servidor fora/crítico; blocos por módulo; Backlog promovido por grupo só quando Ready limpar", () => {
@@ -395,7 +426,8 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     const after = applyDecision(state, decideBoard(state, c));
     expect(find(after, 1).task?.status).toBe("backlog");
     expect(at(decideBoard(after, c), 1).name).toBe("none");
-    expect(occupancy(after, c)).toBe(1);
+    // Parada a execução, o card fica com a pessoa e não segura vaga de agente.
+    expect(occupancy(after, c)).toBe(0);
   });
 
   it("R16: agente só com GitHub App da organização; login pessoal em servidor é desvio detectável", () => {
