@@ -476,6 +476,22 @@ export class GitHubClient {
   }
 
   /**
+   * paperclip#399 (CON-1818): the last status change of the issue's card on
+   * this project: who set it and the column it came from. GitHub's built-in
+   * workflows ("Item closed" -> Done) show up as github-project-automation.
+   */
+  async projectStatusHistory(nodeId: string, project: { number: number }): Promise<{ previous: string | null; column: string | null; login: string | null } | null> {
+    const data = await this.graphql<{ node?: { timelineItems?: { nodes?: Array<{ project?: { number?: number } | null; previousStatus?: string | null; status?: string | null; actor?: { login?: string } | null }> } } | null }>(
+      `query statusHistory($id: ID!) { node(id: $id) { ... on Issue { timelineItems(last: 20, itemTypes: [PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]) { nodes { ... on ProjectV2ItemStatusChangedEvent { project { number } previousStatus status actor { login } } } } } } }`,
+      { id: nodeId },
+    );
+    const events = (data.node?.timelineItems?.nodes ?? []).filter((e) => !e.project?.number || e.project.number === project.number);
+    const last = events[events.length - 1];
+    if (!last) return null;
+    return { previous: last.previousStatus ?? null, column: last.status ?? null, login: last.actor?.login ?? null };
+  }
+
+  /**
    * Every item of the project in a few paginated queries, keyed by issue node
    * id. One poll over hundreds of open issues used to ask nodes(50) x
    * projectItems for each of them and burned the GraphQL budget (#280); the
