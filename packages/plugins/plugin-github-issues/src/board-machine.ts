@@ -34,7 +34,7 @@ export const BOARD_RULES = {
   "R05-working-stays-until-in-review": "Uma vez Working, fica Working até In Review; nunca volta a Ready entre gates.",
   "R06-pipeline-rejection-returns-to-developer": "Pipeline Design/UX -> Developer -> QA -> Security -> DevOps; rejeição volta ao Developer limpando gates seguintes.",
   "R07-gates-complete-wake-devops-handoff-in-review": "Gates completos acordam o DevOps na mesma rodada; hand-off do DevOps move para In Review. DevOps não trabalha Ready/Working; monitor só depois do Deploy.",
-  "R08-ceiling-counts-whole-working-column": "Teto de tasks simultâneas configurável: admissão nunca passa do teto contando a coluna Working inteira; Deploy e SysAdmin fora do teto; estacionado em monitor futuro não ocupa teto nem fila; abaixo do teto com Ready elegível, repõe.",
+  "R08-ceiling-counts-whole-working-column": "Teto de tasks simultâneas configurável: admissão nunca passa do teto contando a coluna Working inteira; Deploy, SysAdmin e card de pessoa sem agente (R15) fora do teto; estacionado em monitor futuro não ocupa teto nem fila; abaixo do teto com Ready elegível, repõe.",
   "R09-priority-governance-blocks-backlog-groups": "Prioridade SysAdmin > CTO > DevOps; governança Ready antes de tudo exceto servidor fora/crítico; blocos por módulo; Backlog promovido por grupo só quando Ready limpar.",
   "R10-human-columns-untouchable-in-review-frozen": "Backlog, Blocked e coluna humana intocáveis pelos automáticos; In Review nunca é reroteado para agente operacional nem volta a Ready.",
   "R11-publication-rule-from-config": "Publicação: regra temporária (In Review de hora em hora sem aprovação humana até Ready + Backlog promovido zerarem), depois aprovação humana + Deploy domingo 09:00; a regra vigente vem da configuração, com expiração explícita.",
@@ -484,6 +484,10 @@ function occupiesSlot(v: ItemView, config: BoardConfig): boolean {
   const task = v.item.task;
   if (task && config.outsideCeilingRoles.includes(task.assigneeRole ?? "")) return false;
   if (v.parked) return false;
+  // paperclip#348 (29/12 20:35): a person works this Working card and no agent
+  // runs it (R15). The ceiling counts agent executions; three cards a person
+  // created and moved to Working held admission at 4/5 with one agent working.
+  if (v.humanWorking && (!task || task.humanOwned || !task.assigneeRole || !(LIVE.has(task.status) || task.activeRun))) return false;
   if (v.column === BOARD_COLUMNS.working) return true;
   if (v.column === BOARD_COLUMNS.ready) {
     if (!task || !LIVE.has(task.status)) return false;

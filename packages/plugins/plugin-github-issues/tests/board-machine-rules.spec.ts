@@ -196,6 +196,24 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     expect(checkInvariants(state, after, c)).toEqual([]);
   });
 
+  it("R08 (#348, 29/12 20:35): card de pessoa em Working sem agente não ocupa vaga; repõe até 5 execuções de agente", () => {
+    const human = (n: number) => item(n, { column: working, humanAssignees: ["some-person"], labels: ["enhancement"] });
+    const state = board([
+      item(1, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) }),
+      human(2), human(3), human(4),
+      ...Array.from({ length: 6 }, (_, i) => item(100 + i)),
+    ]);
+    const c = cfg({ maxWorking: 5 });
+    const decision = decideBoard(state, c);
+    // Only the agent card occupies; the three person-owned cards used to make it 4/5.
+    expect(decision.summary.occupancy).toBe(1);
+    expect(decision.summary.admitted).toBe(4);
+    for (const n of [2, 3, 4]) expect(at(decision, n).ruleIds).toEqual(["R15-human-working-stop-and-notify"]);
+    const after = applyDecision(state, decision);
+    expect(occupancy(after, c)).toBe(5);
+    expect(checkInvariants(state, after, c)).toEqual([]);
+  });
+
   it("R08: teto configurável conta a coluna Working inteira; Deploy e SysAdmin fora; estacionado em monitor não ocupa; abaixo do teto com Ready elegível, repõe", () => {
     const state = board([
       item(1, { column: working, humanAssignees: ["some-person"] }),
