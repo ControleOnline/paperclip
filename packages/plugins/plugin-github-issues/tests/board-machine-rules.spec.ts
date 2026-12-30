@@ -239,15 +239,16 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     ]);
     const c = cfg({ maxWorking: 5 });
     const decision = decideBoard(state, c);
-    expect(decision.summary.occupancy).toBe(2);
-    expect(decision.summary.admitted).toBe(4);
+    // Card 1 é de pessoa sem agente (R15): fora do teto, que conta execuções de agente.
+    expect(decision.summary.occupancy).toBe(1);
+    expect(decision.summary.admitted).toBe(5);
     expect(at(decision, 200).name).toBe("admit");
-    expect([100, 101, 102].map((n) => at(decision, n).name)).toEqual(["admit", "admit", "admit"]);
-    expect(at(decision, 103).name).toBe("none");
+    expect([100, 101, 102, 103].map((n) => at(decision, n).name)).toEqual(["admit", "admit", "admit", "admit"]);
+    expect(at(decision, 104).name).toBe("none");
     const after = applyDecision(state, decision);
     expect(occupancy(after, c)).toBe(5);
     expect(checkInvariants(state, after, c)).toEqual([]);
-    expect(decideBoard(state, cfg({ maxWorking: 2 })).summary.admitted).toBe(1);
+    expect(decideBoard(state, cfg({ maxWorking: 2 })).summary.admitted).toBe(2);
   });
 
   it("R09: prioridade SysAdmin > CTO > DevOps; governança Ready antes de tudo exceto servidor fora/crítico; blocos por módulo; Backlog promovido por grupo só quando Ready limpar", () => {
@@ -425,7 +426,8 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     const after = applyDecision(state, decideBoard(state, c));
     expect(find(after, 1).task?.status).toBe("backlog");
     expect(at(decideBoard(after, c), 1).name).toBe("none");
-    expect(occupancy(after, c)).toBe(1);
+    // Parada a execução, o card fica com a pessoa e não segura vaga de agente.
+    expect(occupancy(after, c)).toBe(0);
   });
 
   it("R16: agente só com GitHub App da organização; login pessoal em servidor é desvio detectável", () => {

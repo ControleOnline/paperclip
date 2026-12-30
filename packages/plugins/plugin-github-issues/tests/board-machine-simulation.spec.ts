@@ -101,7 +101,8 @@ describe("board-machine: simulação do board inteiro (paperclip#348)", () => {
     expect(open.filter((i) => i.column === ready).every((i) => (i.humanAssignees?.length ?? 0) > 0)).toBe(true);
     // Working drained except the cards people work by hand.
     expect(open.filter((i) => i.column === working).every((i) => (i.humanAssignees?.length ?? 0) > 0)).toBe(true);
-    expect(occupancy(result.final, config)).toBe(2);
+    // Cards de pessoa não seguram vaga de agente (paperclip#348 29/12).
+    expect(occupancy(result.final, config)).toBe(0);
     // Hourly publication drained In Review, Deploy published.
     expect(open.filter((i) => i.column === inReview || i.column === deploy || i.column === deployHlg)).toEqual([]);
     expect(result.dwell.length).toBeGreaterThan(100);
