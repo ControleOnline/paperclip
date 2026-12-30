@@ -214,6 +214,18 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     expect(checkInvariants(state, after, c)).toEqual([]);
   });
 
+  it("R03 (#697, 29/12): issue reaberta em Done com label de estágio e sem produção volta a Ready para a admissão", () => {
+    const state = board([
+      item(1, { column: BOARD_COLUMNS.done, labels: ["agent:qa", "enhancement"], task: task({ status: "done", assigneeRole: "devops" }) }),
+      item(2, { column: BOARD_COLUMNS.done, labels: ["agent:qa", "agent:devops:production"] }),
+      item(3, { column: BOARD_COLUMNS.done, labels: ["enhancement"] }),
+    ]);
+    const decision = decideBoard(state, cfg({ maxWorking: 5 }));
+    expect(at(decision, 1).name).toBe("reopenedToReady");
+    expect(at(decision, 2).name).not.toBe("reopenedToReady");
+    expect(at(decision, 3).name).not.toBe("reopenedToReady");
+  });
+
   it("R08: teto configurável conta a coluna Working inteira; Deploy e SysAdmin fora; estacionado em monitor não ocupa; abaixo do teto com Ready elegível, repõe", () => {
     const state = board([
       item(1, { column: working, humanAssignees: ["some-person"] }),

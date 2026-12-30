@@ -726,6 +726,13 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
         ...(task.assigneeRole === v.owner.role ? labelActions(v, task.assigneeRole, "R03-plugin-assigns-working-is-not-a-queue") : []),
       ]);
     }
+    // agents-brain-community#697 (29/12): an issue reopened in Done with a
+    // pipeline stage label and no production is pending work. Left in Done it
+    // never reaches admission (four ungated cards reopened for QA sat there).
+    const pendingStage = stageRoles(item.labels.map(normalizeName)).some((r) => r !== "devops");
+    if (pendingStage && !(task && (LIVE.has(task.status) || task.activeRun))) {
+      return transition(v, "reopenedToReady", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.ready, ruleId: "R03-plugin-assigns-working-is-not-a-queue" }]);
+    }
     return none(v, "Done", null);
   }
 
