@@ -5,7 +5,7 @@ import { agents, applyPendingMigrations, closeRegisteredClients, companies, crea
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
   applyModelFallbackAfterFailure, hasNextModelOption, isBrokenOptionFailure, modelSwitchedSince, restoreDueModelFallbacks,
-  restorePrimaryModelIfDue,
+  restorePrimaryModelIfDue, runPredatesAdapterChange,
   shouldSwitchModelAfterFailure,
 } from "../services/model-fallback.js";
 
@@ -82,6 +82,21 @@ const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPos
   }
   const quota = { errorCode: "provider_quota", errorFamily: "provider_quota",
     errorMessage: "[API Error: You have exhausted your daily quota on this model.]" };
+
+  it("restores an agent that is running when the restore time passes (agents-brain-community#722)", async () => {
+    const { agentId, load } = await seed({ modelFallback: { restoreAfterMinutes: 30, options: [{ model: "gemini-flash-lite-latest" }] } });
+    const t0 = new Date("2026-12-05T12:00:00Z");
+    await applyModelFallbackAfterFailure(db, { agent: await load(), runId: randomUUID(), ...quota, now: t0 });
+    const reserveRunStartedAt = new Date(Date.now() - 1000);
+    await db.update(agents).set({ status: "running" }).where(eq(agents.id, agentId));
+    expect(await restoreDueModelFallbacks(db, new Date(t0.getTime() + 31 * 60_000))).toBe(1);
+    const agent = await load();
+    expect(agent.adapterConfig).toEqual({ model: "gemini-flash-latest", cwd: "/work" });
+    expect((agent.runtimeConfig as Record<string, unknown>).modelFallbackState).toBeUndefined();
+    // The reserve run still going started before the restore: its failure is not about the primary.
+    expect(await runPredatesAdapterChange(db, agentId, reserveRunStartedAt)).toBe(true);
+    expect(await runPredatesAdapterChange(db, agentId, new Date(Date.now() + 60_000))).toBe(false);
+  });
 
   it("walks the ordered options on long limits and returns to the primary model when due", async () => {
     const { load } = await seed({ modelFallback: { restoreAfterMinutes: 30, options: [

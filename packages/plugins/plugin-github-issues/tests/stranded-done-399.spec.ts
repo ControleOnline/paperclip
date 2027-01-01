@@ -88,6 +88,37 @@ describe("an open card the built-in workflow left in Done goes back (paperclip#3
     expect(await env.issues()).toHaveLength(1);
   });
 
+  // CON-1866: ui-tasks#12, ui-crm#159, ui-support#15 and app-community#2407
+  // (no Paperclip task, assigned to a person, agent:qa) sat in Done for 2 days.
+  async function personCardInDone(labels: string[], previous: string) {
+    const env = await createEnv({
+      syncMode: "bidirectional",
+      labels: [],
+      runMode: "symphony_compatible",
+      openStatuses: ["Ready", "Working"],
+      project: { number: 7, columns: COLUMNS },
+      routing: { triageAgentId: "agent-triage", deliveryAgent: "Developer", rules: [] },
+      writeBack: { postBacklink: false, projectStatus: true, allowPaperclipClosure: false, transitions: [] },
+    });
+    env.fake.projectOptions = [...COLUMNS, "Done", "Backlog", "Blocked"].map((name) => ({ id: `opt-${name}`, name }));
+    env.fake.addIssue({ number: 3, title: "Person delivery", labels, assignees: ["GitLeandroHub"] });
+    env.fake.setColumn(3, "Done");
+    const node = env.fake.byNumber(REPO, 3).node_id;
+    env.fake.statusHistory.set(node, { previous, status: "Done", actor: "github-project-automation" });
+    await env.sync();
+    return { env, item: `item-${node}` };
+  }
+
+  it("returns a person's card whose stage is a gate review (CON-1866, R18)", async () => {
+    const { env, item } = await personCardInDone(["agent:qa"], "In Review");
+    expect(env.fake.columnMoves).toContainEqual({ itemId: item, optionId: "opt-In Review" });
+  });
+
+  it("leaves a person's card whose stage is not a gate review (R04)", async () => {
+    const { env, item } = await personCardInDone(["agent:developer"], "Working");
+    expect(env.fake.columnMoves.filter((m) => m.itemId === item)).toEqual([]);
+  });
+
   it("leaves a card whose origin is unknown", async () => {
     const { env, item } = await strandedDone({ previous: null, actor: "github-project-automation" });
     expect(env.fake.columnMoves.filter((m) => m.itemId === item)).toEqual([]);

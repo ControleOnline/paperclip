@@ -1,7 +1,7 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import {
   applyModelFallbackAfterFailure, hasNextModelOption, isBrokenOptionFailure, readModelFallbackPolicy, readModelFallbackState,
-  restorePrimaryModelIfDue, SHORT_LIMIT_MAX_MS,
+  restorePrimaryModelIfDue, runPredatesAdapterChange, SHORT_LIMIT_MAX_MS,
 } from "../model-fallback.js";
 import { classifyProviderLimitFailure, type ProviderLimitFailure } from "../provider-limit-failure.js";
 import { logAgentQuotaExhausted } from "../agent-quota-exhausted.js";
@@ -1164,7 +1164,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     try {
       const current = await getAgent(finalizedRun.agentId);
       if (!current) return;
-      if (outcome === "failed") {
+      // agents-brain-community#722: a run that started before the agent's
+      // adapter/model changed (a reserve run still going when the primary was
+      // restored) must not move the agent back to its fallback.
+      const staleOption = outcome === "failed"
+        && await runPredatesAdapterChange(db, current.id, finalizedRun.startedAt ?? finalizedRun.createdAt);
+      if (outcome === "failed" && !staleOption) {
         // #106: record the quota stop with the adapter that hit it, before any
         // model fallback changes the agent's adapter.
         if (providerLimit) {
@@ -1197,6 +1202,19 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           await wakeAfterProviderLimit(finalizedRun, current, issueId, providerLimit);
           return;
         }
+      }
+      if (staleOption && issueId) {
+        // The task retries on the agent's current configuration.
+        await enqueueWakeup(current.id, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: "model_fallback_retry",
+          payload: { issueId, previousRunId: finalizedRun.id, model: "current" },
+          idempotencyKey: `model_fallback:${finalizedRun.id}`,
+          requestedByActorType: "system",
+          contextSnapshot: { issueId, taskKey: issueId, wakeReason: "model_fallback_retry", forceFreshSession: true },
+        });
+        return;
       }
       await restorePrimaryModelIfDue(db, current);
     } catch (err) {
