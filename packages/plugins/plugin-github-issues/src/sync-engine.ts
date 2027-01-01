@@ -31,7 +31,7 @@ import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, shadowReport } from "./board-shadow.js";
 import { addEdge, inheritedRanks, parseDependencyRefs, refKey, type BlockingEdges, type IssueRef } from "./dependency-priority.js";
-import { BOARD_COLUMNS, decideBoard, gatesComplete, isDocumentationRole, machineColumnFor, occupancy, parkedOnMonitor, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
+import { BOARD_COLUMNS, decideBoard, gateReviewOfPerson, gatesComplete, isDocumentationRole, machineColumnFor, occupancy, parkedOnMonitor, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -1119,7 +1119,10 @@ export class SyncEngine {
     for (const item of board.state.items) {
       if (item.state !== "open" || item.column !== BOARD_COLUMNS.done) continue;
       if (item.labels.some((l) => normalizeName(l) === PRODUCTION_LABEL)) continue;
-      if ((item.humanAssignees ?? []).length > 0 || item.task?.humanOwned) continue;
+      // CON-1866: a person on the card keeps it (R10), unless its stage is a
+      // gate review of the person's delivery (R18): ui-tasks#12, ui-crm#159,
+      // ui-support#15 and app-community#2407 sat in Done with agent:qa for 2 days.
+      if (((item.humanAssignees ?? []).length > 0 && !gateReviewOfPerson(item)) || item.task?.humanOwned) continue;
       candidates.set(normalizeName(`${item.repository}#${item.number}`), { repository: item.repository, number: item.number });
       if (candidates.size >= STRANDED_DONE_LIMIT) break;
     }

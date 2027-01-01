@@ -550,8 +550,10 @@ function eligibleForAdmission(v: ItemView, quota: Set<string>): boolean {
   if (!v.open || v.column !== BOARD_COLUMNS.ready || v.item.inProject === false) return false;
   const task = v.item.task;
   if (task && (LIVE.has(task.status) || task.humanOwned || task.activeRun)) return false;
-  // R04: a card a person owns is never captured, whatever its column.
-  if ((v.item.humanAssignees?.length ?? 0) > 0) return false;
+  // R04: a card a person owns is never captured, whatever its column. R18 /
+  // CON-1866: a gate review (qa, security, dba, design-ux) of the person's
+  // delivery is agent work; the agent reviews, it does not take the code over.
+  if ((v.item.humanAssignees?.length ?? 0) > 0 && !gateReviewOfPerson(v.item)) return false;
   if (v.parked) return false;
   const role = v.owner.role;
   if (!role || role === "devops") return false;
