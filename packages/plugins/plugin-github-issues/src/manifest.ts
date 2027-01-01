@@ -292,6 +292,16 @@ const manifest: PaperclipPluginManifestV1 = {
           uiTitleWords: { type: "array", items: { type: "string" }, title: "Title words with UI", description: "e.g. tela, layout, dashboard." },
         },
       },
+      databaseReview: {
+        type: "object",
+        title: "DBA stage for database changes",
+        description: "Each sync reads the updated pull requests of these repositories. A migration, a Doctrine mapping change or structure SQL puts agent:dba on the issue of the pull request: the DBA works after the Developer and before QA, and DevOps waits for agent:dba:accepted. Tasks without a database change skip the stage. Needs auto-add, a write-capable sync mode and an agent named DBA.",
+        "x-paperclip-section": "routing",
+        properties: {
+          enabled: { type: "boolean", default: true, title: "Detect database changes" },
+          repositories: { type: "array", items: { type: "string" }, default: ["*/api-*"], title: "Repositories", description: "owner/repo globs, e.g. */api-*." },
+        },
+      },
       watchdog: {
         type: "object",
         title: "Queue watchdog",

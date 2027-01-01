@@ -1,3 +1,4 @@
+import { parseDatabaseReview, type DatabaseReviewConfig } from "./database-review.js";
 import type { ImportBody, ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } from "./types.js";
 import { parseGovernanceSource, type GovernanceSource } from "./governance.js";
 import { parseDesignPolicy, type DesignPolicy } from "./design.js";
@@ -194,6 +195,8 @@ export interface GitHubConnectorConfig {
    * agent:design-ux:design-nao-aplicavel on admission. Optional: absent = defaults.
    */
   design?: DesignPolicy;
+  /** DBA stage for database changes (paperclip#416). Optional: absent = defaults. */
+  databaseReview?: DatabaseReviewConfig;
   /**
    * ControleOnline fork (#198): stalled-queue and status-drift alerts, with
    * the hours (N) set per instance. Optional: absent = defaults.
@@ -478,6 +481,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     },
     governance: parseGovernanceSource(input.governance, owner, warnings),
     design: parseDesignPolicy(input.design),
+    databaseReview: parseDatabaseReview(input.databaseReview),
     watchdog: parseWatchdog(input.watchdog),
     packages: parsePackages(input.packages),
     boardMachine: {

@@ -1,3 +1,4 @@
+import type { PullRequestFile } from "./database-review.js";
 import type { ErrorCategory } from "./types.js";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -45,6 +46,15 @@ export interface GitHubRawIssue {
   sub_issues_summary?: { total?: number; completed?: number } | null;
   /** paperclip#384: native issue dependencies (blocked_by/blocking counts). */
   issue_dependencies_summary?: { blocked_by?: number; total_blocked_by?: number; blocking?: number; total_blocking?: number } | null;
+}
+
+/** paperclip#416: what the database scan reads of a pull request. */
+export interface GitHubRawPullRequest {
+  title?: string;
+  body?: string | null;
+  state?: string;
+  merged_at?: string | null;
+  head?: { ref?: string };
 }
 
 export interface GitHubRawComment {
@@ -397,6 +407,21 @@ export class GitHubClient {
     const params = new URLSearchParams({ q: query, per_page: String(Math.min(100, limit)), sort: "updated", order: "desc" });
     const result = await this.request<{ items?: GitHubRawIssue[] }>("GET", `/search/issues?${params.toString()}`);
     return (result?.items ?? []).filter((issue) => Boolean(issue.pull_request));
+  }
+
+  /** paperclip#416: a pull request with its branch; null when it does not exist. */
+  async pullRequest(repository: string, number: number): Promise<GitHubRawPullRequest | null> {
+    try {
+      return await this.request<GitHubRawPullRequest>("GET", `${repoPath(repository)}/pulls/${number}`);
+    } catch (error) {
+      if (error instanceof GitHubError && (error.status === 404 || error.status === 410)) return null;
+      throw error;
+    }
+  }
+
+  /** paperclip#416: changed files of a pull request, with their patches. */
+  async pullRequestFiles(repository: string, number: number, limit = 1000): Promise<PullRequestFile[]> {
+    return this.paginate<PullRequestFile>(`${repoPath(repository)}/pulls/${number}/files?per_page=100`, limit);
   }
 
   /** #311: the sub-issues of a parent. */

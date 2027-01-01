@@ -17,6 +17,9 @@ export interface FakeIssue {
   updated_at: string;
   created_at: string;
   pull_request?: boolean;
+  /** paperclip#416: branch and changed files of a pull request. */
+  head?: string;
+  files?: Array<{ filename: string; status?: string; sha?: string; patch?: string }>;
   /** agents-brain-community#696: merge time of a pull request. */
   merged_at?: string;
   /** #311: login that opened the issue (absent = no user in the payload). */
@@ -77,7 +80,7 @@ export class FakeGitHub {
     return new Date(this.now() + this.bump).toISOString();
   }
 
-  addIssue(input: { number: number; title: string; body?: string | null; labels?: string[]; assignees?: string[]; repo?: string; state?: "open" | "closed"; pullRequest?: boolean; author?: string; createdAt?: string; mergedAt?: string }): FakeIssue {
+  addIssue(input: { number: number; title: string; body?: string | null; labels?: string[]; assignees?: string[]; repo?: string; state?: "open" | "closed"; pullRequest?: boolean; author?: string; createdAt?: string; mergedAt?: string; head?: string; files?: FakeIssue["files"] }): FakeIssue {
     const natural = 500000 + input.number;
     const id = this.issues.has(natural) ? 700000 + (this.seq += 1) : natural;
     const issue: FakeIssue = {
@@ -96,6 +99,8 @@ export class FakeGitHub {
       ...(input.pullRequest ? { pull_request: true } : {}),
       ...(input.mergedAt ? { merged_at: input.mergedAt } : {}),
       ...(input.author ? { author: input.author } : {}),
+      ...(input.head ? { head: input.head } : {}),
+      ...(input.files ? { files: input.files } : {}),
     };
     this.issues.set(id, issue);
     return issue;
@@ -220,6 +225,12 @@ export class FakeGitHub {
       this.searches.push(q);
       if (/\bis:pr\b/.test(q)) {
         // agents-brain-community#696: merged pull requests since a time.
+        const updated = /updated:>=(\S+)/.exec(q)?.[1];
+        if (updated) {
+          // paperclip#416: every pull request updated since a time.
+          const recent = [...this.issues.values()].filter((i) => i.pull_request && i.updated_at >= updated).map((i) => this.render(i));
+          return json({ total_count: recent.length, items: recent });
+        }
         const since = /merged:>=(\S+)/.exec(q)?.[1];
         const pulls = [...this.issues.values()]
           .filter((i) => i.pull_request && i.merged_at && (!since || i.merged_at >= since))
@@ -298,6 +309,14 @@ export class FakeGitHub {
         this.blockedBy.set(dependent.id, [...current, blockerId]);
         return json(this.render(dependent), 201);
       }
+    }
+
+    const pull = /^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)(\/files)?$/.exec(path);
+    if (pull && method === "GET") {
+      const issue = [...this.issues.values()].find((i) => i.repo === decodeURIComponent(pull[1] ?? "") && i.number === Number(pull[2]) && i.pull_request);
+      if (!issue) return json({ message: "Not Found" }, 404);
+      if (pull[3]) return json(issue.files ?? []);
+      return json({ title: issue.title, body: issue.body, state: issue.state, merged_at: issue.merged_at ?? null, head: { ref: issue.head ?? "feature" } });
     }
 
     const one = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)(\/comments|\/labels(?:\/([^/]+))?)?$/.exec(path);

@@ -92,6 +92,16 @@ Saving the settings applies `routing.deliveryAgent` and `routing.reviewerAgent` 
 An issue moves to the delivery agent only while it still has the agent that the default route or the triage fallback gave it. Rule-routed and hand-assigned issues keep their assignee.
 To respect one active issue per agent, the connector wakes at most one moved issue per agent, and only when that agent has no issue in progress.
 
+## DBA stage for database changes
+
+Each sync reads the pull requests updated since the last one in `databaseReview.repositories` (default `*/api-*`). A file under `migrations/`, a changed Doctrine mapping or structure SQL (`CREATE`, `ALTER`, `DROP`...) puts `agent:dba` on the issue the pull request references (`Closes #1`, `owner/repo#1`, `repo#1` or the `task-<n>` branch).
+
+- Order: Developer, DBA, QA, Security, DevOps. The DBA waits for a live `agent:developer`; QA, Security and DevOps wait for the DBA.
+- `agent:dba` or `agent:dba:rejected` keeps the delivery gates incomplete. `agent:dba:accepted` releases them. A task without these labels has no DBA gate.
+- A database file changed after the acceptance asks for the review again. The remembered version is the one seen by the first sync after the acceptance.
+- Issues in Backlog or Blocked are labelled when they leave the column. Release branches (`rc/*`) are skipped.
+- It needs `project.autoAddLabelled`, a write-capable sync mode and an agent named `DBA`. Add `DBA` to `admission.stages` (after Security) to give it a place in the queue.
+
 ## Queue watchdog
 
 After each scheduled sync the connector checks, by rule, whether the queue stalled
