@@ -35,6 +35,17 @@ describe("board-machine cut-over (paperclip#348)", () => {
     expect(machineColumnFor(state, key(4), { task: task({ status: "in_progress", activeRun: true }) }, cfg())?.column).toBe(working);
   });
 
+  it("R18 (CON-1858): o QA pega a entrega de uma pessoa parada em In Review sem gate: o hand-on leva o card a Working", () => {
+    const labels = ["enhancement", "agent:qa"];
+    const state = board([item(8, { column: inReview, labels, humanAssignees: ["leandro"], task: task({ status: "todo", assigneeRole: "qa" }) })]);
+    const verdict = machineColumnFor(state, key(8), { column: inReview, task: task({ status: "in_progress", assigneeRole: "qa", activeRun: true }) }, cfg());
+    expect(verdict?.column).toBe(working);
+    expect(verdict?.ruleIds).toContain("R18-in-review-without-gates-returns-to-stage");
+    // Homologation with complete gates and a frozen RC stays in In Review (R10).
+    const hlg = board([item(9, { column: inReview, labels: [...GATES, "rc/1.0.0-rc.1"], task: task({ status: "todo", assigneeRole: "devops" }) })]);
+    expect(machineColumnFor(hlg, key(9), { column: inReview, task: task({ status: "in_progress", assigneeRole: "devops", activeRun: true }) }, cfg())?.column).not.toBe(working);
+  });
+
   it("an unknown card is no opinion", () => {
     expect(machineColumnFor(board([item(6)]), key(999), {}, cfg())).toBeNull();
   });

@@ -698,7 +698,12 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
   if (column === BOARD_COLUMNS.inReview && inReviewWithoutGates(item, config)) {
     const stage = stageRoles(item.labels.map(normalizeName)).find((r) => r !== "devops" && r !== "sysadmin" && r !== "cto" && !isDocumentationRole(r));
     if (stage) {
-      if (task?.activeRun) return none(v, "a run is active: one execution per issue", "R02-one-execution-per-issue");
+      if (task?.activeRun) {
+        // paperclip#348 (CON-1858): the stage agent took the card (import or
+        // wake): the card leaves In Review for Working in the same hand-on.
+        if (task.assigneeRole === stage) return transition(v, "inReviewWithoutGatesToStage", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.working, ruleId: "R18-in-review-without-gates-returns-to-stage" }]);
+        return none(v, "a run is active: one execution per issue", "R02-one-execution-per-issue");
+      }
       const assigned = assignTransition(v, "inReviewWithoutGatesToStage", stage, "R18-in-review-without-gates-returns-to-stage", quota);
       if (assigned.name === "none") return assigned;
       return transition(v, assigned.name, [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.working, ruleId: "R18-in-review-without-gates-returns-to-stage" }, ...assigned.actions], assigned.ruleIds);
@@ -960,6 +965,9 @@ export function decideBoard(state: BoardState, config: BoardConfig): BoardDecisi
       if (!v.open || v.column !== BOARD_COLUMNS.inReview) continue;
       // Already in production: R12 moves it to Done (agents-brain-community#685).
       if (v.item.labels.map(normalizeName).includes(PRODUCTION_LABEL)) continue;
+      // R18 over R11 (paperclip#348, CON-1858): a card without a complete gate
+      // is not homologation; publication never carries it to DevOps.
+      if (inReviewWithoutGates(v.item, config)) continue;
       if (publication.active === "human-approval-sunday-0900" && !v.item.labels.map(normalizeName).includes(config.publication.approvalLabel)) continue;
       if (quota.has("devops")) {
         transitions[i] = none(v, "quota exhausted for devops: publication waits", "R13-quota-stops-without-fallback");
