@@ -109,9 +109,12 @@ describe("an open card the built-in workflow left in Done goes back (paperclip#3
     return { env, item: `item-${node}` };
   }
 
-  it("returns a person's card whose stage is a gate review (CON-1866, R18)", async () => {
+  // paperclip#421 (CON-1558): an ungated card never goes back to In Review; it
+  // waits in Ready for the gate review (R18), where admission assigns the stage.
+  it("returns a person's card whose stage is a gate review to Ready, not In Review (CON-1866, R18)", async () => {
     const { env, item } = await personCardInDone(["agent:qa"], "In Review");
-    expect(env.fake.columnMoves).toContainEqual({ itemId: item, optionId: "opt-In Review" });
+    expect(env.fake.columnMoves).toContainEqual({ itemId: item, optionId: "opt-Ready" });
+    expect(env.fake.columnMoves).not.toContainEqual({ itemId: item, optionId: "opt-In Review" });
   });
 
   it("leaves a person's card whose stage is not a gate review (R04)", async () => {
