@@ -50,6 +50,7 @@ export const BOARD_RULES = {
   "R14-new-issue-in-backlog-autoadd-never-resets": "Issue nova nasce em Backlog; auto-add nunca reseta coluna de item existente.",
   "R15-human-working-stop-and-notify": "Task humana em Working capturada pelo Paperclip: parar e avisar o dono.",
   "R16-org-app-only-personal-login-flagged": "Agente só com GitHub App da organização; login pessoal é desvio detectável.",
+  "R18-in-review-without-gates-returns-to-stage": "In Review é só homologação com gate completo: card aberto em In Review sem produção, sem RC congelada, com gates incompletos e label de estágio volta para Working com o agente do estágio (gate vale para todos, inclusive entrega de pessoa).",
   "R17-parked-in-review-frees-working": "Task in_review estacionada no próprio estágio (monitor futuro, sem run e sem dono humano) não segura vaga: não ocupa o teto e sai de Working para Ready; volta pela admissão quando o monitor vence.",
 } as const;
 
@@ -333,6 +334,23 @@ export function gatesComplete(labels: Iterable<string>, policy: DesignPolicy = D
   return !databaseReviewPending(list) && designReleaseGateSatisfied(list, policy) && developerDelivered(list) && set.has("agent:qa:accepted") && set.has("agent:security:accepted");
 }
 
+const GATE_REVIEW_ROLES = new Set(["qa", "security", "dba", "design-ux"]);
+
+/** R18: the card's stage is a gate review, so an agent may review a person's delivery. */
+export function gateReviewOfPerson(item: { labels: string[] }): boolean {
+  const stages = stageRoles(item.labels.map(normalizeName));
+  return stages.length > 0 && stages.every((r) => GATE_REVIEW_ROLES.has(r));
+}
+
+/** R18: an open In Review card that is not homologation (no gates, no frozen RC, no production). */
+export function inReviewWithoutGates(item: { state: string; labels: string[] }, config: BoardConfig): boolean {
+  if (item.state !== "open") return false;
+  const labels = item.labels.map(normalizeName);
+  if (labels.includes(PRODUCTION_LABEL)) return false;
+  if (labels.some((l) => RC_LABEL.test(l))) return false;
+  return !gatesComplete(labels, config.design);
+}
+
 function isHumanColumn(column: string | null, config: BoardConfig): boolean {
   if (!column) return false;
   return column === BOARD_COLUMNS.backlog || column === BOARD_COLUMNS.blocked || config.humanColumns.map(normalizeName).includes(column);
@@ -469,7 +487,9 @@ function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
   // R07: DevOps never parks on a monitor before Deploy; its monitor does not exempt it.
   const devopsBeforeDeploy = task?.assigneeRole === "devops" && !DEPLOY_COLUMNS.has(column ?? "");
   const parked = !!task && !devopsBeforeDeploy && (parkedOnMonitor(task.status, task.monitorAt, nowMs) || parkedInReview(task, nowMs));
-  const humanWorking = column === BOARD_COLUMNS.working && (item.humanAssignees?.length ?? 0) > 0;
+  // R18: a gate review (QA, Security, DBA, Design/UX) of a person's delivery is
+  // not a capture of the person's card; the person keeps the code.
+  const humanWorking = column === BOARD_COLUMNS.working && (item.humanAssignees?.length ?? 0) > 0 && !gateReviewOfPerson(item);
   let owner: OwnerDecision | null = null;
   return {
     item,
@@ -670,6 +690,21 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
     return transition(v, "productionToDone", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.done, ruleId: "R12-deploy-only-devops-production-to-done" }]);
   }
 
+  // R18 (agents-brain-community#697): In Review is homologation of a complete
+  // gate. An open card parked there without gates, RC or production, carrying a
+  // pipeline stage label, is pending work: it goes back to Working with the
+  // stage agent. A person's delivery goes through the same gates; the agent
+  // reviews, it does not take the person's code over.
+  if (column === BOARD_COLUMNS.inReview && inReviewWithoutGates(item, config)) {
+    const stage = stageRoles(item.labels.map(normalizeName)).find((r) => r !== "devops" && r !== "sysadmin" && r !== "cto" && !isDocumentationRole(r));
+    if (stage) {
+      if (task?.activeRun) return none(v, "a run is active: one execution per issue", "R02-one-execution-per-issue");
+      const assigned = assignTransition(v, "inReviewWithoutGatesToStage", stage, "R18-in-review-without-gates-returns-to-stage", quota);
+      if (assigned.name === "none") return assigned;
+      return transition(v, assigned.name, [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.working, ruleId: "R18-in-review-without-gates-returns-to-stage" }, ...assigned.actions], assigned.ruleIds);
+    }
+  }
+
   // R10/R11: In Review only waits for the publication rule (decided later).
   if (column === BOARD_COLUMNS.inReview) return none(v, "In Review waits for the publication rule", "R10-human-columns-untouchable-in-review-frozen");
 
@@ -705,7 +740,7 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
   }
   if (task?.humanOwned) return none(v, "a person holds the Paperclip task", "R15-human-working-stop-and-notify");
   // R04: no hand-on or assignment ever captures a card a person owns.
-  if ((item.humanAssignees?.length ?? 0) > 0) return none(v, "a person owns this card", "R04-handon-moves-to-working-except-devops");
+  if ((item.humanAssignees?.length ?? 0) > 0 && !gateReviewOfPerson(item)) return none(v, "a person owns this card", "R04-handon-moves-to-working-except-devops");
 
   // R12: production published -> Done, even before the issue closes. A finished,
   // idle task on an open issue labelled agent:devops:production is not homologation.
@@ -1152,7 +1187,8 @@ export function checkInvariants(before: BoardState, after: BoardState, config: B
     }
 
     // R10: In Review is never rerouted to an operational agent nor sent back.
-    if (wasColumn === BOARD_COLUMNS.inReview && item.state === "open") {
+    // R18: an ungated card parked in In Review is the one exception.
+    if (wasColumn === BOARD_COLUMNS.inReview && item.state === "open" && !inReviewWithoutGates(was, config)) {
       if (column === BOARD_COLUMNS.ready || column === BOARD_COLUMNS.working) {
         violations.push({ ruleId: "R10-human-columns-untouchable-in-review-frozen", key, message: `In Review -> ${column}` });
       }
