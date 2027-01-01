@@ -19,7 +19,7 @@ const { working, ready, backlog, blocked, inReview, deploy, deployHlg, done } = 
 
 describe("board-machine: regras do Luiz (paperclip#348)", () => {
   it("every rule of the issue has a stable ruleId", () => {
-    expect(Object.keys(BOARD_RULES)).toHaveLength(17);
+    expect(Object.keys(BOARD_RULES)).toHaveLength(18);
     for (const id of Object.keys(BOARD_RULES)) expect(id).toMatch(/^R\d{2}-[a-z0-9-]+$/);
   });
 
@@ -284,7 +284,7 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     const state = board([
       item(1, { column: backlog, labels: ["agent:developer"], task: task() }),
       item(2, { column: blocked, labels: [...GATES] }),
-      item(3, { column: inReview, labels: ["agent:developer"], task: task({ status: "done" }) }),
+      item(3, { column: inReview, labels: [...GATES, "rc/1.0.0-rc.1"], task: task({ status: "done", assigneeRole: "devops" }) }),
       item(4, { column: "homologacao manual", labels: ["agent:developer"] }),
     ], { lastPublicationAt: "2026-12-27T14:50:00.000Z" });
     const decision = decideBoard(state, c);
@@ -299,6 +299,30 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     };
     const broken = checkInvariants(state, touched, c).filter((v) => v.ruleId === "R10-human-columns-untouchable-in-review-frozen");
     expect(broken.map((v) => v.key).sort()).toEqual(["controleonline/api-platform-common#1", "controleonline/api-platform-common#3", "controleonline/api-platform-common#3"]);
+  });
+
+  it("R18: In Review sem gate completo volta para Working com o agente do estágio; homologação com gate fica", () => {
+    const c = cfg();
+    const state = board([
+      item(1, { column: inReview, labels: ["enhancement", "agent:qa"], humanAssignees: ["leandro"] }),
+      item(2, { column: inReview, labels: [...GATES, "rc/1.0.0-rc.1"], task: task({ status: "done", assigneeRole: "devops" }) }),
+      item(3, { column: inReview, labels: ["enhancement"] }),
+      item(4, { column: inReview, labels: ["agent:security", "agent:qa:accepted"], task: task({ status: "in_progress", assigneeRole: "security", activeRun: true }) }),
+    ], { lastPublicationAt: "2026-12-27T14:50:00.000Z" });
+    const decision = decideBoard(state, c);
+    const t1 = at(decision, 1);
+    expect(action(t1, "moveColumn")).toMatchObject({ from: inReview, to: working, ruleId: "R18-in-review-without-gates-returns-to-stage" });
+    expect(action(t1, "assign")).toMatchObject({ role: "qa", createTask: true });
+    expect(kinds(t1)).toContain("wake");
+    expect(at(decision, 2).name).toBe("none");
+    expect(at(decision, 3).name).toBe("none");
+    expect(at(decision, 4).name).toBe("none");
+    const after = applyDecision(state, decision);
+    expect(find(after, 1).column).toBe(working);
+    expect(checkInvariants(state, after, c).filter((v) => v.ruleId === "R10-human-columns-untouchable-in-review-frozen")).toEqual([]);
+    // Next round: the QA review of the person's card is not released back to the person (R15).
+    const next = decideBoard(after, c);
+    expect(kinds(at(next, 1))).not.toContain("handOff");
   });
 
   it("R11: publicação lê a regra vigente da configuração: horária sem aprovação até esvaziar, depois aprovação humana + domingo 09:00, com expiração explícita", () => {

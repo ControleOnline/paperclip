@@ -334,6 +334,14 @@ export function gatesComplete(labels: Iterable<string>, policy: DesignPolicy = D
   return !databaseReviewPending(list) && designReleaseGateSatisfied(list, policy) && developerDelivered(list) && set.has("agent:qa:accepted") && set.has("agent:security:accepted");
 }
 
+const GATE_REVIEW_ROLES = new Set(["qa", "security", "dba", "design-ux"]);
+
+/** R18: the card's stage is a gate review, so an agent may review a person's delivery. */
+export function gateReviewOfPerson(item: { labels: string[] }): boolean {
+  const stages = stageRoles(item.labels.map(normalizeName));
+  return stages.length > 0 && stages.every((r) => GATE_REVIEW_ROLES.has(r));
+}
+
 /** R18: an open In Review card that is not homologation (no gates, no frozen RC, no production). */
 export function inReviewWithoutGates(item: { state: string; labels: string[] }, config: BoardConfig): boolean {
   if (item.state !== "open") return false;
@@ -479,7 +487,9 @@ function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
   // R07: DevOps never parks on a monitor before Deploy; its monitor does not exempt it.
   const devopsBeforeDeploy = task?.assigneeRole === "devops" && !DEPLOY_COLUMNS.has(column ?? "");
   const parked = !!task && !devopsBeforeDeploy && (parkedOnMonitor(task.status, task.monitorAt, nowMs) || parkedInReview(task, nowMs));
-  const humanWorking = column === BOARD_COLUMNS.working && (item.humanAssignees?.length ?? 0) > 0;
+  // R18: a gate review (QA, Security, DBA, Design/UX) of a person's delivery is
+  // not a capture of the person's card; the person keeps the code.
+  const humanWorking = column === BOARD_COLUMNS.working && (item.humanAssignees?.length ?? 0) > 0 && !gateReviewOfPerson(item);
   let owner: OwnerDecision | null = null;
   return {
     item,
@@ -730,7 +740,7 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
   }
   if (task?.humanOwned) return none(v, "a person holds the Paperclip task", "R15-human-working-stop-and-notify");
   // R04: no hand-on or assignment ever captures a card a person owns.
-  if ((item.humanAssignees?.length ?? 0) > 0) return none(v, "a person owns this card", "R04-handon-moves-to-working-except-devops");
+  if ((item.humanAssignees?.length ?? 0) > 0 && !gateReviewOfPerson(item)) return none(v, "a person owns this card", "R04-handon-moves-to-working-except-devops");
 
   // R12: production published -> Done, even before the issue closes. A finished,
   // idle task on an open issue labelled agent:devops:production is not homologation.
