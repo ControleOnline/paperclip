@@ -88,7 +88,8 @@ describe("board-machine: desvios históricos (paperclip#348)", () => {
     const state = board([
       running(1),
       item(2, { labels: ["agent:developer"] }),
-      item(3, { column: inReview, labels: ["agent:developer"] }),
+      // Homologação legítima (gate completo + RC congelada): R18 não a devolve.
+      item(3, { column: inReview, labels: [...GATES, "rc/1.0.0-rc.1"] }),
       item(4, { column: blocked, labels: ["agent:developer"] }),
     ], { lastPublicationAt: "2026-12-27T14:45:00.000Z" });
     const decision = decideBoard(state, c);
