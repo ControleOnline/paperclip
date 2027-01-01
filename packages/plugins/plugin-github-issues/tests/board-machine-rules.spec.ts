@@ -316,13 +316,31 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     expect(kinds(t1)).toContain("wake");
     expect(at(decision, 2).name).toBe("none");
     expect(at(decision, 3).name).toBe("none");
-    expect(at(decision, 4).name).toBe("none");
+    // The stage agent already runs on it (import, wake): hand-on to Working, no second task.
+    expect(at(decision, 4).name).toBe("inReviewWithoutGatesToStage");
+    expect(action(at(decision, 4), "moveColumn")).toMatchObject({ from: inReview, to: working });
+    expect(kinds(at(decision, 4))).not.toContain("assign");
     const after = applyDecision(state, decision);
     expect(find(after, 1).column).toBe(working);
     expect(checkInvariants(state, after, c).filter((v) => v.ruleId === "R10-human-columns-untouchable-in-review-frozen")).toEqual([]);
     // Next round: the QA review of the person's card is not released back to the person (R15).
     const next = decideBoard(after, c);
     expect(kinds(at(next, 1))).not.toContain("handOff");
+  });
+
+  it("R18 sobre R11 (CON-1858): publicação devida não leva card sem gate ao DevOps; outro agente rodando não move", () => {
+    const review = item(1, { column: inReview, labels: [...GATES, "rc/1.0.0-rc.1"], task: task({ status: "done", assigneeRole: "devops" }) });
+    const stray = item(2, { column: inReview, labels: ["enhancement", "agent:qa"], humanAssignees: ["leandro"] });
+    const bare = item(3, { column: inReview, labels: ["enhancement"] });
+    const other = item(4, { column: inReview, labels: ["agent:qa"], task: task({ status: "in_progress", assigneeRole: "developer", activeRun: true }) });
+    const due = decideBoard(board([review, stray, bare, other, item(9)], { lastPublicationAt: "2026-12-27T13:59:00.000Z" }), cfg());
+    expect(due.summary.publication.due).toBe(true);
+    expect(due.summary.published).toBe(1);
+    expect(at(due, 1).name).toBe("publish");
+    expect(at(due, 2).name).toBe("inReviewWithoutGatesToStage");
+    expect(kinds(at(due, 2))).not.toContain("publish");
+    expect(at(due, 3).name).toBe("none");
+    expect(at(due, 4).name).toBe("none");
   });
 
   it("R11: publicação lê a regra vigente da configuração: horária sem aprovação até esvaziar, depois aprovação humana + domingo 09:00, com expiração explícita", () => {
