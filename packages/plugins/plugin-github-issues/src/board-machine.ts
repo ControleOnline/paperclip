@@ -700,15 +700,17 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
   if (column === BOARD_COLUMNS.inReview && inReviewWithoutGates(item, config)) {
     const stage = stageRoles(item.labels.map(normalizeName)).find((r) => r !== "devops" && r !== "sysadmin" && r !== "cto" && !isDocumentationRole(r));
     if (stage) {
-      if (task?.activeRun) {
-        // paperclip#348 (CON-1858): the stage agent took the card (import or
-        // wake): the card leaves In Review for Working in the same hand-on.
-        if (task.assigneeRole === stage) return transition(v, "inReviewWithoutGatesToStage", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.working, ruleId: "R18-in-review-without-gates-returns-to-stage" }]);
-        return none(v, "a run is active: one execution per issue", "R02-one-execution-per-issue");
+      // paperclip#348 (CON-1558, 01/01): idle, the card goes back to Ready, not
+      // straight to Working. With Working at the ceiling the hand-on was held
+      // (R08) and seven ungated cards sat in In Review for hours; from Ready the
+      // admission pass assigns the stage agent when a slot frees (R03/R08).
+      if (!task?.activeRun) {
+        return transition(v, "inReviewWithoutGatesToReady", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.ready, ruleId: "R18-in-review-without-gates-returns-to-stage" }]);
       }
-      const assigned = assignTransition(v, "inReviewWithoutGatesToStage", stage, "R18-in-review-without-gates-returns-to-stage", quota);
-      if (assigned.name === "none") return assigned;
-      return transition(v, assigned.name, [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.working, ruleId: "R18-in-review-without-gates-returns-to-stage" }, ...assigned.actions], assigned.ruleIds);
+      // paperclip#348 (CON-1858): the stage agent took the card (import or
+      // wake): the card leaves In Review for Working in the same hand-on.
+      if (task.assigneeRole === stage) return transition(v, "inReviewWithoutGatesToStage", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.working, ruleId: "R18-in-review-without-gates-returns-to-stage" }]);
+      return none(v, "a run is active: one execution per issue", "R02-one-execution-per-issue");
     }
   }
 
@@ -766,7 +768,11 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
   // A frozen RC with every gate accepted and nothing running is homologation
   // too (release hold, agents-brain-community#538), not new work for DevOps.
   const frozenRc = item.labels.some((l) => RC_LABEL.test(normalizeName(l))) && !labels.has(PRODUCTION_LABEL);
-  const homologation = frozenRc && !task?.activeRun && (task?.status === "done" || (gatesComplete(item.labels, config.design) && !LIVE.has(task?.status ?? "")));
+  // paperclip#421: a task nobody holds (todo, no assignee) never keeps a
+  // homologated card in Working: ui-ppc#207 sat there with rc/1.0.150-rc.1 and
+  // every gate accepted while CON-1877 waited unassigned.
+  const unheld = !task || !LIVE.has(task.status) || !task.assigneeRole;
+  const homologation = frozenRc && !task?.activeRun && (task?.status === "done" || (gatesComplete(item.labels, config.design) && unheld));
   if (homologation && (column === BOARD_COLUMNS.working || column === BOARD_COLUMNS.ready || column === BOARD_COLUMNS.done)) {
     return transition(v, "rcToInReview", [{ kind: "handOff", from: column, to: BOARD_COLUMNS.inReview, toRole: null, ruleId: "R07-gates-complete-wake-devops-handoff-in-review" }]);
   }

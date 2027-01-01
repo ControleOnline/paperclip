@@ -31,7 +31,7 @@ import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, shadowReport } from "./board-shadow.js";
 import { addEdge, inheritedRanks, parseDependencyRefs, refKey, type BlockingEdges, type IssueRef } from "./dependency-priority.js";
-import { BOARD_COLUMNS, decideBoard, gateReviewOfPerson, gatesComplete, isDocumentationRole, machineColumnFor, occupancy, parkedOnMonitor, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
+import { BOARD_COLUMNS, decideBoard, gateReviewOfPerson, gatesComplete, inReviewWithoutGates, isDocumentationRole, machineColumnFor, occupancy, parkedOnMonitor, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -122,6 +122,8 @@ const BOARD_FRESH_MS = 45 * 60_000;
 const BLOCKED_RELEASE_LIMIT = 10;
 /** paperclip#399: open cards in Done (no production) restored per pass. */
 const STRANDED_DONE_LIMIT = 20;
+/** Machine transitions the sweep applies from the fresh board read (paperclip#348). */
+const SWEPT_TRANSITIONS = new Set(["parkedToReady", "productionToDone", "inReviewWithoutGatesToReady", "rcToInReview"]);
 /**
  * paperclip#348: task statuses whose column the machine decides. Blocked
  * (external wait, agents-brain-community#591) stays config-driven. in_review
@@ -1011,15 +1013,21 @@ export class SyncEngine {
     const board = this.freshBoard();
     if (!board || !outboundAllowed(this.deps.config) || !this.deps.config.writeBack.projectStatus) return;
     let wanted: Map<string, string>;
+    const refs = new Map<string, { repository: string; number: number }>();
     try {
       wanted = new Map();
       for (const t of decideBoard(board.state, board.config).transitions) {
         // agents-brain-community#673: productionToDone (R12) was only logged in
         // enforce mode (api-platform-integration#586 sat in Ready with
         // agent:devops:production): the sweep applies it like parkedToReady.
-        if (t.name !== "parkedToReady" && t.name !== "productionToDone") continue;
-        const move = t.actions.find((a) => a.kind === "moveColumn");
-        if (move?.kind === "moveColumn") wanted.set(t.key, move.to);
+        // paperclip#348 (CON-1558): inReviewWithoutGatesToReady (R18, an ungated
+        // card idle in In Review) and rcToInReview (paperclip#421, a homologated
+        // card nobody holds) were decided but never applied.
+        if (!SWEPT_TRANSITIONS.has(t.name)) continue;
+        const move = t.actions.find((a) => a.kind === "moveColumn" || a.kind === "handOff");
+        if (move?.kind === "moveColumn" && move.to) wanted.set(t.key, move.to);
+        else if (move?.kind === "handOff" && move.to) wanted.set(t.key, move.to);
+        refs.set(t.key, { repository: t.repository, number: t.number });
       }
     } catch (error) {
       this.deps.ctx.logger.warn("[plugin] board-machine parked sweep failed", { companyId: this.deps.companyId, error: errorOf(error).message });
@@ -1043,6 +1051,35 @@ export class SyncEngine {
         });
       }
     }
+    // A card with no link (never imported: a person's delivery reviewed by the
+    // gates, R18) moves on the project directly.
+    for (const [key, column] of wanted) {
+      const ref = refs.get(key);
+      if (!ref) continue;
+      await this.safeOutbound(async () => {
+        const moved = await this.moveUnlinkedCard(ref, column);
+        if (moved) this.deps.ctx.logger.info("[plugin] board-machine moved unlinked card", { companyId: this.deps.companyId, externalKey: key, column: moved });
+      });
+    }
+  }
+
+  /** Moves the project card of an issue with no task link; returns the column set, or null. */
+  private async moveUnlinkedCard(ref: { repository: string; number: number }, target: string): Promise<string | null> {
+    const project = this.deps.config.project;
+    if (!project) return null;
+    const raw = await this.deps.client.getIssue(ref.repository, ref.number);
+    if (!raw?.node_id || raw.state !== "open") return null;
+    this.projectMetaCache ??= await this.deps.client.projectMeta(project);
+    const option = this.projectMetaCache.options.find((o) => normalizeName(o.name) === normalizeName(target));
+    this.projectCache.delete(raw.node_id);
+    await this.loadProjectStates([{ raw, repository: repositoryOf(raw, ref.repository) }]);
+    const itemId = this.projectCache.get(raw.node_id)?.itemId ?? null;
+    if (!option || !itemId) return null;
+    await this.deps.client.setProjectColumn(this.projectMetaCache, itemId, option.id);
+    const key = normalizeName(`${ref.repository}#${ref.number}`);
+    this.passMoves.set(key, normalizeName(option.name));
+    if (this.board) this.board.state = withColumn(this.board.state, `${ref.repository}#${ref.number}`, normalizeName(option.name));
+    return option.name;
   }
 
   /**
@@ -1147,7 +1184,12 @@ export class SyncEngine {
         if (normalizeName(history.login ?? "") !== "github-project-automation") return;
         const previous = normalizeName(history.previous ?? "");
         if (!previous || previous === BOARD_COLUMNS.done) return;
-        const target = previous === BOARD_COLUMNS.working ? BOARD_COLUMNS.ready : history.previous!;
+        // paperclip#348 (CON-1558): an ungated card never goes back to In Review
+        // (app-community#2407, ui-crm#159, ui-support#15 and ui-tasks#12 were
+        // restored there on 01/01): it waits in Ready for the gate review (R18).
+        const item = board.state.items.find((i) => normalizeName(`${i.repository}#${i.number}`) === key);
+        const ungatedReview = previous === BOARD_COLUMNS.inReview && item !== undefined && inReviewWithoutGates(item, board.config);
+        const target = previous === BOARD_COLUMNS.working || ungatedReview ? BOARD_COLUMNS.ready : history.previous!;
         const link = linked.get(key) ?? null;
         let moved: string | null = null;
         if (link) {
