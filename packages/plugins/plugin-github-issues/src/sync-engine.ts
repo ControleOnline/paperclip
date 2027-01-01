@@ -489,7 +489,7 @@ export class SyncEngine {
    * database puts agent:dba on its issue, so the DBA reviews it before QA. Each
    * poll reads the pull requests updated since the last one in the configured
    * repositories (default: every api-* of the owner). Nothing happens in a
-   * company without a DBA agent. Backlog and Blocked are not touched (R10): the
+   * company without an available DBA agent. Backlog and Blocked are not touched (R10): the
    * pull request stays pending and is read again. In Review, Deploy and Done are
    * past this stage; the RC gate of the governance repository covers them.
    */
@@ -497,7 +497,14 @@ export class SyncEngine {
     const project = this.deps.config.project;
     const review = this.deps.config.databaseReview ?? DATABASE_REVIEW_DEFAULTS;
     if (!review.enabled || !project?.autoAddLabelled || !outboundAllowed(this.deps.config)) return 0;
-    if (!findAgentForLabelName(await this.agentList(), "dba")) return 0;
+    const agents = await this.agentList();
+    const dba = findAgentForLabelName(agents, "dba");
+    if (!dba) return 0;
+    if (isAgentUnavailable(agents, dba.id)) {
+      // The label would route to nobody. The scan resumes from the last check.
+      this.health.warnings.push(`database change scan skipped: agent ${dba.name} is in status ${dba.status}`);
+      return 0;
+    }
     const key = { scopeKind: "company" as const, scopeId: this.deps.companyId, namespace: "github-issues", stateKey: `database-review:v1:${this.deps.config.host}` };
     const nowMs = this.deps.now().getTime();
     const stored = (await this.deps.ctx.state.get(key) ?? {}) as { checkedAt?: string; pending?: string[]; records?: Record<string, DatabaseReviewRecord> };

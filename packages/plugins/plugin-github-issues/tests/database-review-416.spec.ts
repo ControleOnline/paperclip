@@ -143,7 +143,7 @@ describe("sync labels database changes", () => {
     expect(env.fake.byNumber("acme/app", 1).labels).toContain("agent:dba");
   });
 
-  it("does nothing without a database change, for a release branch, in another repository or without a DBA agent", async () => {
+  it("does nothing without a database change, for a release branch, in another repository or without an available DBA agent", async () => {
     const plain = await createEnv(config, DBA);
     plain.fake.addIssue({ number: 1, title: "No table", labels: ["agent:qa"] });
     plain.fake.addIssue({ number: 2, title: "feat (#1)", pullRequest: true, files: [{ filename: "src/Service/A.php", patch: "+a" }] });
@@ -151,7 +151,7 @@ describe("sync labels database changes", () => {
     await plain.sync();
     expect(plain.fake.byNumber("acme/app", 1).labels).toEqual(["agent:qa"]);
 
-    for (const [override, agents] of [[{ databaseReview: { repositories: ["*/api-*"] } }, DBA], [{}, []]] as const) {
+    for (const [override, agents] of [[{ databaseReview: { repositories: ["*/api-*"] } }, DBA], [{}, []], [{}, [{ ...DBA[0]!, status: "pending_approval" }]]] as const) {
       const env = await createEnv({ ...config, ...override }, [...agents]);
       env.fake.addIssue({ number: 1, title: "Table", labels: ["agent:qa"] });
       env.fake.addIssue({ number: 2, title: "feat (#1)", pullRequest: true, files: files("a") });
