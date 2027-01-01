@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import { promoteBacklog, type PromotionHost } from "./backlog-promotion.js";
-import { completeAdmittedPackages } from "./package-completion.js";
+import { completeAdmittedPackages, deliveredParentComplete } from "./package-completion.js";
 import { connectorInstanceId, inboundAllowed, normalizeName, outboundAllowed, type GitHubConnectorConfig, type ProjectConfig } from "./config.js";
 import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemState, type ProjectMeta } from "./github-client.js";
 import { humanOwner, linkedHumanOwner, recordSeenHumans, releaseToHuman, resumeFromHuman, type OwnershipPort } from "./human-ownership.js";
@@ -864,6 +864,7 @@ export class SyncEngine {
     this.health.pollCursor = startedAt.toISOString();
     this.health.lastPollAt = this.nowIso();
     stats.reconciled = await this.reconcile(passed);
+    await this.closeDeliveredParents(entries);
     await this.wakeCompletedParents(entries);
     await this.promoteBacklog();
     await this.runBoardShadow(entries, shadowBefore);
@@ -1317,6 +1318,34 @@ export class SyncEngine {
     const host = this.promotionHost();
     const completed = await completeAdmittedPackages(host);
     return [...completed, ...(await promoteBacklog(host))];
+  }
+
+  /**
+   * agents-brain-community#723: an open parent already in production
+   * (agent:devops:production) whose last sub-issue closed is closed as
+   * completed, with a comment. The settle path (#571) then closes its task.
+   * A parent with an open child, or with an unchecked checklist item in its
+   * body, stays open (rule in package-completion.ts). Every project poll lists
+   * all open issues, so the parent is seen on the pass after the child closes.
+   */
+  private async closeDeliveredParents(entries: RawEntry[]): Promise<void> {
+    if (!outboundAllowed(this.deps.config)) return;
+    for (const entry of entries) {
+      if (!deliveredParentComplete(entry.raw)) continue;
+      const key = `${entry.repository}#${entry.raw.number}`;
+      const total = entry.raw.sub_issues_summary?.total ?? 0;
+      try {
+        await this.deps.client.closeIssue(entry.repository, entry.raw.number);
+        entry.raw.state = "closed";
+        entry.raw.state_reason = "completed";
+      } catch (error) {
+        this.health.warnings.push(`delivered parent ${key}: ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
+      this.deps.ctx.logger.info("[plugin] delivered parent closed", { companyId: this.deps.companyId, externalKey: key, subIssues: total });
+      await this.safeOutbound(() => this.deps.client.addComment(entry.repository, entry.raw.number,
+        `Fechada como concluída em ${this.nowIso()} (UTC) pela regra automática do plugin: a entrega desta issue já está em produção (\`${PRODUCTION_LABEL}\`) e todas as ${total} sub-issues estão fechadas. Reabrir a issue a devolve ao fluxo.`));
+    }
   }
 
   /**
