@@ -307,14 +307,20 @@ export async function primaryAllowanceRestored(db: Db, agent: Agent, state: Mode
 /**
  * ControleOnline fork (#247): restore every agent whose restore time passed,
  * also when it has no run finishing (idle, or stopped in error after the
- * fallback model failed). Agents with a run in progress are left for that
- * run's completion. Returns how many agents were restored.
+ * fallback model failed). Returns how many agents were restored.
+ *
+ * agents-brain-community#722: an agent with a run in progress is restored
+ * too. On 01/01 the SysAdmin ran back-to-back runs on the OpenCode reserve,
+ * each silent for an hour, so it was never idle when the Claude allowance
+ * came back at 11:00Z and stayed on the reserve until a gap at 11:30Z, with
+ * the exclusive admission frozen meanwhile. The new configuration applies to
+ * the next run; the failure of a run that started on the old option does not
+ * switch the agent again (see `runPredatesAdapterChange`).
  */
 export async function restoreDueModelFallbacks(db: Db, now = new Date()): Promise<number> {
   // #313: every agent on a fallback is checked, not only those whose restore
   // time passed, so a proven early return of the allowance restores it too.
-  const due = await db.select().from(agents).where(sql`${agents.status} <> 'running'
-    and ${agents.runtimeConfig} -> 'modelFallbackState' ->> 'restoreAt' is not null`);
+  const due = await db.select().from(agents).where(sql`${agents.runtimeConfig} -> 'modelFallbackState' ->> 'restoreAt' is not null`);
   let restored = 0;
   for (const agent of due) {
     try {
@@ -361,4 +367,20 @@ export const SHORT_LIMIT_MAX_MS = 5 * 60_000;
 export function modelSwitchedSince(agent: Pick<Agent, "runtimeConfig">, at: Date): boolean {
   const state = readModelFallbackState(agent);
   return Boolean(state && Date.parse(state.switchedAt) >= at.getTime());
+}
+
+/**
+ * agents-brain-community#722: whether the agent's adapter or model changed
+ * after the run started, so the run did not execute on the agent's current
+ * configuration (e.g. a reserve run still going when the primary came back).
+ * Its failure says nothing about the current option.
+ */
+export async function runPredatesAdapterChange(db: Db, agentId: string, startedAt: Date | null | undefined): Promise<boolean> {
+  if (!startedAt) return false;
+  const [changed] = await db.select({ id: agentConfigRevisions.id }).from(agentConfigRevisions).where(and(
+    eq(agentConfigRevisions.agentId, agentId),
+    gt(agentConfigRevisions.createdAt, startedAt),
+    sql`jsonb_exists_any(${agentConfigRevisions.changedKeys}, array['adapterType', 'adapterConfig'])`,
+  )).limit(1);
+  return Boolean(changed);
 }
