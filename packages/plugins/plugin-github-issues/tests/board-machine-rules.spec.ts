@@ -301,7 +301,7 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     expect(broken.map((v) => v.key).sort()).toEqual(["controleonline/api-platform-common#1", "controleonline/api-platform-common#3", "controleonline/api-platform-common#3"]);
   });
 
-  it("R18: In Review sem gate completo volta para Working com o agente do estágio; homologação com gate fica", () => {
+  it("R18: In Review sem gate completo e sem run volta para Ready (a admissão entrega ao estágio); homologação com gate fica", () => {
     const c = cfg();
     const state = board([
       item(1, { column: inReview, labels: ["enhancement", "agent:qa"], humanAssignees: ["leandro"] }),
@@ -311,9 +311,11 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     ], { lastPublicationAt: "2026-12-27T14:50:00.000Z" });
     const decision = decideBoard(state, c);
     const t1 = at(decision, 1);
-    expect(action(t1, "moveColumn")).toMatchObject({ from: inReview, to: working, ruleId: "R18-in-review-without-gates-returns-to-stage" });
-    expect(action(t1, "assign")).toMatchObject({ role: "qa", createTask: true });
-    expect(kinds(t1)).toContain("wake");
+    // paperclip#348 (CON-1558): with Working at the ceiling the direct hand-on
+    // was held and the card stayed in In Review; it waits in Ready instead.
+    expect(t1.name).toBe("inReviewWithoutGatesToReady");
+    expect(action(t1, "moveColumn")).toMatchObject({ from: inReview, to: ready, ruleId: "R18-in-review-without-gates-returns-to-stage" });
+    expect(kinds(t1)).not.toContain("assign");
     expect(at(decision, 2).name).toBe("none");
     expect(at(decision, 3).name).toBe("none");
     // The stage agent already runs on it (import, wake): hand-on to Working, no second task.
@@ -321,7 +323,7 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     expect(action(at(decision, 4), "moveColumn")).toMatchObject({ from: inReview, to: working });
     expect(kinds(at(decision, 4))).not.toContain("assign");
     const after = applyDecision(state, decision);
-    expect(find(after, 1).column).toBe(working);
+    expect(find(after, 1).column).toBe(ready);
     expect(checkInvariants(state, after, c).filter((v) => v.ruleId === "R10-human-columns-untouchable-in-review-frozen")).toEqual([]);
     // Next round: the QA review of the person's card is not released back to the person (R15).
     const next = decideBoard(after, c);
@@ -337,10 +339,25 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     expect(due.summary.publication.due).toBe(true);
     expect(due.summary.published).toBe(1);
     expect(at(due, 1).name).toBe("publish");
-    expect(at(due, 2).name).toBe("inReviewWithoutGatesToStage");
+    expect(at(due, 2).name).toBe("inReviewWithoutGatesToReady");
     expect(kinds(at(due, 2))).not.toContain("publish");
     expect(at(due, 3).name).toBe("none");
     expect(at(due, 4).name).toBe("none");
+  });
+
+  it("paperclip#421: Working com gates completos e RC congelada, task sem dono, vai a In Review; DevOps com a task fica", () => {
+    const rc = [...GATES, "agent:design-ux:accepted", "rc/1.0.150-rc.1"];
+    const decision = decideBoard(board([
+      item(1, { column: working, labels: rc, task: task({ status: "todo", assigneeRole: null }) }),
+      item(2, { column: working, labels: rc, task: null }),
+      item(3, { column: working, labels: rc, task: task({ status: "todo", assigneeRole: "devops" }) }),
+      item(4, { column: working, labels: rc, task: task({ status: "in_progress", assigneeRole: "devops", activeRun: true }) }),
+    ]), cfg());
+    expect(at(decision, 1).name).toBe("rcToInReview");
+    expect(action(at(decision, 1), "handOff")).toMatchObject({ from: working, to: inReview });
+    expect(at(decision, 2).name).toBe("rcToInReview");
+    expect(at(decision, 3).name).not.toBe("rcToInReview");
+    expect(at(decision, 4).name).not.toBe("rcToInReview");
   });
 
   it("R11: publicação lê a regra vigente da configuração: horária sem aprovação até esvaziar, depois aprovação humana + domingo 09:00, com expiração explícita", () => {
