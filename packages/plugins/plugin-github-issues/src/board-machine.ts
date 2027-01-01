@@ -7,6 +7,13 @@ import {
   shouldLabelNotApplicable,
   type DesignPolicy,
 } from "./design.js";
+import {
+  DATABASE_REJECTED_LABEL,
+  DATABASE_STAGE_LABEL,
+  databaseReviewPending,
+  databaseStageView,
+  stagesAfterDatabase,
+} from "./database-review.js";
 import { developerDelivered, repositoryMatches } from "./routing.js";
 
 /**
@@ -32,7 +39,7 @@ export const BOARD_RULES = {
   "R03-plugin-assigns-working-is-not-a-queue": "Só o plugin atribui/pega; Working não é fila: atribuído aguardando fica Ready; Working só no início real, label + coluna juntos.",
   "R04-handon-moves-to-working-except-devops": "Hand-on de todo worker exceto DevOps move para Working, independente da coluna anterior (sem capturar task humana, Backlog, Blocked ou coluna humana).",
   "R05-working-stays-until-in-review": "Uma vez Working, fica Working até In Review; nunca volta a Ready entre gates.",
-  "R06-pipeline-rejection-returns-to-developer": "Pipeline Design/UX -> Developer -> QA -> Security -> DevOps; rejeição volta ao Developer limpando gates seguintes.",
+  "R06-pipeline-rejection-returns-to-developer": "Pipeline Design/UX -> Developer -> DBA (só com mudança de banco) -> QA -> Security -> DevOps; rejeição volta ao Developer limpando gates seguintes.",
   "R07-gates-complete-wake-devops-handoff-in-review": "Gates completos acordam o DevOps na mesma rodada; hand-off do DevOps move para In Review. DevOps não trabalha Ready/Working; monitor só depois do Deploy.",
   "R08-ceiling-counts-whole-working-column": "Teto de tasks simultâneas configurável: admissão nunca passa do teto contando a coluna Working inteira; Deploy, SysAdmin e card de pessoa sem agente (R15) fora do teto; estacionado em monitor futuro não ocupa teto nem fila; abaixo do teto com Ready elegível, repõe.",
   "R09-priority-governance-blocks-backlog-groups": "Prioridade SysAdmin > CTO > DevOps; governança Ready antes de tudo exceto servidor fora/crítico; blocos por módulo; Backlog promovido por grupo só quando Ready limpar.",
@@ -64,10 +71,11 @@ const DEPLOY_COLUMNS = new Set<string>([BOARD_COLUMNS.deploy, BOARD_COLUMNS.depl
 const PRODUCTION_LABEL = "agent:devops:production";
 const DEVOPS_DONE_LABEL = "agent:devops:done";
 const RC_LABEL = /^rc\//;
-const PIPELINE = ["design-ux", "developer", "qa", "security"] as const;
+const PIPELINE = ["design-ux", "developer", "dba", "qa", "security"] as const;
 const ROLE_ALIASES: Record<string, string> = { design: "design-ux", ux: "design-ux", "design/ux": "design-ux", designux: "design-ux" };
 /** Rejections that send the task back to the Developer (R06), and the gate labels each one clears. */
 const REJECTIONS: Record<string, string> = {
+  [DATABASE_REJECTED_LABEL]: "dba",
   "agent:qa:rejected": "qa",
   "agent:security:rejected": "security",
   "agent:design-ux:rejected": "design-ux",
@@ -322,7 +330,7 @@ export function stageLabel(role: string): string {
 export function gatesComplete(labels: Iterable<string>, policy: DesignPolicy = DEFAULT_DESIGN_POLICY): boolean {
   const list = [...labels].map(normalizeName);
   const set = new Set(list);
-  return designReleaseGateSatisfied(list, policy) && developerDelivered(list) && set.has("agent:qa:accepted") && set.has("agent:security:accepted");
+  return !databaseReviewPending(list) && designReleaseGateSatisfied(list, policy) && developerDelivered(list) && set.has("agent:qa:accepted") && set.has("agent:security:accepted");
 }
 
 function isHumanColumn(column: string | null, config: BoardConfig): boolean {
@@ -368,7 +376,10 @@ function designNotApplicableLabel(labels: string[], title: string, repository: s
  * who holds the task now: the state's labels are the source.
  */
 export function ownerOf(item: Pick<BoardItem, "repository" | "labels" | "title" | "state">, config: BoardConfig): OwnerDecision {
-  const labels = item.labels.map(normalizeName);
+  // paperclip#416: while a database review is due, the DBA stands between the
+  // Developer and QA; `labels` is the issue as the pipeline must read it.
+  const actual = item.labels.map(normalizeName);
+  const labels = databaseStageView(actual);
   const set = new Set(labels);
   const stages = stageRoles(labels);
   const decision = (role: string | null, ruleIds: RuleId[], reason: string, clear: string[] = [], add: string[] = []): OwnerDecision => ({ role, ruleIds, reason, clear, add });
@@ -383,19 +394,22 @@ export function ownerOf(item: Pick<BoardItem, "repository" | "labels" | "title" 
   if (rejection) {
     const rejecter = own(REJECTIONS, rejection)!;
     const clear = [rejection, stageLabel(rejecter), ...gatesAfterDeveloper(), stageLabel("devops")].filter((l) => set.has(l));
-    return decision("developer", ["R06-pipeline-rejection-returns-to-developer"], `${rejection}: back to the Developer`, clear);
+    // The DBA still has to see the corrected change: agent:dba waits behind the Developer.
+    const again = rejecter === "dba" ? [DATABASE_STAGE_LABEL] : [];
+    return decision("developer", ["R06-pipeline-rejection-returns-to-developer"], `${rejection}: back to the Developer`, clear.filter((l) => !again.includes(l)), again);
   }
   if (PROTOTYPE_REJECTED.some((l) => set.has(l))) {
     return decision("design-ux", ["R06-pipeline-rejection-returns-to-developer"], "prototype rejected: Design/UX redoes it");
   }
-  const complete = gatesComplete(labels, config.design);
+  const complete = gatesComplete(actual, config.design);
   if (complete) {
     // R07: gates complete -> DevOps; once DevOps is done the card belongs to In Review.
     if (set.has(DEVOPS_DONE_LABEL)) return decision(null, ["R07-gates-complete-wake-devops-handoff-in-review"], "gates complete and agent:devops:done: homologation");
     return decision("devops", ["R07-gates-complete-wake-devops-handoff-in-review"], "every delivery gate accepted");
   }
   // R07: DevOps does not work Ready/Working without the gates: its stage label is cleared.
-  const strayDevops = stages.includes("devops") ? [stageLabel("devops")] : [];
+  // Later stages held by a database review leave the issue together with it.
+  const strayDevops = stages.includes("devops") ? [stageLabel("devops")] : stages.includes("dba") ? stagesAfterDatabase(actual) : [];
   const pipelineStages = stages.filter((r) => r !== "devops");
   const notApplicable = designNotApplicableLabel(labels, item.title ?? "", item.repository, config.design);
   const designOk = designGateSatisfied(labels, config.design) || notApplicable !== null;

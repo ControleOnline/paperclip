@@ -26,7 +26,7 @@ import type { ExternalTask, TaskLink } from "./types.js";
  * did in that pass. Read-only: nothing here writes anywhere.
  */
 
-const KNOWN_ROLES = ["sysadmin", "cto", "devops", "developer", "qa", "security", "design-ux", "cmo", "marketing-manager", "marketing-analyst", "marketing-assistant"];
+const KNOWN_ROLES = ["sysadmin", "cto", "devops", "developer", "dba", "qa", "security", "design-ux", "cmo", "marketing-manager", "marketing-analyst", "marketing-assistant"];
 
 /** Agent id -> role key, resolved the way stage labels resolve agents. */
 export function agentRoles(agents: RoutableAgent[]): Map<string, string> {

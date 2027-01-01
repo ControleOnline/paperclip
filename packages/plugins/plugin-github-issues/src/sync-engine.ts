@@ -2,19 +2,31 @@ import { randomUUID } from "node:crypto";
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import { promoteBacklog, type PromotionHost } from "./backlog-promotion.js";
 import { completeAdmittedPackages } from "./package-completion.js";
-import { connectorInstanceId, inboundAllowed, normalizeName, outboundAllowed, type GitHubConnectorConfig } from "./config.js";
+import { connectorInstanceId, inboundAllowed, normalizeName, outboundAllowed, type GitHubConnectorConfig, type ProjectConfig } from "./config.js";
 import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemState, type ProjectMeta } from "./github-client.js";
 import { humanOwner, linkedHumanOwner, recordSeenHumans, releaseToHuman, resumeFromHuman, type OwnershipPort } from "./human-ownership.js";
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
 import { normalizeComment, normalizeIssue, repositoryOf, toPaperclipPriority } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
-import { developerDelivered, findAgentByName, hash, isAgentUnavailable, parseCommand, repositoryMatches, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { developerDelivered, findAgentByName, findAgentForLabelName, hash, isAgentUnavailable, parseCommand, repositoryMatches, resolveDeliveryAgent, resolveReviewer, resolveRoute, type CommentCommand, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, renderPacket, renderPointer, renderRejection, renderTitle } from "./task-packet.js";
 import type { ConnectorHealth, ConflictEntry, ExternalComment, ExternalTask, TaskLink } from "./types.js";
 import { PROVIDER_KEY } from "./types.js";
 import type { WebhookHint } from "./webhook.js";
 import { PackageGrouper } from "./package-grouper.js";
 import { mergedPrRefs } from "./merged-pr-refs.js";
+import {
+  DATABASE_ACCEPTED_LABEL,
+  DATABASE_REVIEW_DEFAULTS,
+  DATABASE_STAGE_LABEL,
+  databaseFiles,
+  databaseFingerprint,
+  databaseReviewStep,
+  isReleaseBranch,
+  pullRequestIssues,
+  stagesAfterDatabase,
+  type DatabaseReviewRecord,
+} from "./database-review.js";
 import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, shadowReport } from "./board-shadow.js";
@@ -472,6 +484,139 @@ export class SyncEngine {
     return labelled;
   }
 
+  /**
+   * paperclip#416 (agents-brain-community#717): a pull request that changes the
+   * database puts agent:dba on its issue, so the DBA reviews it before QA. Each
+   * poll reads the pull requests updated since the last one in the configured
+   * repositories (default: every api-* of the owner). Nothing happens in a
+   * company without an available DBA agent. Backlog and Blocked are not touched (R10): the
+   * pull request stays pending and is read again. In Review, Deploy and Done are
+   * past this stage; the RC gate of the governance repository covers them.
+   */
+  private async labelDatabaseChanges(entries: RawEntry[]): Promise<number> {
+    const project = this.deps.config.project;
+    const review = this.deps.config.databaseReview ?? DATABASE_REVIEW_DEFAULTS;
+    if (!review.enabled || !project?.autoAddLabelled || !outboundAllowed(this.deps.config)) return 0;
+    const agents = await this.agentList();
+    const dba = findAgentForLabelName(agents, "dba");
+    if (!dba) return 0;
+    if (isAgentUnavailable(agents, dba.id)) {
+      // The label would route to nobody. The scan resumes from the last check.
+      this.health.warnings.push(`database change scan skipped: agent ${dba.name} is in status ${dba.status}`);
+      return 0;
+    }
+    const key = { scopeKind: "company" as const, scopeId: this.deps.companyId, namespace: "github-issues", stateKey: `database-review:v1:${this.deps.config.host}` };
+    const nowMs = this.deps.now().getTime();
+    const stored = (await this.deps.ctx.state.get(key) ?? {}) as { checkedAt?: string; pending?: string[]; records?: Record<string, DatabaseReviewRecord> };
+    const lastMs = stored.checkedAt ? Date.parse(stored.checkedAt) : Number.NaN;
+    const since = new Date(Number.isNaN(lastMs) ? nowMs - 3 * 3_600_000 : lastMs - 10 * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const records = new Map(Object.entries(stored.records ?? {}));
+    const pending = new Set<string>();
+    const queue = new Map<string, { repository: string; number: number }>();
+    const enqueue = (ref: string) => {
+      const match = /^(.+)#(\d+)$/.exec(ref);
+      if (match) queue.set(ref, { repository: match[1]!, number: Number(match[2]) });
+    };
+    for (const ref of stored.pending ?? []) enqueue(ref);
+    // An acceptance changes the issue, not the pull request: read it again once
+    // to remember what was accepted, so a later change is recognised.
+    const accepted = new Set(entries
+      .filter((e) => (e.raw.labels ?? []).some((l) => normalizeName(typeof l === "string" ? l : l.name ?? "") === DATABASE_ACCEPTED_LABEL))
+      .map((e) => `${normalizeName(e.repository)}#${e.raw.number}`));
+    for (const [recordKey, record] of records) {
+      const [pullRef, issueRef] = recordKey.split(">");
+      if (!record.accepted && pullRef && issueRef && accepted.has(issueRef)) enqueue(pullRef);
+    }
+    try {
+      for (const pull of await this.deps.client.searchPullRequests(`org:${this.deps.config.owner} is:pr updated:>=${since}`)) {
+        const repository = repositoryOf(pull, "");
+        if (repository) queue.set(`${normalizeName(repository)}#${pull.number}`, { repository, number: pull.number });
+      }
+    } catch (error) {
+      this.health.warnings.push(`database change scan failed: ${errorOf(error).message}`);
+      return 0;
+    }
+    let labelled = 0;
+    for (const [pullKey, { repository, number }] of queue) {
+      if (!this.inScope(repository) || !review.repositories.some((glob) => repositoryMatches(glob, repository))) continue;
+      // At most 25 labels per poll; the rest keeps its place for the next one.
+      if (labelled >= 25) {
+        pending.add(pullKey);
+        continue;
+      }
+      try {
+        const pull = await this.deps.client.pullRequest(repository, number);
+        if (!pull || (pull.state === "closed" && !pull.merged_at) || isReleaseBranch(pull.head?.ref ?? "")) continue;
+        const files = databaseFiles(await this.deps.client.pullRequestFiles(repository, number));
+        if (files.length === 0) {
+          records.delete(pullKey);
+          continue;
+        }
+        const fingerprint = databaseFingerprint(files);
+        const refs = pullRequestIssues(`${pull.title ?? ""}\n${pull.body ?? ""}`, pull.head?.ref ?? "", repository, this.deps.config.owner);
+        if (refs.length === 0) this.health.warnings.push(`database change without an issue: ${repository}#${number}`);
+        for (const ref of refs) {
+          if (!this.inScope(ref.repository)) continue;
+          const raw = await this.deps.client.getIssue(ref.repository, ref.number);
+          if (!raw || raw.state !== "open") continue;
+          const names = (raw.labels ?? []).map((l) => normalizeName(typeof l === "string" ? l : l.name ?? ""));
+          const recordKey = `${pullKey}>${normalizeName(ref.repository)}#${ref.number}`;
+          const step = databaseReviewStep(names, fingerprint, records.get(recordKey));
+          if (step.action !== "none") {
+            const column = await this.columnOf(raw, project);
+            if (column === BOARD_COLUMNS.backlog || column === BOARD_COLUMNS.blocked) {
+              pending.add(pullKey);
+              continue;
+            }
+            if (column === BOARD_COLUMNS.inReview || column === BOARD_COLUMNS.deploy || column === BOARD_COLUMNS.deployHlg || column === BOARD_COLUMNS.done) continue;
+            await this.requestDatabaseReview(entries, raw, ref, names, `${repository}#${number}`, files.map((f) => f.filename), step.action === "again");
+            labelled += 1;
+          }
+          // Last in, last out: the newest records survive the cap below.
+          records.delete(recordKey);
+          records.set(recordKey, step.record);
+        }
+      } catch (error) {
+        pending.add(pullKey);
+        this.health.warnings.push(`database change check failed for ${repository}#${number}: ${errorOf(error).message}`);
+      }
+    }
+    await this.deps.ctx.state.set(key, {
+      checkedAt: new Date(nowMs).toISOString(),
+      pending: [...pending].slice(-100),
+      records: Object.fromEntries([...records].slice(-500)),
+    });
+    return labelled;
+  }
+
+  /** Normalized project column of an issue (cached, else read); null = not on the board. */
+  private async columnOf(raw: GitHubRawIssue, project: ProjectConfig): Promise<string | null> {
+    if (!raw.node_id) return null;
+    let state = this.projectCache.get(raw.node_id);
+    if (!state) {
+      state = (await this.deps.client.projectStates([raw.node_id], project)).get(raw.node_id);
+      if (state) this.projectCache.set(raw.node_id, state);
+    }
+    return state?.column ? normalizeName(state.column) : null;
+  }
+
+  /** Puts agent:dba on the issue, takes the later stages out and explains it once. */
+  private async requestDatabaseReview(entries: RawEntry[], raw: GitHubRawIssue, ref: { repository: string; number: number }, names: string[], pull: string, files: string[], again: boolean): Promise<void> {
+    const { client } = this.deps;
+    // The stage goes in before the others leave: the issue never has no stage.
+    await client.addLabels(ref.repository, ref.number, [DATABASE_STAGE_LABEL]);
+    const removed = [...stagesAfterDatabase(names), ...(again ? [DATABASE_ACCEPTED_LABEL] : [])];
+    for (const label of removed) await client.removeLabel(ref.repository, ref.number, label);
+    const shown = files.slice(0, 10).map((f) => `\`${f}\``).join(", ") + (files.length > 10 ? ` and ${files.length - 10} more` : "");
+    const reason = again ? "changed the database after the DBA review" : "changes the database";
+    await client.addComment(ref.repository, ref.number, `Pull request ${pull} ${reason} (${shown}). Added \`${DATABASE_STAGE_LABEL}\`: the DBA reviews it after the Developer and before QA.`).catch(() => undefined);
+    const labels = [...(raw.labels ?? []).filter((l) => !removed.includes(normalizeName(typeof l === "string" ? l : l.name ?? ""))), { name: DATABASE_STAGE_LABEL }];
+    const existing = entries.find((e) => e.raw.id === raw.id);
+    if (existing) existing.raw = { ...existing.raw, labels };
+    else entries.push({ raw: { ...raw, labels }, repository: repositoryOf(raw, ref.repository) });
+    this.deps.ctx.logger.info("database change sent to the DBA", { companyId: this.deps.companyId, repository: ref.repository, number: ref.number, pull, again });
+  }
+
   private async projectItemId(link: TaskLink): Promise<string | null> {
     const raw = await this.deps.client.getIssue(link.repository, link.number);
     if (!raw?.node_id) return null;
@@ -645,6 +790,7 @@ export class SyncEngine {
       }
       await this.loadProjectStates(entries);
       await this.labelMergedPrIssues(entries);
+      await this.labelDatabaseChanges(entries);
       await this.autoAddLabelledToProject(entries);
     } catch (error) {
       recordError(this.health, { ...errorOf(error), at: this.nowIso() });

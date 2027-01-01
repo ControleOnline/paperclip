@@ -1,3 +1,4 @@
+import { databaseReviewPending, databaseStageView } from "./database-review.js";
 import { createHash } from "node:crypto";
 import { normalizeName, type GitHubConnectorConfig } from "./config.js";
 import type { ExternalTask, RoutingRuleKind } from "./types.js";
@@ -172,7 +173,7 @@ export function reopenedRoundDelivered(raw: readonly string[]): boolean {
 export function deliveryGatesReady(task: ExternalTask, config: GitHubConnectorConfig): boolean {
   const labels = task.labels.map((l) => normalizeName(l));
   const has = (l: string) => labels.includes(l);
-  return designReleaseGateSatisfied(labels, designPolicyOf(config))
+  return !databaseReviewPending(labels) && designReleaseGateSatisfied(labels, designPolicyOf(config))
     && developerDelivered(labels) && has("agent:qa:accepted") && has("agent:security:accepted");
 }
 
@@ -191,7 +192,7 @@ export function designReleasePending(task: ExternalTask, config: GitHubConnector
   // A Developer/QA/Security stage still in progress (a fix being revalidated
   // with stale accepted labels) keeps its owner.
   const earlierStage = has("agent:developer") || has("agent:qa") || has("agent:security");
-  return !rejected && !notApplicable && !earlierStage && !has(DESIGN_RELEASE_ACCEPTED_LABEL)
+  return !rejected && !notApplicable && !earlierStage && !databaseReviewPending(labels) && !has(DESIGN_RELEASE_ACCEPTED_LABEL)
     && developerDelivered(labels) && has("agent:qa:accepted") && has("agent:security:accepted");
 }
 
@@ -214,14 +215,17 @@ export function releaseHold(task: ExternalTask, config: GitHubConnectorConfig, a
 }
 
 export function resolveRoute(
-  task: ExternalTask,
+  source: ExternalTask,
   config: GitHubConnectorConfig,
   agents: RoutableAgent[],
   commandAgentName: string | null = null,
 ): RoutingDecision {
   const warnings: string[] = [];
   const stateRules = config.routingRules.filter((r) => r.enabled && r.kind === "state");
-  const fingerprint = routingFingerprint(task, stateRules.length > 0);
+  const fingerprint = routingFingerprint(source, stateRules.length > 0);
+  // paperclip#416: while a database review is due, QA, Security and DevOps
+  // wait for the DBA, and the DBA waits for the Developer.
+  const task: ExternalTask = { ...source, labels: databaseStageView(source.labels.map((l) => normalizeName(l))) };
   const stateKey = issueStateKey(task);
   const byId = new Map(agents.map((a) => [a.id, a]));
   const usable = (agentId: string, source: string): boolean => {
@@ -264,7 +268,7 @@ export function resolveRoute(
   // project-column rule configured for the current column (Deploy HLG) claims
   // the issue. A comment command, handled above, still wins.
   {
-    if (releaseHold(task, config, agents)) {
+    if (releaseHold(source, config, agents)) {
       // A column rule (Deploy HLG -> DevOps) is an explicit human request and
       // claims the held issue, same precedence as agents-brain-community#570.
       const columnRoute = currentColumnRoute();
@@ -292,7 +296,7 @@ export function resolveRoute(
     const has = (l: string) => labels.includes(l);
     const column = normalizeName(task.envelope.projectColumn ?? "");
     const humanColumn = ["backlog", "blocked", "in review", "deploy", "deploy hlg", "done"].includes(column);
-    const gatesReady = deliveryGatesReady(task, config);
+    const gatesReady = deliveryGatesReady(source, config);
     const higherStage = has("agent:sysadmin") || has("agent:cto");
     if (gatesReady && !humanColumn && !higherStage && !has("agent:devops:done") && issueStateKey(task) !== "closed") {
       const r = routeNamed(agents, "devops", usable, decide, "delivery_gates");
@@ -303,7 +307,7 @@ export function resolveRoute(
     // would refuse the RC (#632), so Design/UX reviews the implemented screen
     // first. Its approval completes the gates and the block above hands the
     // task to DevOps on the next sync, with no extra label needed.
-    if (!gatesReady && designReleasePending(task, config) && !humanColumn && !higherStage
+    if (!gatesReady && designReleasePending(source, config) && !humanColumn && !higherStage
       && !has("agent:devops:done") && issueStateKey(task) !== "closed") {
       const designUx = designUxAgent(agents);
       if (designUx && usable(designUx.id, "design-ux release acceptance")) return decide(designUx.id, "agent_label");
@@ -386,7 +390,7 @@ export function resolveRoute(
     const prototypeOk = !prototypeRejected && (notApplicable || has("agent:design-ux:prototype-accepted")
       || (has("agent:design:prototype-accepted") && has("agent:ux:prototype-accepted")));
     if (prototypeRejected) { const r = routeDesignUx(); if (r) return r; }
-    const explicitOther = labels.some((l) => /^agent:(qa|security|sysadmin|devops|marketing|marketing-manager|marketing-analyst|marketing-assistant|tutorial-assistant|cmo|design-ux|design|ux)(:|$)/.test(l) && !l.includes("prototype"));
+    const explicitOther = labels.some((l) => /^agent:(dba|qa|security|sysadmin|devops|marketing|marketing-manager|marketing-analyst|marketing-assistant|tutorial-assistant|cmo|design-ux|design|ux)(:|$)/.test(l) && !l.includes("prototype"));
     if (!prototypeOk && !explicitOther) { const r = routeDesignUx(); if (r) return r; }
     if (prototypeOk && has("agent:developer")) { const r = routeNamed(agents, "developer", usable, decide); if (r) return r; }
   }
