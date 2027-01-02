@@ -1,8 +1,10 @@
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import { normalizeName, outboundAllowed, type GitHubConnectorConfig, type TransitionMappingEntry } from "./config.js";
 import type { GitHubClient, ProjectMeta } from "./github-client.js";
-import type { ColumnVerdict } from "./board-machine.js";
+import { gatesComplete, type ColumnVerdict } from "./board-machine.js";
+import { designPolicyOf } from "./design.js";
 import { stampHandOn } from "./human-ownership.js";
+import { repositoryMatches } from "./routing.js";
 import { syncMarker } from "./task-packet.js";
 import type { ConnectorHealth, TaskLink } from "./types.js";
 
@@ -159,8 +161,10 @@ export class OutboundEngine {
   async machineMove(link: TaskLink, column: string, releaseBlocked = false): Promise<string | null> {
     if (!this.enabled || !this.deps.config.writeBack.projectStatus) return null;
     const mapping: TransitionMappingEntry = { paperclipStatus: "in_review", addLabels: [], removeLabels: [], column, onlyAgents: [], excludeAgents: [], requireLabels: [], fromColumns: null };
+    const from = link.baseSnapshot.stateName ?? null;
     const moved = await this.moveColumn(link, mapping, true, releaseBlocked);
     if (moved) {
+      await this.warnDoneWithoutInReview(link, from, moved, async () => "board-machine");
       this.deps.boardMoved?.(link, moved);
       link.expectedExternalState = moved;
       stampHandOn(link, moved);
@@ -191,16 +195,52 @@ export class OutboundEngine {
     }
   }
 
-  /** Open issue carrying an rc/* label and no production label: a frozen RC in homologation. */
-  private async inFrozenRc(link: TaskLink): Promise<boolean> {
+  /** Governance / internal software repositories publish straight to production (agents-brain-community#592). */
+  private isGovernance(repository: string): boolean {
+    return (this.deps.config.backlogPromotion?.firstRepositories ?? []).some((g) => repositoryMatches(g, repository));
+  }
+
+  /**
+   * Where a task that just became done waits, read from the open GitHub issue:
+   * - "frozenRc": rc/* label and no production label (paperclip#348);
+   * - "awaitingPublication" (paperclip#442): a product repository with every
+   *   gate accepted and no production label yet. DevOps marks the task done
+   *   before it labels rc/* + production (TeamPass#3: done at 12:37:59Z, labels
+   *   at 12:38:13Z), so neither #356 nor #429/#431 saw an RC and the configured
+   *   done -> Done skipped In Review;
+   * - null: anything else (closed, published, gates incomplete, governance).
+   */
+  private async publicationWait(link: TaskLink): Promise<"frozenRc" | "awaitingPublication" | null> {
     try {
       const raw = await this.deps.client.getIssue(link.repository, link.number);
-      if (!raw || raw.state !== "open") return false;
+      if (!raw || raw.state !== "open") return null;
       const labels = (raw.labels ?? []).map((l) => (typeof l === "string" ? l : l.name ?? "")).filter(Boolean);
-      return labels.some((l) => RC_LABEL.test(l)) && !labels.some((l) => normalizeName(l) === normalizeName(PRODUCTION_LABEL));
+      if (labels.some((l) => normalizeName(l) === normalizeName(PRODUCTION_LABEL))) return null;
+      if (labels.some((l) => RC_LABEL.test(l))) return "frozenRc";
+      if (!this.isGovernance(link.repository) && gatesComplete(labels, designPolicyOf(this.deps.config))) return "awaitingPublication";
+      return null;
     } catch {
-      return false;
+      return null;
     }
+  }
+
+  /**
+   * paperclip#442 rule 2: a product card that reaches Done straight from
+   * Ready/Working never went through In Review (owner homologation). The move
+   * still happens (production already landed, R12), but the health names the
+   * issue and the actor so the Manager picks it up at once. Health warnings are
+   * reset on every engine open, so the same record also goes to the log and to
+   * the issue activity, which persist.
+   */
+  private async warnDoneWithoutInReview(link: TaskLink, from: string | null, moved: string, actor: () => Promise<string>): Promise<void> {
+    if (normalizeName(moved) !== "done" || this.isGovernance(link.repository)) return;
+    const was = normalizeName(from ?? "");
+    if (was !== "working" && was !== "ready") return;
+    const by = await actor();
+    const message = `done_without_in_review: ${link.externalKey} ${from} -> ${moved} by ${by}`;
+    this.deps.health.warnings.push(message);
+    this.deps.ctx.logger.warn("[plugin] done_without_in_review", { companyId: this.deps.companyId, externalKey: link.externalKey, from, column: moved, actor: by });
+    await this.audit(link, message, { warning: "done_without_in_review", from, column: moved, actor: by });
   }
 
   async projectStatus(link: TaskLink, issue: Issue): Promise<{ transitioned: string | null; commented: boolean }> {
@@ -242,7 +282,8 @@ export class OutboundEngine {
     // the GitHub issue waits in a frozen RC (open, rc/* label, not yet
     // agent:devops:production). That is In Review (owner homologation), never
     // Done/closed: projecting Done hid every homologated RC from the owner.
-    const homologation = status === "done" && wb.projectStatus ? await this.inFrozenRc(link) : false;
+    const wait = status === "done" && wb.projectStatus ? await this.publicationWait(link) : null;
+    const homologation = wait !== null;
     if (homologation && mapping) mapping = { ...mapping, column: HOMOLOGATION_COLUMN };
     // paperclip#348 cut-over: the board machine is the authority for the
     // column. A configured move the machine does not decide is redirected to
@@ -270,7 +311,9 @@ export class OutboundEngine {
       if (mapping.addLabels.length > 0) await this.deps.client.addLabels(link.repository, link.number, mapping.addLabels);
       for (const label of mapping.removeLabels) await this.deps.client.removeLabel(link.repository, link.number, label);
       if (mapping.column) {
+        const from = link.baseSnapshot.stateName ?? null;
         const moved = await this.moveColumn(link, mapping, machineMove);
+        if (moved) await this.warnDoneWithoutInReview(link, from, moved, () => this.agentName(issue.assigneeAgentId));
         this.deps.ctx.logger.info("github hand-on/hand-off", {
           externalKey: link.externalKey, status, column: mapping.column, from: link.baseSnapshot.stateName, moved,
         });
@@ -287,7 +330,9 @@ export class OutboundEngine {
         idempotencyKey: `${link.id}:${effect}`, addLabels: mapping.addLabels, removeLabels: mapping.removeLabels, column: result.transitioned,
       });
     }
-    if (homologation) {
+    if (wait === "awaitingPublication") {
+      note = "Paperclip marked the work done with every gate accepted and no production yet: it waits in In Review for homologation.";
+    } else if (homologation) {
       note = "Paperclip marked the work done and the issue is in a frozen RC: it waits in In Review for homologation.";
     } else if (status === "done" && wb.projectStatus && wb.allowPaperclipClosure && !machineHeld) {
       await this.deps.client.closeIssue(link.repository, link.number);
