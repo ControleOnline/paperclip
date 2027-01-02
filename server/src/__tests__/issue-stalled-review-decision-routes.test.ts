@@ -623,4 +623,152 @@ describeEmbeddedPostgres("stalled review decision routes", () => {
     ]);
     expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
   });
+
+  // paperclip#107: a review held only by a verdict card with undecided items
+  // must not strand the parent in `in_review`.
+  describe("review held by request_item_verdicts cards", () => {
+    const items = [
+      { id: "docs", label: "Migration notes" },
+      { id: "tests", label: "Regression tests" },
+    ];
+
+    async function seedVerdictCard(input: {
+      companyId: string;
+      issueId: string;
+      status: "pending" | "accepted";
+      decidedItemIds: string[];
+      userId: string;
+    }) {
+      const resolvedAt = new Date().toISOString();
+      const [card] = await db.insert(issueThreadInteractions).values({
+        companyId: input.companyId,
+        issueId: input.issueId,
+        kind: "request_item_verdicts",
+        status: input.status,
+        continuationPolicy: "wake_assignee",
+        payload: { version: 1, prompt: "Review each change", items },
+        result: input.decidedItemIds.length > 0
+          ? {
+              version: 1,
+              outcome: "resolved",
+              complete: input.status === "accepted",
+              items: input.decidedItemIds.map((id) => ({
+                id,
+                verdict: "approve",
+                resolvedByUserId: input.userId,
+                resolvedAt,
+              })),
+            }
+          : null,
+        ...(input.status === "accepted"
+          ? { resolvedByUserId: input.userId, resolvedAt: new Date() }
+          : {}),
+      }).returning();
+      return card!;
+    }
+
+    it("(a) decides directly when every item was accepted", async () => {
+      const seeded = await seedCompany("IVA");
+      const issueId = await seedReview({
+        companyId: seeded.companyId,
+        assigneeAgentId: seeded.assigneeAgentId,
+        identifier: "IVA-1",
+      });
+      await seedVerdictCard({
+        companyId: seeded.companyId,
+        issueId,
+        status: "accepted",
+        decidedItemIds: ["docs", "tests"],
+        userId: seeded.memberUserId,
+      });
+
+      const response = await request(app(boardActor(seeded.companyId, seeded.memberUserId)))
+        .post(`/api/issues/${issueId}/stalled-review-decision`)
+        .send({ action: "approve" });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body).toMatchObject({ issue: { id: issueId, status: "done" } });
+    });
+
+    it("(b) closes a partially decided card and keeps the recorded verdicts", async () => {
+      const seeded = await seedCompany("IVB");
+      const actor = boardActor(seeded.companyId, seeded.memberUserId);
+      const issueId = await seedReview({
+        companyId: seeded.companyId,
+        assigneeAgentId: seeded.assigneeAgentId,
+        identifier: "IVB-1",
+      });
+      const card = await seedVerdictCard({
+        companyId: seeded.companyId,
+        issueId,
+        status: "pending",
+        decidedItemIds: ["docs"],
+        userId: seeded.memberUserId,
+      });
+
+      const withoutOptIn = await request(app(actor))
+        .post(`/api/issues/${issueId}/stalled-review-decision`)
+        .send({ action: "approve" })
+        .expect(409);
+      expect(withoutOptIn.body.details).toMatchObject({
+        reviewAttentionState: "covered",
+        pendingInteractionIds: [card.id],
+      });
+
+      const response = await request(app(actor))
+        .post(`/api/issues/${issueId}/stalled-review-decision`)
+        .send({ action: "approve", closePendingInteractions: true, note: "Tests item is out of scope." });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body).toMatchObject({ issue: { id: issueId, status: "done" } });
+
+      const [closed] = await db.select().from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.id, card.id));
+      expect(closed).toMatchObject({
+        status: "cancelled",
+        resolvedByUserId: seeded.memberUserId,
+        result: {
+          outcome: "withdrawn",
+          complete: false,
+          items: [expect.objectContaining({ id: "docs", verdict: "approve" })],
+        },
+      });
+      expect((closed!.result as { items: unknown[] }).items).toHaveLength(1);
+      const decision = await db.select({ details: activityLog.details }).from(activityLog)
+        .where(eq(activityLog.action, "issue.stalled_review_decided"))
+        .then((rows) => rows[0] ?? null);
+      expect(decision?.details).toMatchObject({
+        action: "approve",
+        commentId: response.body.comment.id,
+        closedPendingInteractionIds: [card.id],
+      });
+    });
+
+    it("(c) closes a card with no decided item and sends the work back", async () => {
+      const seeded = await seedCompany("IVC");
+      const issueId = await seedReview({
+        companyId: seeded.companyId,
+        assigneeAgentId: seeded.assigneeAgentId,
+        identifier: "IVC-1",
+      });
+      const card = await seedVerdictCard({
+        companyId: seeded.companyId,
+        issueId,
+        status: "pending",
+        decidedItemIds: [],
+        userId: seeded.memberUserId,
+      });
+
+      const response = await request(app(boardActor(seeded.companyId, seeded.memberUserId)))
+        .post(`/api/issues/${issueId}/stalled-review-decision`)
+        .send({ action: "send_back", closePendingInteractions: true, note: "Nobody reviewed it; rework." });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body).toMatchObject({ issue: { id: issueId, status: "todo" } });
+
+      const [closed] = await db.select().from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.id, card.id));
+      expect(closed).toMatchObject({
+        status: "cancelled",
+        result: { outcome: "withdrawn", complete: false, items: [] },
+      });
+    });
+  });
 });

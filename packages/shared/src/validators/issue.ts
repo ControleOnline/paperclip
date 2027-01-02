@@ -1060,6 +1060,10 @@ export const stalledReviewDecisionSchema = z
   .object({
     action: z.enum(["approve", "request_changes", "send_back"]),
     note: multilineTextSchema.pipe(z.string().min(1)).optional(),
+    // Opt-in override for a review held only by pending cards (e.g. a
+    // request_item_verdicts card with some items still undecided). The pending
+    // cards are withdrawn with the decision; the note is the audited reason.
+    closePendingInteractions: z.boolean().optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -1068,6 +1072,13 @@ export const stalledReviewDecisionSchema = z
         code: z.ZodIssueCode.custom,
         path: ["note"],
         message: "Request changes requires a note",
+      });
+    }
+    if (value.closePendingInteractions && !value.note?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["note"],
+        message: "Closing pending review cards requires a note",
       });
     }
   });
