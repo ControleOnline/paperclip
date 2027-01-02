@@ -44,6 +44,31 @@ export function parseBacklogPromotion(value: unknown, owner: string): BacklogPro
   };
 }
 
+/**
+ * paperclip#435: promotion reads the whole board over REST (~25 core requests
+ * on a 2,400-card board). A webhook used to run it on every delivery (50-95/h);
+ * now only events that can free a watched column (a card moved, an issue
+ * closed or relabelled) run it, at most once per interval per company. The
+ * scheduled sync still runs it every pass.
+ */
+export const WEBHOOK_PROMOTION_INTERVAL_MS = 5 * 60_000;
+const PROMOTING_EVENTS = new Set(["projects_v2_item", "issues"]);
+
+export class WebhookPromotionGate {
+  private readonly last = new Map<string, number>();
+
+  constructor(private readonly nowMs: () => number, private readonly intervalMs = WEBHOOK_PROMOTION_INTERVAL_MS) {}
+
+  allow(companyId: string, eventType: string | null): boolean {
+    if (!eventType || !PROMOTING_EVENTS.has(eventType)) return false;
+    const at = this.nowMs();
+    const previous = this.last.get(companyId);
+    if (previous !== undefined && at - previous < this.intervalMs) return false;
+    this.last.set(companyId, at);
+    return true;
+  }
+}
+
 /** What the sync engine lends the promotion: its caches, scope and outbound guard. */
 export interface PromotionHost {
   config: GitHubConnectorConfig;

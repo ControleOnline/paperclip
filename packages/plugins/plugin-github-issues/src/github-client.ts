@@ -1,3 +1,4 @@
+import { BoardSnapshots, type BoardItem, type BoardProject, type ProjectItemState, type ProjectMeta } from "./board-snapshot.js";
 import type { PullRequestFile } from "./database-review.js";
 import { GRAPHQL_RESERVE_POINTS, RateBudget, resourceOfUrl } from "./rate-budget.js";
 import type { ErrorCategory } from "./types.js";
@@ -69,82 +70,7 @@ export interface GitHubRawComment {
   updated_at?: string;
 }
 
-export interface ProjectItemState {
-  itemId: string;
-  column: string | null;
-}
-
-export interface ProjectMeta {
-  projectId: string;
-  fieldId: string;
-  options: Array<{ id: string; name: string }>;
-}
-
-export interface BoardProject {
-  owner: string;
-  ownerType: "organization" | "user";
-  number: number;
-  statusField: string;
-}
-
-/**
- * paperclip#435: one card of the board as the REST Projects v2 API returns it.
- * Issue cards carry their content; pull requests and drafts only count.
- */
-export interface BoardItem {
-  itemId: string;
-  column: string | null;
-  isIssue: boolean;
-  nodeId: string | null;
-  number: number | null;
-  repository: string | null;
-  state: string;
-  title: string;
-  createdAt: string;
-  labels: string[];
-  author: { login: string; isBot: boolean } | null;
-  parent: { nodeId: string; number: number; repository: string; state: string } | null;
-}
-
-interface BoardSnapshot {
-  items: BoardItem[];
-  byNode: Map<string, BoardItem>;
-  byItem: Map<string, BoardItem>;
-}
-
-interface RestProjectField {
-  id?: number | string;
-  node_id?: string;
-  name?: string | { raw?: string };
-  data_type?: string;
-  options?: Array<{ id?: string; name?: string | { raw?: string } }>;
-}
-
-interface RestProjectItem {
-  node_id?: string;
-  content_type?: string;
-  content?: {
-    node_id?: string;
-    number?: number;
-    state?: string;
-    title?: string;
-    created_at?: string;
-    repository_url?: string;
-    labels?: Array<string | { name?: string }>;
-    user?: { login?: string; type?: string } | null;
-  } | null;
-  fields?: Array<{ id?: number | string; data_type?: string; value?: unknown }>;
-}
-
-function textOf(value: string | { raw?: string } | null | undefined): string | null {
-  if (typeof value === "string") return value;
-  return value?.raw ?? null;
-}
-
-function repositoryFromUrl(url: string | undefined): string | null {
-  const match = /\/repos\/([^/]+)\/([^/?#]+)/.exec(url ?? "");
-  return match ? `${decodeURIComponent(match[1]!)}/${decodeURIComponent(match[2]!)}` : null;
-}
+export type { BoardItem, BoardProject, ProjectItemState, ProjectMeta } from "./board-snapshot.js";
 
 /** A short name of a request for the usage report: method and path without ids. */
 export function operationOf(method: string, url: string, base: string): string {
@@ -211,6 +137,8 @@ export const MAX_TRANSIENT_READ_RETRIES = 2;
 /** #266: redirect hops followed for a renamed/transferred repository. */
 export const MAX_REDIRECTS = 3;
 export const TRANSIENT_RETRY_BASE_MS = 500;
+/** paperclip#435: up to this many cards, a lookup without a board snapshot is one GraphQL nodes query. */
+export const CARD_LOOKUP_MAX = 20;
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export class GitHubClient {
@@ -634,19 +562,53 @@ export class GitHubClient {
   }
 
   /**
-   * paperclip#435: the column of these issues on the board, from the REST
-   * board snapshot (no GraphQL). Issues not on the board are absent.
+   * paperclip#435: the column of these issues on the board. When this client
+   * already read the board (a sync pass), the snapshot answers for free. A
+   * small lookup without a snapshot (a webhook card) is one GraphQL nodes
+   * query (1 point per CARD_LOOKUP_MAX ids, fresh) instead of paging the whole
+   * board over REST (~25 core requests per webhook, QA on PR #441). Only when
+   * GraphQL is refused or backing off does it fall back to the REST board.
+   * Issues not on the board are absent.
    */
   async projectStates(nodeIds: string[], project: BoardProject): Promise<Map<string, ProjectItemState>> {
+    if (nodeIds.length === 0) return new Map();
+    if (!this.boards.has(project) && nodeIds.length <= CARD_LOOKUP_MAX && this.budget.blockedFor("graphql") === 0) {
+      try {
+        return await this.cardStates(nodeIds, project);
+      } catch (error) {
+        if (!(error instanceof GitHubError) || error.category !== "provider_rate_limited") throw error;
+      }
+    }
+    return this.boardStates(nodeIds, project);
+  }
+
+  private async boardStates(nodeIds: string[], project: BoardProject): Promise<Map<string, ProjectItemState>> {
     const out = new Map<string, ProjectItemState>();
-    if (nodeIds.length === 0) return out;
-    const board = await this.boardSnapshot(project);
+    const board = await this.boards.snapshot(project);
     for (const id of nodeIds) {
       const item = board.byNode.get(id);
       if (item) out.set(id, { itemId: item.itemId, column: item.column });
     }
     return out;
   }
+
+  /** One GraphQL nodes query for a few cards (essential: a webhook hand-off depends on it). */
+  private async cardStates(nodeIds: string[], project: BoardProject): Promise<Map<string, ProjectItemState>> {
+    const out = new Map<string, ProjectItemState>();
+    const data = await this.graphql<{ nodes: Array<{ id?: string; projectItems?: { nodes?: Array<{ id: string; project?: { number?: number; owner?: { login?: string } }; fieldValueByName?: { name?: string } | null }> } } | null> }>(
+      `query cardStates($ids: [ID!]!, $field: String!) { nodes(ids: $ids) { ... on Issue { id projectItems(first: 5) { nodes { id project { number owner { ... on Organization { login } ... on User { login } } } fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }`,
+      { ids: nodeIds, field: project.statusField },
+      { essential: true },
+    );
+    for (const node of data.nodes ?? []) {
+      if (!node?.id) continue;
+      const item = node.projectItems?.nodes?.find((candidate) =>
+        candidate.project?.number === project.number && (candidate.project.owner?.login ?? "").toLowerCase() === project.owner.toLowerCase());
+      if (item) out.set(node.id, { itemId: item.id, column: item.fieldValueByName?.name ?? null });
+    }
+    return out;
+  }
+
 
   /**
    * CON-1778 (ui-ppc#144): who set the card's current status value on the
@@ -688,7 +650,7 @@ export class GitHubClient {
    */
   async projectBoardStates(project: BoardProject): Promise<Map<string, ProjectItemState>> {
     const out = new Map<string, ProjectItemState>();
-    for (const item of (await this.boardSnapshot(project)).items) {
+    for (const item of (await this.boards.snapshot(project)).items) {
       if (item.isIssue && item.nodeId) out.set(item.nodeId, { itemId: item.itemId, column: item.column });
     }
     return out;
@@ -696,137 +658,27 @@ export class GitHubClient {
 
   /** paperclip#435: every card of the project (REST), issues with their content. */
   async projectBoardItems(project: BoardProject): Promise<BoardItem[]> {
-    return (await this.boardSnapshot(project)).items;
+    return (await this.boards.snapshot(project)).items;
   }
 
-  private boards = new Map<string, Promise<BoardSnapshot>>();
-  private fieldLists = new Map<string, Promise<RestProjectField[]>>();
-
-  private projectRoot(project: BoardProject): string {
-    const kind = project.ownerType === "user" ? "users" : "orgs";
-    return `/${kind}/${encodeURIComponent(project.owner)}/projectsV2/${project.number}`;
-  }
-
-  private projectKey(project: BoardProject): string {
-    return `${project.ownerType}:${project.owner.toLowerCase()}#${project.number}:${project.statusField.toLowerCase()}`;
-  }
-
-  private notFound(project: BoardProject, error: unknown): unknown {
-    if (error instanceof GitHubError && error.status === 404) {
-      return new GitHubError("config_invalid", `GitHub project ${project.owner}#${project.number} was not found`, 404);
-    }
-    return error;
-  }
-
-  /** The fields of the project (REST), read once per client. */
-  private projectFields(project: BoardProject): Promise<RestProjectField[]> {
-    const key = this.projectKey(project);
-    let pending = this.fieldLists.get(key);
-    if (!pending) {
-      pending = this.paginate<RestProjectField>(`${this.projectRoot(project)}/fields?per_page=100`, 1000).catch((error: unknown) => {
-        this.fieldLists.delete(key);
-        throw this.notFound(project, error);
-      });
-      this.fieldLists.set(key, pending);
-    }
-    return pending;
-  }
-
-  private async statusFieldOf(project: BoardProject): Promise<RestProjectField> {
-    const wanted = project.statusField.trim().toLowerCase();
-    const field = (await this.projectFields(project)).find((f) => (textOf(f.name) ?? "").trim().toLowerCase() === wanted);
-    if (!field?.id) throw new GitHubError("config_invalid", `GitHub project ${project.owner}#${project.number} has no field "${project.statusField}"`);
-    return field;
-  }
-
-  /**
-   * paperclip#435: the whole board over REST (GET .../projectsV2/N/items,
-   * 100 per page, following the Link header), read once per client: the sync
-   * builds one client per pass, so every lookup of the pass reuses it. Only
-   * the status and parent fields are asked for; labels, title, author and
-   * state come with the issue content. Column moves made through this client
-   * update the snapshot, so it never contradicts what the plugin just did.
-   * No page cap: the board passed 2,000 items (2026-12-24, ui-ppc#116).
-   */
-  private boardSnapshot(project: BoardProject): Promise<BoardSnapshot> {
-    const key = this.projectKey(project);
-    let pending = this.boards.get(key);
-    if (!pending) {
-      pending = this.loadBoard(project).catch((error: unknown) => {
-        this.boards.delete(key);
-        throw this.notFound(project, error);
-      });
-      this.boards.set(key, pending);
-    }
-    return pending;
-  }
-
-  private async loadBoard(project: BoardProject): Promise<BoardSnapshot> {
-    const status = await this.statusFieldOf(project);
-    const parentField = (await this.projectFields(project)).find((f) => f.data_type === "parent_issue");
-    const fieldIds = [status.id, parentField?.id].filter((id) => id !== undefined && id !== null).join(",");
-    const raw = await this.paginate<RestProjectItem>(`${this.projectRoot(project)}/items?per_page=100&fields=${encodeURIComponent(fieldIds)}`, 100_000);
-    const items: BoardItem[] = [];
-    for (const entry of raw) {
-      if (!entry.node_id) continue;
-      const fields = entry.fields ?? [];
-      const statusValue = fields.find((f) => String(f.id) === String(status.id))?.value as { name?: string | { raw?: string } } | null | undefined;
-      const parentValue = parentField ? fields.find((f) => String(f.id) === String(parentField.id))?.value as { node_id?: string; number?: number; state?: string; repository_url?: string } | null | undefined : null;
-      const content = entry.content ?? null;
-      const isIssue = entry.content_type === "Issue" && Boolean(content?.node_id);
-      const parentRepo = repositoryFromUrl(parentValue?.repository_url);
-      items.push({
-        itemId: entry.node_id,
-        column: textOf(statusValue?.name) ?? null,
-        isIssue,
-        nodeId: content?.node_id ?? null,
-        number: content?.number ?? null,
-        repository: repositoryFromUrl(content?.repository_url),
-        state: (content?.state ?? "").toLowerCase(),
-        title: content?.title ?? "",
-        createdAt: content?.created_at ?? "",
-        labels: (content?.labels ?? []).map((l) => (typeof l === "string" ? l : l.name ?? "")).filter(Boolean),
-        author: content?.user?.login ? { login: content.user.login, isBot: content.user.type === "Bot" } : null,
-        parent: parentValue?.node_id && parentValue.number && parentRepo
-          ? { nodeId: parentValue.node_id, number: parentValue.number, repository: parentRepo, state: (parentValue.state ?? "").toLowerCase() }
-          : null,
-      });
-    }
-    const byNode = new Map<string, BoardItem>();
-    const byItem = new Map<string, BoardItem>();
-    for (const item of items) {
-      if (item.isIssue && item.nodeId) byNode.set(item.nodeId, item);
-      byItem.set(item.itemId, item);
-    }
-    return { items, byNode, byItem };
-  }
-
-  /** Snapshots already read by this client (a pending read is left alone). */
-  private async loadedBoards(): Promise<BoardSnapshot[]> {
-    const out: BoardSnapshot[] = [];
-    for (const pending of this.boards.values()) {
-      const board = await pending.catch(() => null);
-      if (board) out.push(board);
-    }
-    return out;
-  }
+  /** paperclip#435: the REST board snapshot of this client (board-snapshot.ts). */
+  private readonly boards = new BoardSnapshots({
+    paginate: (path, limit) => this.paginate(path, limit),
+    request: (method, path) => this.request(method, path),
+    notFound: (project, error) => (error instanceof GitHubError && error.status === 404
+      ? new GitHubError("config_invalid", `GitHub project ${project.owner}#${project.number} was not found`, 404)
+      : error),
+    configError: (message) => new GitHubError("config_invalid", message),
+  });
 
   /**
    * The project and status field node ids with the column options, for the
    * GraphQL column move. paperclip#435: read over REST (project + fields).
    */
   async projectMeta(project: BoardProject): Promise<ProjectMeta> {
-    let projectNode: { node_id?: string } | undefined;
-    try {
-      projectNode = await this.request<{ node_id?: string }>("GET", this.projectRoot(project));
-    } catch (error) {
-      throw this.notFound(project, error);
-    }
-    const field = await this.statusFieldOf(project).catch(() => null);
-    if (!projectNode?.node_id || !field?.node_id) throw new GitHubError("config_invalid", `GitHub project ${project.owner}#${project.number} or its field "${project.statusField}" was not found`);
-    const options = (field.options ?? []).flatMap((o) => (o.id && textOf(o.name) ? [{ id: o.id, name: textOf(o.name) as string }] : []));
-    return { projectId: projectNode.node_id, fieldId: field.node_id, options };
+    return this.boards.meta(project);
   }
+
 
   /** Adds an issue (by node id) to a Projects v2 board; returns the item id. */
   async addProjectItem(projectId: string, contentId: string): Promise<string> {
@@ -837,13 +689,7 @@ export class GitHubClient {
     const itemId = data.addProjectV2ItemById?.item?.id;
     if (!itemId) throw new GitHubError("provider_payload", "GitHub addProjectV2ItemById returned no item id");
     // paperclip#435: the snapshot learns the new card (no column yet).
-    for (const board of await this.loadedBoards()) {
-      if (board.byNode.has(contentId)) continue;
-      const item: BoardItem = { itemId, column: null, isIssue: true, nodeId: contentId, number: null, repository: null, state: "open", title: "", createdAt: "", labels: [], author: null, parent: null };
-      board.items.push(item);
-      board.byNode.set(contentId, item);
-      board.byItem.set(itemId, item);
-    }
+    await this.boards.learnAdded(contentId, itemId);
     return itemId;
   }
 
@@ -854,10 +700,6 @@ export class GitHubClient {
     );
     // paperclip#435: the snapshot follows the move this client just made.
     const column = meta.options.find((o) => o.id === optionId)?.name;
-    if (column === undefined) return;
-    for (const board of await this.loadedBoards()) {
-      const item = board.byItem.get(itemId);
-      if (item) item.column = column;
-    }
+    if (column !== undefined) await this.boards.learnColumn(itemId, column);
   }
 }

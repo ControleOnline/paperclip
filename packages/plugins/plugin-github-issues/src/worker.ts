@@ -11,6 +11,7 @@ import { SyncEngine, linkScope } from "./sync-engine.js";
 import { parseWebhook, verifySignature, type WebhookHint } from "./webhook.js";
 import { Watchdog } from "./watchdog.js";
 import { RateBudget } from "./rate-budget.js";
+import { WebhookPromotionGate } from "./backlog-promotion.js";
 
 export interface GitHubIssuesPluginOptions {
   fetch?: FetchLike;
@@ -68,6 +69,7 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
     }
     return budget;
   };
+  const webhookPromotion = new WebhookPromotionGate(() => now().getTime());
   const pendingHints = new Map<string, Map<string, { hint: WebhookHint; verified: boolean }>>();
 
   function deferHint(companyId: string, hint: WebhookHint, verified: boolean): void {
@@ -413,7 +415,10 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
           engine.health.webhookVerified = verified;
           const outcome = await engine.applyHint(hint);
           // #262: a card leaving the last watched column can free the board (never throws).
-          await engine.promoteBacklog();
+          // paperclip#435: promotion reads the whole board (REST), so a webhook
+          // runs it only for an event that can free a column, at most once per
+          // WEBHOOK_PROMOTION_INTERVAL_MS; the 15-minute sync runs it anyway.
+          if (webhookPromotion.allow(companyId, hint.eventType)) await engine.promoteBacklog();
           return outcome;
         });
       }

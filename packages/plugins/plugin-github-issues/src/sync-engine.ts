@@ -350,15 +350,17 @@ export class SyncEngine {
     return list.length === 0 || list.some((r) => normalizeName(r) === normalizeName(repository));
   }
 
-  private async loadProjectStates(entries: RawEntry[]): Promise<void> {
+  private async loadProjectStates(entries: RawEntry[], wholeBoard = false): Promise<void> {
     const project = this.deps.config.project;
     if (!project) return;
     const ids = entries.map((e) => e.raw.node_id).filter((id): id is string => typeof id === "string" && !this.projectCache.has(id));
     if (ids.length === 0) return;
-    // #280 / paperclip#435: the client reads the whole board once per pass
-    // over REST (core budget) and answers every lookup from it. A GraphQL
-    // refusal no longer stops the poll before admission and hand-off.
-    const states = await this.deps.client.projectStates(ids, project);
+    // #280 / paperclip#435: the poll reads the whole board once per pass over
+    // REST (core budget) and every later lookup of the pass reuses it, so a
+    // GraphQL refusal no longer stops the poll before admission and hand-off.
+    // A webhook asks only for its card (client.projectStates: 1 GraphQL point)
+    // and never pages the board.
+    const states = wholeBoard ? await this.deps.client.projectBoardStates(project) : await this.deps.client.projectStates(ids, project);
     for (const id of ids) {
       const state = states.get(id);
       if (state) this.projectCache.set(id, state);
@@ -791,7 +793,7 @@ export class SyncEngine {
         const raws = await this.deps.client.listIssues(repository, { since, labels: this.deps.config.labels, state: incremental ? "all" : "open" });
         entries.push(...raws.map((raw) => ({ raw, repository: repositoryOf(raw, repository) })));
       }
-      await this.loadProjectStates(entries);
+      await this.loadProjectStates(entries, true);
       await this.labelMergedPrIssues(entries);
       await this.labelDatabaseChanges(entries);
       await this.autoAddLabelledToProject(entries);

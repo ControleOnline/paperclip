@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { WEBHOOK_PROMOTION_INTERVAL_MS, WebhookPromotionGate } from "../src/backlog-promotion.js";
 import { GitHubClient, GitHubError } from "../src/github-client.js";
 import { GRAPHQL_RESERVE_POINTS, RateBudget } from "../src/rate-budget.js";
 import { createEnv } from "./env.js";
@@ -74,7 +75,8 @@ describe("board read over REST (paperclip#435 rule 1)", () => {
     const client = new GitHubClient(API, "t0ken", (u, i) => fake.fetch(u, i), async () => {});
     const meta = await client.projectMeta(PROJECT);
     expect(meta).toMatchObject({ projectId: "proj-node", fieldId: "field-status" });
-    const before = await client.projectStates([issue.node_id], PROJECT);
+    // A sync pass reads the whole board first; later lookups come from it.
+    const before = await client.projectBoardStates(PROJECT);
     await client.setProjectColumn(meta, before.get(issue.node_id)!.itemId, "opt-Working");
     expect((await client.projectStates([issue.node_id], PROJECT)).get(issue.node_id)?.column).toBe("Working");
     expect(fake.graphqlQueries()).toHaveLength(0);
@@ -184,5 +186,93 @@ describe("usage is measured per resource and operation (paperclip#435 rule 3)", 
     const usage = finished().at(-1)?.githubUsage as { byResource: Record<string, { requests: number }>; byOperation: Record<string, unknown> };
     expect(usage.byResource.core?.requests).toBeGreaterThan(0);
     expect(Object.keys(usage.byOperation)).toContain("GET /projects/:owner/:n/items");
+  });
+});
+
+// QA on PR #441: the client (and its board snapshot) lives for one webhook, so
+// a per-client snapshot made every webhook page the whole board over REST
+// (~25 core requests on 2,400 cards, 50-95 webhooks/h). A webhook now looks up
+// only its card, and promotion runs only when an event can free a column.
+describe("a webhook never pages the board (paperclip#435, QA on PR #441)", () => {
+  const boardPages = (env: { fake: FakeGitHub }) => env.fake.requests.filter((r) => r.method === "GET" && r.url.includes("/projectsV2/7/items"));
+
+  async function promotionEnv() {
+    const env = await createEnv({
+      syncMode: "bidirectional",
+      labels: [],
+      repositories: [],
+      runMode: "symphony_compatible",
+      openStatuses: ["Ready", "Working"],
+      project: { number: 7, columns: COLUMNS },
+      routing: { triageAgentId: "agent-triage", rules: [{ kind: "repository", match: `${OWNER}/app`, agentId: "agent-dev" }] },
+      backlogPromotion: { enabled: true },
+    });
+    env.fake.projectOptions = COLUMNS.map((name) => ({ id: `opt-${name}`, name }));
+    return env;
+  }
+
+  function webhook(env: Awaited<ReturnType<typeof promotionEnv>>, event: string, body: unknown, id: string) {
+    return env.plugin.definition.onWebhook!({ endpointKey: "github", headers: { "X-GitHub-Event": event }, rawBody: JSON.stringify(body), requestId: id });
+  }
+
+  it("a webhook for a card on the board reads its column with one GraphQL nodes query and no board page", async () => {
+    const env = await promotionEnv();
+    const gh = env.fake.addIssue({ number: 1, title: "Ready card", labels: ["agent:developer"] });
+    env.fake.setColumn(1, "Ready");
+    await env.sync();
+    expect((await env.issues())[0]?.assigneeAgentId).toBe("agent-dev");
+    env.fake.requests.length = 0;
+    await webhook(env, "issue_comment", { action: "created", issue: gh, comment: { id: 1, body: "hi" }, repository: { name: "app", full_name: `${OWNER}/app`, owner: { login: OWNER } }, organization: { login: OWNER } }, "w1");
+    expect(env.fake.graphqlQueries().filter((r) => String((r.body as { query?: string }).query).includes("nodes(ids:"))).toHaveLength(1);
+    expect(boardPages(env)).toHaveLength(0);
+  });
+
+  it("with GraphQL refused the card lookup falls back to the REST board instead of failing", async () => {
+    const env = await promotionEnv();
+    const gh = env.fake.addIssue({ number: 1, title: "Ready card", labels: ["agent:developer"] });
+    env.fake.setColumn(1, "Ready");
+    await env.sync();
+    env.fake.graphqlRateLimited = true;
+    env.fake.requests.length = 0;
+    await webhook(env, "issue_comment", { action: "created", issue: gh, comment: { id: 1, body: "hi" }, repository: { name: "app", full_name: `${OWNER}/app`, owner: { login: OWNER } }, organization: { login: OWNER } }, "w1");
+    expect(env.fake.graphqlQueries().length).toBeGreaterThan(0);
+    expect(boardPages(env).length).toBeGreaterThan(0);
+    expect((await env.issues())[0]?.assigneeAgentId).toBe("agent-dev");
+  });
+
+  it("promotion runs for a card move at most once per interval and never for a comment", async () => {
+    const env = await promotionEnv();
+    const gh = env.fake.addIssue({ number: 1, title: "Backlog card" });
+    env.fake.setColumn(1, "Backlog");
+    await env.sync();
+    // The sync itself promotes the idle board's package; put it back.
+    expect(env.fake.columns.get(gh.node_id)).toBe("Ready");
+    env.fake.setColumn(1, "Backlog");
+    const issue = { action: "created", issue: gh, comment: { id: 1, body: "hi" }, repository: { name: "app", full_name: `${OWNER}/app`, owner: { login: OWNER } }, organization: { login: OWNER } };
+    const moved = { action: "edited", projects_v2_item: { content_node_id: gh.node_id, content_type: "Issue" }, organization: { login: OWNER } };
+    env.fake.requests.length = 0;
+    await webhook(env, "issue_comment", issue, "w1");
+    expect(boardPages(env)).toHaveLength(0);
+    expect(env.fake.columns.get(gh.node_id)).toBe("Backlog");
+    await webhook(env, "projects_v2_item", moved, "w2");
+    expect(boardPages(env).length).toBeGreaterThan(0);
+    expect(env.fake.columns.get(gh.node_id)).toBe("Ready");
+    env.fake.setColumn(1, "Backlog");
+    env.fake.requests.length = 0;
+    await webhook(env, "projects_v2_item", moved, "w3");
+    expect(boardPages(env)).toHaveLength(0);
+    expect(env.fake.columns.get(gh.node_id)).toBe("Backlog");
+  });
+
+  it("the gate lets one promoting event through per interval and company", () => {
+    let at = 0;
+    const gate = new WebhookPromotionGate(() => at);
+    expect(gate.allow("co", "issue_comment")).toBe(false);
+    expect(gate.allow("co", null)).toBe(false);
+    expect(gate.allow("co", "projects_v2_item")).toBe(true);
+    expect(gate.allow("co", "issues")).toBe(false);
+    expect(gate.allow("other", "issues")).toBe(true);
+    at += WEBHOOK_PROMOTION_INTERVAL_MS;
+    expect(gate.allow("co", "issues")).toBe(true);
   });
 });

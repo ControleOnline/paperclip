@@ -40,7 +40,10 @@ Authentication (`authMode`):
   (read) and, for project columns, organization Projects (read/write).
 
 GitHub rate limits: the board (status, labels, parent of every card) is read through the REST Projects v2 API
-(`GET /orgs/<owner>/projectsV2/<n>/items`, core budget), once per sync and once per webhook that needs it. GraphQL is
+(`GET /orgs/<owner>/projectsV2/<n>/items`, core budget), once per sync. A webhook never pages the board: it reads only
+its card's column with one GraphQL `nodes` query (1 point; the REST board only when GraphQL is refused), and it runs the
+backlog promotion (which needs the whole board) only for `projects_v2_item` and `issues` events, at most once every 5
+minutes per company. GraphQL is
 used for column moves and a few reads REST does not offer (who set a status, the status history, the sub-issue walk);
 those reads stop when fewer than 500 GraphQL points are left, so the points go to column moves. When GitHub refuses a
 call (primary or secondary limit, or GraphQL `RATE_LIMITED`), the connector waits the time GitHub gave before calling
