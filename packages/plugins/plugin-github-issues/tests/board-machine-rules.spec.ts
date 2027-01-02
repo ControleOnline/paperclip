@@ -356,8 +356,38 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     expect(at(decision, 1).name).toBe("rcToInReview");
     expect(action(at(decision, 1), "handOff")).toMatchObject({ from: working, to: inReview });
     expect(at(decision, 2).name).toBe("rcToInReview");
-    expect(at(decision, 3).name).not.toBe("rcToInReview");
+    // paperclip#429: DevOps holding the task no longer keeps the card in Working.
+    expect(at(decision, 3).name).toBe("rcToInReview");
+    expect(at(decision, 4).name).toBe("rcToInReview");
+  });
+
+  it("paperclip#429: Working com gates + rc/* e task viva do DevOps vai a In Review sem tirar a task do DevOps; outro estágio segura; produção vai a Done", () => {
+    const rc = [...GATES, "agent:design-ux:accepted", "rc/1.0.32-rc.1"];
+    const decision = decideBoard(board([
+      item(1, { column: working, labels: rc, task: task({ status: "in_progress", assigneeRole: "devops", activeRun: true }) }),
+      item(2, { column: working, labels: rc, task: task({ status: "in_progress", assigneeRole: "devops", activeRun: false }) }),
+      item(3, { column: ready, labels: rc, task: task({ status: "todo", assigneeRole: "devops" }) }),
+      item(4, { column: working, labels: rc, task: task({ status: "in_progress", assigneeRole: "qa", activeRun: true }) }),
+      item(5, { column: working, labels: [...GATES, "agent:design-ux:accepted"], task: task({ status: "in_progress", assigneeRole: "devops", activeRun: true }) }),
+      item(6, { column: working, labels: [...rc, "agent:devops:production"], task: task({ status: "in_progress", assigneeRole: "devops", activeRun: true }) }),
+    ]), cfg());
+    for (const n of [1, 2, 3]) {
+      const t = at(decision, n);
+      expect(t.name).toBe("rcToInReview");
+      const off = action(t, "handOff");
+      expect(off).toMatchObject({ to: inReview, toRole: null });
+      expect(off?.stopExecution).toBeFalsy();
+      expect(kinds(t)).not.toContain("assign");
+    }
     expect(at(decision, 4).name).not.toBe("rcToInReview");
+    expect(at(decision, 5).name).not.toBe("rcToInReview");
+    expect(at(decision, 6).name).not.toBe("rcToInReview");
+    // Next pass: the card stays in In Review with DevOps; production then lands it in Done.
+    const held = item(1, { column: inReview, labels: rc, task: task({ status: "in_progress", assigneeRole: "devops", activeRun: true }) });
+    // Publication not due yet: In Review waits with DevOps holding the task.
+    expect(at(decideBoard(board([held], { lastPublicationAt: "2026-12-27T14:30:00.000Z" }), cfg()), 1).name).toBe("none");
+    const shipped = item(1, { column: inReview, labels: [...rc, "agent:devops:production"], task: task({ status: "in_progress", assigneeRole: "devops", activeRun: true }) });
+    expect(action(at(decideBoard(board([shipped]), cfg()), 1), "moveColumn")).toMatchObject({ to: done });
   });
 
   it("R11: publicação lê a regra vigente da configuração: horária sem aprovação até esvaziar, depois aprovação humana + domingo 09:00, com expiração explícita", () => {
