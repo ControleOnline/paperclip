@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import type { CostDataQualityItem, CostDataQualityReport } from "@paperclipai/shared";
 import { resolveCostDateRange, type CostDateRange } from "./cost-date-range.js";
 import { withAccountingReadSnapshot } from "./accounting-transaction.js";
+import { inferableBillingSql } from "./billing-inference.js";
 
 const PAGE_SIZE = 25;
 // A display distinction, never authority to acknowledge missing usage as zero.
@@ -17,11 +18,17 @@ export async function costDataQualityReport(db: Db, companyId: string, canRetry:
     const eventTo = period.to ? sql`and e.occurred_at <= ${period.to.toISOString()}::timestamptz` : sql``;
     const runFrom = period.from ? sql`and coalesce(r.finished_at,r.created_at) >= ${period.from.toISOString()}::timestamptz` : sql``;
     const runTo = period.to ? sql`and coalesce(r.finished_at,r.created_at) <= ${period.to.toISOString()}::timestamptz` : sql``;
+    // Partial receipts are settled charges, not gaps, so only unpriced or
+    // unknown-billing events are listed. An unknown event of a local CLI agent
+    // without an AI connection is explained as inferred billing instead.
+    const inferable = inferableBillingSql({ billingType: sql`e.billing_type`, provider: sql`e.provider`,
+      model: sql`e.model`, adapterType: sql`a.adapter_type` });
     const [events, runs] = await Promise.all([
       tx.execute<CostDataQualityItem & Record<string, unknown>>(sql`
         select e.id, e.heartbeat_run_id as "runId", e.agent_id as "agentId", a.name as "agentName", a.appearance as "agentAppearance",
           e.occurred_at::text as "occurredAt", e.provider, e.model,
-          case when e.billing_type = 'unknown' then 'unknown_billing'
+          case when ${inferable} then 'inferred_billing'
+            when e.billing_type = 'unknown' then 'unknown_billing'
             when e.model in ('unknown','') then 'missing_model' else 'missing_price' end as reason
         from cost_events e left join agents a on a.id = e.agent_id and a.company_id = e.company_id
         where e.company_id = ${companyId} ${eventFrom} ${eventTo}

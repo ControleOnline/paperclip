@@ -5,6 +5,8 @@ import { logger } from "../../middleware/logger.js";
 import { accountableUser } from "../native-runtime/provider-limit-resume.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "../workspace-source-restriction.js";
+import { activeIssueLimitAllows, readMaxActiveIssues } from "../heartbeat/active-issue-limit.js";
+import { activeIssueIds } from "./transient-failure-readmission.js";
 
 /**
  * A run that failed with `configuration_incomplete` (a missing secret, an
@@ -81,7 +83,7 @@ export async function requestConfigurationRecoveredRetry(db: Db, input: { compan
     .where(and(eq(issues.companyId, action.companyId), eq(issues.id, action.sourceIssueId)));
   if (!issue || issue.status !== "blocked" || issue.hiddenAt || issue.assigneeUserId || !issue.assigneeAgentId)
     return { requested: false, reason: "task_not_blocked" };
-  const [agent] = await db.select({ status: agents.status }).from(agents)
+  const [agent] = await db.select({ status: agents.status, runtimeConfig: agents.runtimeConfig }).from(agents)
     .where(and(eq(agents.companyId, action.companyId), eq(agents.id, issue.assigneeAgentId)));
   if (!agent || !DISPATCHABLE.includes(agent.status)) return { requested: false, reason: "agent_not_dispatchable" };
   const done = async (reason: string, extra: Record<string, unknown> = {}) => {
@@ -104,6 +106,11 @@ export async function requestConfigurationRecoveredRetry(db: Db, input: { compan
   if (!latest) return done("no_run");
   // Work already under way for the task needs no Retry.
   if (["queued", "running", "scheduled_retry"].includes(latest.status)) return { requested: false, reason: "task_busy" };
+  // ControleOnline fork (paperclip#211): the Retry never opens a task beside
+  // the agent's occupied maxActiveIssues slots; a later sweep retries it.
+  const limit = readMaxActiveIssues(agent.runtimeConfig) ?? 1;
+  if (!activeIssueLimitAllows(limit, await activeIssueIds(db, action.companyId, issue.assigneeAgentId), issue.id))
+    return { requested: false, reason: "agent_queue_full" };
   const actorId = await accountableUser(db, latest);
   if (!actorId) return done("no_accountable_user");
   try {

@@ -55,6 +55,7 @@ import {
 } from "./probe-diagnostics.js";
 import { createWorkspaceRestoreTeardown } from "@paperclipai/adapter-utils/workspace-restore-teardown";
 import { buildLocalAdapterTestProbeEnv } from "./probe-env.js";
+import { prepareLocalHostCommandGuard } from "./host-command-guard.js";
 import { detectClaudeLoginRequired, extractClaudeRetryNotBefore, isClaudeProviderQuotaError, isClaudeTransientUpstreamError, parseClaudeStreamJson } from "./parse.js";
 import { buildClaudeProbePermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./auth-check.js";
@@ -493,7 +494,14 @@ export function createClaudeAcpExecutor(options: ClaudeAcpExecutorOptions = {}):
       executionTarget: ctx.executionTarget,
       legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
     });
-    const config = buildClaudeAcpConfig(ctx.config, target?.kind === "remote" ? {} : process.env);
+    let config = buildClaudeAcpConfig(ctx.config, target?.kind === "remote" ? {} : process.env);
+    if (target?.kind !== "remote") {
+      // Local ACP runs share the orchestrator host: the same Bash tool guard as
+      // the CLI lane refuses installs, builds, typecheck, lint and test suites.
+      const env = { ...parseObject(config.env) };
+      await prepareLocalHostCommandGuard({ env, onLog: ctx.onLog });
+      config = { ...config, env };
+    }
     const versionFailure = await bundledClaudeCodeVersionFailure(ctx, config, target);
     if (versionFailure) return versionFailure;
     const result = await currentExecutor({ ...ctx, config });

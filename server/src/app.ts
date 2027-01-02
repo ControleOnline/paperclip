@@ -1077,6 +1077,8 @@ export async function createApp(
           {
             pluginWorkerManager: workerManager,
             manifest,
+            approveToolActionRequest: (input) => toolGateway.approveActionRequest(input),
+            declineToolActionRequest: (input) => toolGateway.declineActionRequest(input),
           },
         );
         hostServicesDisposers.set(pluginId, () => services.dispose());

@@ -55,7 +55,7 @@ const taskRetryIntentSchema = z.object({
   actorId: z.string().min(1), actorSource: z.enum(["local_implicit", "session", "board_key", "cloud_tenant"]).default("session"), strategy: z.enum(["evaluate", "continue", "fresh_isolated_workspace", "finalize_result"]),
   chatActionId: z.string().uuid().optional(), canonicalIntentId: z.string().uuid().optional(),
   queuedChatRequestId: z.string().uuid().optional(),
-  initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "reviewer_recovered", "configuration_recovered"]).optional(),
+  initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "reviewer_recovered", "transient_failure_readmitted", "configuration_recovered"]).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
 });
 export type TaskRetryIntent = z.infer<typeof taskRetryIntentSchema>;
@@ -245,9 +245,10 @@ type TaskRetryRequest = {
   retryAction?: "move_forward";
   /** Paperclip requests the user's Retry itself: after a restart lost an
    * unstarted turn, once a provider usage limit it waited on has reset, or
-   * once the reviewer a review escalation waited on can run again, or once
-   * the configuration a configuration escalation named was repaired. */
-  initiatedBy?: "restart_recovery" | "provider_limit_reset" | "reviewer_recovered" | "configuration_recovered";
+   * once the reviewer a review escalation waited on can run again, after
+   * a transient failure parked the task in blocked (ControleOnline paperclip#211),
+   * or once the configuration a configuration escalation named was repaired. */
+  initiatedBy?: "restart_recovery" | "provider_limit_reset" | "reviewer_recovered" | "transient_failure_readmitted" | "configuration_recovered";
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
     failedRunId: string; initiatedByUserId: string; retryIntentId?: string }) => Promise<{ actionId: string }>;
 };
@@ -258,6 +259,7 @@ function automaticRetryActor(input: Pick<TaskRetryRequest, "initiatedBy" | "acto
   return { actorType: "system" as const,
     actorId: input.initiatedBy === "restart_recovery" ? "restart-recovery"
       : input.initiatedBy === "reviewer_recovered" ? "reviewer-recovered"
+        : input.initiatedBy === "transient_failure_readmitted" ? "transient-failure-readmission"
         : input.initiatedBy === "configuration_recovered" ? "configuration-recovered" : "provider-limit-reset" };
 }
 

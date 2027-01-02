@@ -110,6 +110,28 @@ function agentPath(id: string, companyId?: string, suffix = "") {
   return withCompanyScope(`/agents/${encodeURIComponent(id)}${suffix}`, companyId);
 }
 
+export interface AgentScheduledRetrySummary {
+  runId: string;
+  issueId: string | null;
+  scheduledRetryAt: string | null;
+  scheduledRetryAttempt: number;
+  scheduledRetryReason: string | null;
+}
+
+export interface AgentScheduledRetriesResponse {
+  total: number;
+  runs: AgentScheduledRetrySummary[];
+}
+
+export interface AgentScheduledRetriesReleaseResult {
+  total: number;
+  promoted: number;
+  waiting: number;
+  gateSuppressed: number;
+  alreadyPromoted: number;
+  runs: Array<{ runId: string; issueId: string | null; outcome: string; message?: string }>;
+}
+
 export const agentsApi = {
   projectAccess: (id: string) => api.get<AgentProjectAccess>(`/agents/${id}/project-access`),
   addProjectAccess: (id: string, projectIds: string[]) => api.post<AgentProjectAccess>(`/agents/${id}/project-access`, { projectIds }),
@@ -194,6 +216,10 @@ export const agentsApi = {
   clearError: (id: string, companyId?: string) =>
     api.post<ClearAgentErrorResponse>(agentPath(id, companyId, "/clear-error"), {}),
   approve: (id: string, companyId?: string) => api.post<Agent>(agentPath(id, companyId, "/approve"), {}),
+  scheduledRetries: (id: string, companyId?: string) =>
+    api.get<AgentScheduledRetriesResponse>(agentPath(id, companyId, "/scheduled-retries")),
+  releaseScheduledRetries: (id: string, companyId?: string) =>
+    api.post<AgentScheduledRetriesReleaseResult>(agentPath(id, companyId, "/scheduled-retries/release"), {}),
   terminate: (id: string, companyId?: string) => api.post<Agent>(agentPath(id, companyId, "/terminate"), {}),
   remove: (id: string, companyId?: string) => api.delete<{ ok: true }>(agentPath(id, companyId)),
   listKeys: (id: string, companyId?: string) => api.get<AgentKey[]>(agentPath(id, companyId, "/keys")),

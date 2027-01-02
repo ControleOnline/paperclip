@@ -1,4 +1,11 @@
+import { parseDatabaseReview, type DatabaseReviewConfig } from "./database-review.js";
 import type { ImportBody, ReopenPolicy, RoutingRuleKind, RunMode, SyncMode } from "./types.js";
+import { parseGovernanceSource, type GovernanceSource } from "./governance.js";
+import { parseDesignPolicy, type DesignPolicy } from "./design.js";
+import { parseWatchdog, type WatchdogConfig } from "./watchdog.js";
+import { parsePackages, type PackagesConfig } from "./packaging.js";
+import { parseBacklogPromotion, type BacklogPromotionConfig } from "./backlog-promotion.js";
+import { parsePublicationRule, type PublicationRule } from "./board-machine.js";
 
 export interface SecretRef {
   type: "secret_ref";
@@ -19,10 +26,30 @@ export interface StateMappingEntry {
 export interface AdmissionConfig {
   /** Most open (todo + in_progress) imported tasks per agent; null = no limit. */
   maxOpenPerAgent: number | null;
+  /** Most live imported tasks across all agents; null = no global limit. Deploy and the exclusive agent bypass it. */
+  maxWorking: number | null;
   /** Labels or title words, highest priority first; a task takes the rank of its first match. */
   priority: string[];
   /** Agent (name or ID) whose active task stops every new admission to other agents. */
   exclusiveAgent: string | null;
+  /**
+   * Agents (names or IDs) in priority order, highest first. With
+   * stageGate "pipeline" an agent in the list receives a new task only while
+   * no agent before it has a live open task or a candidate waiting this poll,
+   * so one task runs to the end of the pipeline before the next one starts.
+   * With stageGate "priority" the list only orders admission and dispatch:
+   * every agent may hold its own task in parallel (#280). Agents outside
+   * the list are not gated either way.
+   */
+  stages: string[];
+  /** How admission.stages gates new tasks. Default "pipeline". */
+  stageGate: "pipeline" | "priority";
+  /**
+   * Each poll also wakes idle agents that already hold a todo task, in stage
+   * order, so a queue admitted earlier never waits for a GitHub change to
+   * move (#280). Default false.
+   */
+  dispatchOnPoll: boolean;
 }
 
 export interface RoutingRuleConfig {
@@ -32,11 +59,26 @@ export interface RoutingRuleConfig {
   enabled: boolean;
 }
 
+/** paperclip#348: "enforce" = the board machine decides; "shadow" = it only logs. */
+export type BoardMachineMode = "enforce" | "shadow";
+
 export interface TransitionMappingEntry {
   paperclipStatus: string;
   addLabels: string[];
   removeLabels: string[];
   column: string | null;
+  /**
+   * Hand-on/hand-off guards (#280): onlyAgents/excludeAgents match the
+   * assignee by name, URL key or ID; requireLabels must all be on the GitHub
+   * issue; fromColumns lists the project columns the move may start from
+   * (null = forward-only along project.columns). Labels and column apply
+   * together or not at all. Backlog/Blocked are human columns and are never
+   * moved out of, whatever fromColumns says.
+   */
+  onlyAgents: string[];
+  excludeAgents: string[];
+  requireLabels: string[];
+  fromColumns: string[] | null;
 }
 
 export interface WriteBackPolicy {
@@ -63,15 +105,23 @@ export interface ProjectConfig {
    * write-capable syncMode. Default false.
    */
   autoAddLabelled: boolean;
+  /**
+   * agents-brain-community#696: stage label put on an open issue without a
+   * stage label when a merged pull request references it (auto-add must be
+   * on). Empty turns it off.
+   */
+  mergedPrStageLabel: string;
 }
 
-export type AuthMode = "token" | "connection";
+export type AuthMode = "token" | "connection" | "app";
 
 export interface GitHubConnectorConfig {
   enabled: boolean;
   authMode: AuthMode;
   token: SecretRef | null;
   connectionId: string | null;
+  /** GitHub App auth: the App ID, its private key secret and (optional) the installation ID. */
+  app: { appId: string | null; installationId: string | null; privateKey: SecretRef | null };
   apiBaseUrl: string;
   webBaseUrl: string;
   host: string;
@@ -128,12 +178,43 @@ export interface GitHubConnectorConfig {
   /** GitHub logins the agents act as. They are not treated as human assignees. */
   agentLogins: string[];
   admission: AdmissionConfig;
+  backlogPromotion: BacklogPromotionConfig;
   allowAutoClose: boolean;
   wakeDebounceSeconds: number;
   reconcileBatchSize: number;
   pollOverlapMinutes: number;
   serviceAccountLogin: string | null;
   writeBack: WriteBackPolicy;
+  /**
+   * ControleOnline fork (#45): the governance board file that provides the
+   * status lists, repositories and admission. null = the panel alone.
+   */
+  governance: GovernanceSource | null;
+  /**
+   * Design/UX gate for tasks without UI (#268): the classifier that adds
+   * agent:design-ux:design-nao-aplicavel on admission. Optional: absent = defaults.
+   */
+  design?: DesignPolicy;
+  /** DBA stage for database changes (paperclip#416). Optional: absent = defaults. */
+  databaseReview?: DatabaseReviewConfig;
+  /**
+   * ControleOnline fork (#198): stalled-queue and status-drift alerts, with
+   * the hours (N) set per instance. Optional: absent = defaults.
+   */
+  watchdog?: WatchdogConfig;
+  /**
+   * ControleOnline fork (#311): loose issues with evident siblings are grouped
+   * under a parent issue. Optional: absent = defaults.
+   */
+  packages?: PackagesConfig;
+  /**
+   * paperclip#348: settings of the pure board decision machine. The
+   * publication rule in force, with its explicit expiry, and the mode:
+   * "enforce" (default) makes the machine the authority for the Working
+   * ceiling and for every hand-on/hand-off column; "shadow" only logs it
+   * (rollback switch).
+   */
+  boardMachine?: { publication: PublicationRule; mode: BoardMachineMode };
 }
 
 export interface ParsedConfig {
@@ -151,7 +232,13 @@ function str(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-function optStr(value: unknown): string | null {
+/** A numeric ID typed as text or number in the panel. */
+function idStr(value: unknown): string | null {
+  if (typeof value === "number" && Number.isFinite(value)) return String(Math.trunc(value));
+  return optStr(value);
+}
+
+export function optStr(value: unknown): string | null {
   const v = str(value);
   return v.length > 0 ? v : null;
 }
@@ -159,10 +246,15 @@ function optStr(value: unknown): string | null {
 function parseAdmission(value: unknown): AdmissionConfig {
   const raw = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
   const max = raw.maxOpenPerAgent;
+  const maxWorking = raw.maxWorking;
   return {
     maxOpenPerAgent: typeof max === "number" && Number.isInteger(max) && max > 0 ? max : null,
+    maxWorking: typeof maxWorking === "number" && Number.isInteger(maxWorking) && maxWorking > 0 ? maxWorking : null,
     priority: strings(raw.priority).map(normalizeName),
     exclusiveAgent: optStr(raw.exclusiveAgent),
+    stages: strings(raw.stages),
+    stageGate: raw.stageGate === "priority" ? "priority" : "pipeline",
+    dispatchOnPoll: raw.dispatchOnPoll === true,
   };
 }
 
@@ -188,7 +280,7 @@ function records(value: unknown): Record<string, unknown>[] {
   return value.filter((v): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v));
 }
 
-function strings(value: unknown): string[] {
+export function strings(value: unknown): string[] {
   const list = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
   return [...new Set(list.map(str).filter((v) => v.length > 0))];
 }
@@ -302,7 +394,17 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
   for (const entry of records(writeBackRaw.transitions)) {
     const paperclipStatus = str(entry.paperclipStatus);
     if (!paperclipStatus) continue;
-    const t = { paperclipStatus, addLabels: strings(entry.addLabels), removeLabels: strings(entry.removeLabels), column: optStr(entry.column) };
+    const fromColumns = strings(entry.fromColumns);
+    const t = {
+      paperclipStatus,
+      addLabels: strings(entry.addLabels),
+      removeLabels: strings(entry.removeLabels),
+      column: optStr(entry.column),
+      onlyAgents: strings(entry.onlyAgents),
+      excludeAgents: strings(entry.excludeAgents),
+      requireLabels: strings(entry.requireLabels).map(normalizeName),
+      fromColumns: fromColumns.length > 0 ? fromColumns : null,
+    };
     if (t.addLabels.length === 0 && t.removeLabels.length === 0 && !t.column) continue;
     transitions.push(t);
   }
@@ -317,6 +419,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
       statusField: str(projectRaw.statusField) || "Status",
       columns: strings(projectRaw.columns),
       autoAddLabelled: bool(projectRaw.autoAddLabelled, false),
+      mergedPrStageLabel: typeof projectRaw.mergedPrStageLabel === "string" ? normalizeName(projectRaw.mergedPrStageLabel) : "agent:qa",
     }
     : null;
 
@@ -324,9 +427,14 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
 
   const config: GitHubConnectorConfig = {
     enabled: bool(input.enabled, false),
-    authMode: pick(input.authMode, ["token", "connection"] as const, "token"),
+    authMode: pick(input.authMode, ["token", "connection", "app"] as const, "token"),
     token: isSecretRef(input.token) ? input.token : null,
     connectionId: optStr(input.connectionId),
+    app: {
+      appId: idStr(input.appId),
+      installationId: idStr(input.appInstallationId),
+      privateKey: isSecretRef(input.appPrivateKey) ? input.appPrivateKey : null,
+    },
     apiBaseUrl,
     webBaseUrl,
     host,
@@ -357,6 +465,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
     humanWorkStatuses: input.humanWorkStatuses === undefined ? ["working"] : strings(input.humanWorkStatuses).map(normalizeName),
     agentLogins: strings(input.agentLogins).map(normalizeName),
     admission: parseAdmission(input.admission),
+    backlogPromotion: parseBacklogPromotion(input.backlogPromotion, owner),
     allowAutoClose: bool(input.allowAutoClose, false),
     wakeDebounceSeconds: num(input.wakeDebounceSeconds, 60, 0, 3600),
     reconcileBatchSize: num(input.reconcileBatchSize, 25, 1, 100),
@@ -370,12 +479,33 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
       allowPaperclipClosure: bool(writeBackRaw.allowPaperclipClosure, false),
       transitions,
     },
+    governance: parseGovernanceSource(input.governance, owner, warnings),
+    design: parseDesignPolicy(input.design),
+    databaseReview: parseDatabaseReview(input.databaseReview),
+    watchdog: parseWatchdog(input.watchdog),
+    packages: parsePackages(input.packages),
+    boardMachine: {
+      publication: parsePublicationRule(obj(input.boardMachine).publication),
+      mode: obj(input.boardMachine).mode === "shadow" ? "shadow" : "enforce",
+    },
   };
 
+  const rawAdmission = obj(input.admission);
+  if (rawAdmission.maxWorking !== undefined && rawAdmission.maxWorking !== null && rawAdmission.maxWorking !== "") {
+    const value = rawAdmission.maxWorking;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 50) {
+      errors.push("admission.maxWorking (Simultaneous tasks) must be an integer from 1 to 50, or empty for no global limit");
+    }
+  }
   if (config.enabled) {
     if (!config.owner || !NAME.test(config.owner)) errors.push("owner (GitHub organization or user) is required");
     if (config.authMode === "token" && !config.token) errors.push("token must reference the company secret that holds a GitHub token");
     if (config.authMode === "connection" && !config.connectionId) errors.push("connectionId is required for connection auth");
+    if (config.authMode === "app") {
+      if (!config.app.appId || !/^\d+$/.test(config.app.appId)) errors.push("appId (the numeric GitHub App ID) is required for app auth");
+      if (!config.app.privateKey) errors.push("appPrivateKey must reference the company secret that holds the GitHub App private key (.pem)");
+      if (config.app.installationId && !/^\d+$/.test(config.app.installationId)) errors.push("appInstallationId must be numeric");
+    }
     if (!config.deliveryAgent && !config.defaultAgentId && !config.triageAgentId) {
       errors.push("routing.deliveryAgent is required so every import has an assignee");
     }

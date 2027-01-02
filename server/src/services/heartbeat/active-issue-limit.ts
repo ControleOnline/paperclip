@@ -33,6 +33,11 @@ export async function listActiveIssueIdsForAgent(db: Db, agentId: string, except
  * run ended without completing it kept its slot, or was not counted, and the agent
  * ended up with a second in_progress task. The move is guarded (it re-checks the
  * state in the same statement), keeps the issue and its history, and is logged.
+ *
+ * An issue with a scheduled monitor (monitorNextCheckAt set) is not orphaned: it is
+ * waiting on purpose and the monitor tick wakes it. The tick only picks in_progress
+ * or in_review issues, so moving it to todo silently killed the monitor (#348).
+ * Such an issue has no live run, so it already does not count as an active slot.
  */
 export async function releaseOrphanActiveIssues(db: Db, agentId: string, exceptIssueId?: string): Promise<string[]> {
   const publications: ActivityPublication[] = [];
@@ -47,6 +52,7 @@ export async function releaseOrphanActiveIssues(db: Db, agentId: string, exceptI
       eq(issues.assigneeAgentId, agentId),
       eq(issues.status, "in_progress"),
       isNull(issues.assigneeUserId),
+      isNull(issues.monitorNextCheckAt),
       exceptIssueId ? ne(issues.id, exceptIssueId) : undefined,
       notExists(sql`(select 1 from heartbeat_runs live where live.company_id = ${issues.companyId}
         and live.status in ('queued', 'running', 'scheduled_retry')

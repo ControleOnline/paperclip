@@ -59,6 +59,7 @@ import { logger } from "../../middleware/logger.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
+import { restoreDueModelFallbacks } from "../model-fallback.js";
 import type { Db } from "@paperclipai/db";
 import type { issueService } from "../issues.js";
 import type { createHeartbeatQueue } from "./queue.js";
@@ -1358,6 +1359,9 @@ export function createHeartbeatScheduling(
 
   async function tickAgentTimers(now = new Date(), canContinue: () => boolean = () => true) {
     if (!canContinue() || (await getSchedulingSuppression(true)).suppressed) return { checked: 0, enqueued: 0, skipped: 0 };
+    // #247: put agents back on their primary model once its limit reset, even with no run finishing.
+    await restoreDueModelFallbacks(db, now).catch((err: unknown) =>
+      logger.warn({ err }, "model fallback restore sweep failed"));
     let checked = 0, enqueued = 0, skipped = 0;
     for (const { agent, intervalSec } of await eligibleTimerAgents()) {
       if (!canContinue()) break;

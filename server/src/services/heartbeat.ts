@@ -342,6 +342,7 @@ import {
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
+import { AdapterChangedDuringStartupError, adapterChangedRetryWake } from "./adapter-changed-startup.js";
 import { deferUndeliveredCommentsOfStaleRun } from "./heartbeat/stale-comment-continuation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 
@@ -358,6 +359,7 @@ import {
   startAdapterExecutionTargetPaperclipBridge,
 } from "@paperclipai/adapter-utils/execution-target";
 import { agentInstructionWorkingCopyService } from "./agent-instruction-working-copies.js";
+import { createSilentRunStop } from "./heartbeat/silent-run-stop.js";
 
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -1085,6 +1087,8 @@ export function heartbeatService(
     promoteDueScheduledRetries,
     nextScheduledRetryAt,
     retryScheduledRetryNow,
+    listAgentScheduledRetries,
+    retryAgentScheduledRetriesNow,
     scheduleBoundedRetry,
   } = createHeartbeatRetries(db, {
     hasCaseHandoffForRun: async (run) => Boolean(await pendingCaseHandoffForRun(db, run.id, run.companyId)),
@@ -1770,6 +1774,11 @@ export function heartbeatService(
     });
   }
 
+  const stopSilentRuns = createSilentRunStop(db, {
+    buildRunOutputSilence: (run, now) => recovery.buildRunOutputSilence(run, now),
+    cancelRun: (runId, reason, options) => cancelRunInternal(runId, reason, options),
+  });
+
   async function reconcileTaskWatchdogs(opts?: Parameters<typeof taskWatchdogs.reconcileTaskWatchdogs>[0]) {
     return taskWatchdogs.reconcileTaskWatchdogs({
       ...opts,
@@ -2233,7 +2242,7 @@ export function heartbeatService(
       // execute a newly selected adapter under a previous adapter's claim.
       const selectedAdapter = claimedAdapterType(run);
       if (selectedAdapter && selectedAdapter !== agent.adapterType) {
-        throw new Error("Agent adapter changed during startup; start a new turn with the updated agent.");
+        throw new AdapterChangedDuringStartupError(selectedAdapter, agent.adapterType);
       }
 
       const dispatchIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
@@ -3240,6 +3249,23 @@ export function heartbeatService(
       } else {
         delete context.paperclipScratch;
       }
+      if (!executionTarget || executionTarget.kind === "local") {
+        // Local adapters share the orchestrator host. The server always sets
+        // this key from the instance setting (absent = on), overriding any
+        // agent config value, so an agent cannot turn the host command guard
+        // off by itself. A settings read error keeps the guard on.
+        const hostCommandGuardEnabled = await instanceSettings
+          .getGeneral()
+          .then((general) => general.hostCommandGuard !== false)
+          .catch(() => true);
+        runtimeConfig = {
+          ...runtimeConfig,
+          env: {
+            ...parseObject(runtimeConfig.env),
+            PAPERCLIP_HOST_COMMAND_GUARD: hostCommandGuardEnabled ? "on" : "off",
+          },
+        };
+      }
       if (issueId && (!executionTarget || executionTarget.kind === "local")) {
         await recordLegacyCaseHandoffCleanupIntent(db, { runId: run.id, issueId, controllerBootId: legacyControllerBootId, scratch: runScratch });
       }
@@ -4075,6 +4101,18 @@ export function heartbeatService(
           eventMessage: "stale execution continuation cancelled before dispatch",
           suppressImmediateRecovery: true,
         });
+      } else if (outerErr instanceof AdapterChangedDuringStartupError) {
+        // agents-brain-community#532: the model fallback switched the adapter
+        // while this run was starting. Not an agent failure: cancel the run
+        // (the agent stays idle) and wake its task once on the current adapter.
+        await cancelRunInternal(run.id, outerErr.message, {
+          errorCode: outerErr.code,
+          eventMessage: "agent adapter changed during startup; run restarts on the current adapter",
+          suppressImmediateRecovery: true,
+        });
+        const wake = adapterChangedRetryWake(run, { claimed: outerErr.claimedAdapter, current: outerErr.currentAdapter });
+        if (wake) await enqueueWakeup(run.agentId, wake).catch(error =>
+          logger.warn({ err: error, runId: run.id }, "could not wake the task after an adapter change during startup"));
       } else if (outerErr instanceof AgentDirectoryPreparationDeferral && await finalizeAgentDirectoryBusyDeferral(run, outerErr)
         .catch(deferralErr => {
           logger.error({ err: deferralErr, runId }, "failed to finalize agent-directory deferral");
@@ -4723,7 +4761,11 @@ export function heartbeatService(
         async () => !(await getSchedulingSuppression(true)).suppressed),
     registerActiveRunSilenceWork: (coordinator: Parameters<typeof recovery.registerActiveRunSilenceWork>[0], canRun: () => boolean) =>
       recovery.registerActiveRunSilenceWork(coordinator, () => canRun() && readTaskDrain(new Date()) === null,
-        async scope => recovery.scanSilentActiveRuns({ ...scope, issueCreatedAtGte: await getWorktreeExecutionCutoff() }),
+        async scope => {
+          // #305: a run silent past the stop limit frees its slot before the watchdog files its evaluation.
+          await stopSilentRuns({ companyId: scope?.companyId, runId: scope?.runId }).catch((err: unknown) => logger.warn({ err }, "silent run stop pass failed"));
+          return recovery.scanSilentActiveRuns({ ...scope, issueCreatedAtGte: await getWorktreeExecutionCutoff() });
+        },
         async () => !(await getSchedulingSuppression(true)).suppressed),
     registerDeferredReceiptWork: (coordinator: Parameters<typeof registerDeferredReceiptWork>[1], canRun: () => boolean) =>
       registerDeferredReceiptWork(db, coordinator, {
@@ -4776,6 +4818,8 @@ export function heartbeatService(
       }, () => canRun() && readTaskDrain(new Date()) === null),
     promoteDueScheduledRetries,
     retryScheduledRetryNow,
+    listAgentScheduledRetries,
+    retryAgentScheduledRetriesNow,
 
     resumeQueuedRuns,
 

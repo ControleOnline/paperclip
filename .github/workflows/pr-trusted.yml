@@ -25,7 +25,8 @@ concurrency:
 
 jobs:
   gate:
-    uses: paperclipai/paperclip/.github/workflows/ci-routing.yml@master
+    # Controle Online fork: route with this checkout's ci-routing.yml, not upstream master.
+    uses: ./.github/workflows/ci-routing.yml
 
   test_selection:
     name: Select Vitest files

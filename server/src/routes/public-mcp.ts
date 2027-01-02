@@ -85,9 +85,15 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     if (req.headers.origin && req.headers.origin !== origin) { res.status(403).json({ error: "Invalid origin" }); return; }
     const token = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
     let principal;
-    try { if (!token) throw new Error(); principal = await oauth.authenticate(token); }
-    catch {
-      res.setHeader("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadata}", scope="${agentConnection ? "paperclip:agent" : "paperclip:read paperclip:write paperclip:configure"}", error="invalid_token"`);
+    try { if (!token) throw new McpOAuthError("invalid_token", "Missing bearer token.", 401); principal = await oauth.authenticate(token); }
+    catch (error) {
+      const rejected = error instanceof McpOAuthError;
+      // #192: a server-side failure is not a revocation. Answer 503 so the client
+      // keeps its token and retries; only authorization decisions answer 401.
+      void oauth.recordAccessFailure?.(rejected ? error.diagnostic ?? { cause: token ? "token_unknown" : "token_missing" } : { cause: "internal_error" });
+      if (!rejected) { res.setHeader("Retry-After", "5"); res.status(503).json({ error: "temporarily_unavailable" }); return; }
+      // offline_access in the challenge makes standard clients ask for a refresh token.
+      res.setHeader("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadata}", scope="${agentConnection ? "paperclip:agent" : "paperclip:read paperclip:write paperclip:configure offline_access"}", error="invalid_token"`);
       res.status(401).json({ error: "invalid_token" }); return;
     }
     if (req.method !== "POST") { res.setHeader("Allow", "POST"); res.status(405).end(); return; }
@@ -245,6 +251,13 @@ export function publicMcpManagementRoutes(oauth: PublicMcpOAuth, agentOAuth?: Pu
   router.delete("/mcp/connections/:id", realUser, sameOrigin, async (req, res) => {
     if (!z.uuid().safeParse(req.params.id).success) throw new McpOAuthError("invalid_request", "Invalid connection ID.");
     await oauth.revokeConnection(String(req.params.id), req.actor.userId!); res.status(204).end();
+  });
+  // Remove one organization from the signed-in person's own connection (#167).
+  // The grant lookup is keyed by the session user, so another person's connection
+  // is indistinguishable from a missing one. Removing the last one revokes it.
+  router.delete("/mcp/connections/:id/companies/:companyId", realUser, sameOrigin, async (req, res) => {
+    if (!z.uuid().safeParse(req.params.id).success || !z.uuid().safeParse(req.params.companyId).success) throw new McpOAuthError("invalid_request", "Invalid connection or organization ID.");
+    res.json(await oauth.removeConnectionCompany(String(req.params.id), req.actor.userId!, String(req.params.companyId)));
   });
   router.use(["/mcp", "/dot-mcp"], oauthErrors);
   return router;

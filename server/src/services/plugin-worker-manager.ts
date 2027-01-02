@@ -1023,10 +1023,11 @@ export function createPluginWorkerHandle(
   }
   let nextRequestId = 1;
   const activeInvocations = new Map<string, ActiveInvocation>();
-  // Host-issued ids of running `runJob` calls. A scheduled job acts for the
-  // plugin's configured companies, outside any single company invocation. Its
-  // nested host calls echo this id, so they resolve like proactive calls even
-  // while event or action invocations of the same worker are active (#49).
+  // Host-issued ids of running `runJob` and `handleWebhook` calls. A scheduled
+  // job or an inbound webhook acts for the plugin's configured companies,
+  // outside any single company invocation. Its nested host calls echo this id,
+  // so they resolve like proactive calls even while event or action
+  // invocations of the same worker are active (#49, paperclip#348).
   const jobInvocations = new Set<string>();
   // Host-owned execute routes, keyed by the host-issued invocation id. Only an
   // `environmentExecute` call with a log sink registers a route here. The
@@ -3721,7 +3722,7 @@ export function createPluginWorkerHandle(
       const timeout = resolveRpcCallTimeoutMs(timeoutMs, rpcTimeoutMs);
       const invocationScope = deriveInvocationScope(method, params);
       const invocation = invocationScope ? registerInvocation(invocationScope) : null;
-      const jobInvocationId = !invocation && method === "runJob" ? randomUUID() : null;
+      const jobInvocationId = !invocation && (method === "runJob" || method === "handleWebhook") ? randomUUID() : null;
       if (jobInvocationId) jobInvocations.add(jobInvocationId);
       if (invocation && startupContextId) activeInvocations.get(invocation.id)!.startupContextId = startupContextId;
       // Register the host-owned execute route only for an execute call that

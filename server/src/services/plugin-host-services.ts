@@ -7,6 +7,7 @@ import { createLiveRunEventRedactor } from "./live-run-event-redaction.js";
 import { projectInstanceSecretService } from "./project-instance-secrets.js";
 import { pluginAgentRuntimeState, pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
+import { executionHeldIssueIds } from "./execution-blocker.js";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -17,6 +18,7 @@ import {
   costEvents,
   heartbeatRuns,
   invites,
+  issueRelations,
   issues as issuesTable,
   pluginLogs,
   principalPermissionGrants,
@@ -77,6 +79,7 @@ import {
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
 import { createDbPluginConnectionTokens } from "./plugin-connection-tokens.js";
 import { logActivity } from "./activity-log.js";
+import { createPluginToolActionApproval, type PluginToolActionApprovalDeps } from "./plugin-tool-action-approval.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -670,6 +673,9 @@ export function buildHostServices(
     pluginWorkerManager?: PluginWorkerManager;
     manifest?: import("@paperclipai/shared").PaperclipPluginManifestV1;
     heartbeatRuntimeEnv?: Record<string, string | undefined>;
+    /** Tool gateway review paths for `tool.actions.approve` (fork #127). */
+    approveToolActionRequest?: PluginToolActionApprovalDeps["approveToolActionRequest"];
+    declineToolActionRequest?: PluginToolActionApprovalDeps["declineToolActionRequest"];
   } = {},
 ): HostServices & { dispose(): void } {
   const registry = pluginRegistryService(db);
@@ -900,6 +906,34 @@ export function buildHostServices(
     return null;
   };
 
+  // agents-brain-community#678: plugins see whether a recovery action holds a
+  // task's execution, so a held todo does not reserve a board slot.
+  // paperclip#348 (CON-1558): a todo blocked by an open blocker is refused by
+  // requestWakeup ("Issue is blocked by unresolved blockers"), so it cannot run
+  // either: app-community#2331 held the 5th Working slot from Ready for hours
+  // while every dispatch wake was refused. Flag it held like a recovery hold.
+  const todoBlockedIssueIds = async (companyId: string, rows: Issue[]): Promise<Set<string>> => {
+    const todoIds = rows.filter((r) => r.status === "todo").map((r) => r.id);
+    if (!todoIds.length) return new Set();
+    const blocked = await db.selectDistinct({ issueId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .innerJoin(issuesTable, eq(issueRelations.issueId, issuesTable.id))
+      .where(and(
+        eq(issueRelations.companyId, companyId),
+        eq(issueRelations.type, "blocks"),
+        inArray(issueRelations.relatedIssueId, todoIds),
+        sql`${issuesTable.status} <> 'done'`,
+      ));
+    return new Set(blocked.map((r) => r.issueId));
+  };
+  const withExecutionHeld = async (companyId: string, rows: Issue[]): Promise<Issue[]> => {
+    const [held, blocked] = await Promise.all([
+      executionHeldIssueIds(db, companyId, rows.map((r) => r.id)),
+      todoBlockedIssueIds(companyId, rows),
+    ]);
+    return rows.map((r) => ({ ...r, executionHeld: held.has(r.id) || blocked.has(r.id) }));
+  };
+
   const applyWindow = <T>(rows: T[], params?: { limit?: unknown; offset?: unknown }): T[] => {
     const offset = parseWindowValue(params?.offset) ?? 0;
     const limit = parseWindowValue(params?.limit);
@@ -1028,6 +1062,13 @@ export function buildHostServices(
       throw new Error(`actorUserId "${userId}" has viewer (read-only) access and cannot take this write action`);
     }
   };
+
+  const toolActionApproval = createPluginToolActionApproval({
+    db,
+    approveToolActionRequest: options.approveToolActionRequest,
+    declineToolActionRequest: options.declineToolActionRequest,
+    requireActiveHumanMember: (companyId, userId) => requireActiveHumanMember(companyId, userId),
+  });
 
   /**
    * Wake the assignee of a continuation issue after a plugin-relayed board-user
@@ -2051,10 +2092,11 @@ export function buildHostServices(
         // Push the non-member visibility predicate into the list query so private
         // issues are filtered at the SQL layer before they can reach a plugin.
         const readCondition = await issueReadSqlCondition(db, pluginIssuePrivacyActor);
-        return applyWindow(
+        const rows = applyWindow(
           (await issues.list(companyId, { ...(params as any), readCondition })) as Issue[],
           params,
         );
+        return withExecutionHeld(companyId, rows);
       },
       async get(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -2062,7 +2104,7 @@ export function buildHostServices(
         const issue = await issues.getById(params.issueId);
         if (!inCompany(issue, companyId)) return null;
         if (!(await pluginCanReadIssue(issue))) return null;
-        return issue as Issue;
+        return (await withExecutionHeld(companyId, [issue as Issue]))[0] ?? null;
       },
       async create(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -2134,9 +2176,22 @@ export function buildHostServices(
         if (patch.reviewerAgentId !== undefined) {
           const reviewerAgentId = typeof patch.reviewerAgentId === "string" && patch.reviewerAgentId ? patch.reviewerAgentId : null;
           delete patch.reviewerAgentId;
-          if (existing.executionState) throw new Error("Cannot change the reviewer of an issue with a review in progress");
-          const assigneeAgentId = typeof patch.assigneeAgentId === "string" ? patch.assigneeAgentId : existing.assigneeAgentId ?? null;
-          patch.executionPolicy = await pluginReviewerPolicy(existing.executionPolicy ?? null, reviewerAgentId, assigneeAgentId, companyId);
+          if (existing.executionState) {
+            // #266: asking for the reviewer the issue already has is not a
+            // change; drop it so the rest of the patch applies. A real change
+            // during a review still fails.
+            const currentReviewers = (normalizeIssueExecutionPolicy(existing.executionPolicy ?? null)?.stages ?? [])
+              .filter((stage) => stage.type === "review")
+              .flatMap((stage) => stage.participants.map((p) => (p as { agentId?: string | null }).agentId ?? null))
+              .filter((id): id is string => Boolean(id));
+            const unchanged = reviewerAgentId
+              ? currentReviewers.length === 1 && currentReviewers[0] === reviewerAgentId
+              : currentReviewers.length === 0;
+            if (!unchanged) throw new Error("Cannot change the reviewer of an issue with a review in progress");
+          } else {
+            const assigneeAgentId = typeof patch.assigneeAgentId === "string" ? patch.assigneeAgentId : existing.assigneeAgentId ?? null;
+            patch.executionPolicy = await pluginReviewerPolicy(existing.executionPolicy ?? null, reviewerAgentId, assigneeAgentId, companyId);
+          }
         }
         if (patch.originKind !== undefined) {
           patch.originKind = normalizePluginOriginKind(patch.originKind);
@@ -2803,6 +2858,17 @@ export function buildHostServices(
         });
 
         return { interaction: resolved as any, applied: true };
+      },
+      async listPendingToolActions(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        return toolActionApproval.listPending({ ...params, companyId });
+      },
+      async approveToolAction(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        requireInCompany("Issue", await issues.getById(params.issueId), companyId);
+        return toolActionApproval.approve({ ...params, companyId });
       },
       async listAttachments(params) {
         const companyId = ensureCompanyId(params.companyId);

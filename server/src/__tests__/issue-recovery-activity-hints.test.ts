@@ -6,26 +6,68 @@ import { expect, it, vi } from "vitest";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { trimWorkSignalStack, workSignalDebug } from "@paperclipai/db/work-signal-debug";
 import { issueService } from "../services/issues.js";
+import { LEGACY_CONTROLLER_LEASE_MS, LEGACY_CONTROLLER_RENEW_MS } from "../services/legacy-controller-lease.js";
 import { describeIssueRecovery, issueRecoveryFixture } from "./issue-recovery.test-fixture.js";
 import { seedRecoveryPopulation } from "./helpers/recovery-population.js";
 
 vi.hoisted(() => { process.env.PAPERCLIP_DEBUG_WORK_SIGNALS = "stranded-assignments:1,assigned-work-invariant:1"; });
+
+// The claim writes the lease with the database clock (clock_timestamp() + 60 s, wall time), and
+// the watch arms its local deadline as `controllerLeaseExpiresAt - Date.now()`. Under this test's
+// fake Date, simulated time runs minutes ahead of the database, so every run claimed after the
+// warm-up started with a negative deadline: it survived only if its immediate renewal returned
+// before the next advance step, otherwise it failed with controller_lease_lost (#692, shard log
+// at simulated 11:17 vs wall 11:09). Translate the claimed lease into simulated time, keeping its
+// real remaining duration; renewals and the database-side checks are unchanged.
+vi.mock("../services/legacy-controller-lease.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../services/legacy-controller-lease.js")>();
+  const wallNow = () => performance.timeOrigin + performance.now();
+  return {
+    ...original,
+    watchLegacyControllerLease: ((db, run, ...rest) => original.watchLegacyControllerLease(db,
+      run.controllerLeaseExpiresAt
+        ? { ...run, controllerLeaseExpiresAt: new Date(Date.now() + run.controllerLeaseExpiresAt.getTime() - wallNow()) }
+        : run,
+      ...rest)) as typeof original.watchLegacyControllerLease,
+  };
+});
 
 const MINUTE = 60_000;
 const measuring = Boolean(process.env.RECOVERY_ACTIVITY_REPORT);
 const report = (label: string, summary: unknown) => {
   if (process.env.RECOVERY_ACTIVITY_REPORT) appendFileSync(process.env.RECOVERY_ACTIVITY_REPORT, `${label} ${JSON.stringify(summary, null, 1)}\n`);
 };
+// Captured before the test fakes timers, so pacing below waits on the wall clock.
+const realSetTimeout = globalThis.setTimeout;
+const wallSleep = (ms: number) => new Promise<void>(resolve => { realSetTimeout(resolve, ms); });
+// Besides the claim translation above: the test fakes Date and setTimeout but not setInterval, so a run's lease deadline
+// (LEGACY_CONTROLLER_LEASE_MS, fake clock) and its renewal tick (LEGACY_CONTROLLER_RENEW_MS,
+// real setInterval) run on different clocks. If simulated time outruns the wall clock by more
+// than LEASE/RENEW (6x), a healthy run loses its lease before its first renewal
+// (controller_lease_lost): the run fails, is retried, and recovery fires the company-wide
+// signals this test asserts are absent. On loaded CI runners the unpaced loop ran at ~5-6x,
+// so the test failed with varying signatures (#692). Cap the speed-up with margin left for
+// the renewal UPDATE itself to commit.
+const MAX_SIMULATED_SPEEDUP = Math.floor(LEGACY_CONTROLLER_LEASE_MS / LEGACY_CONTROLLER_RENEW_MS / 1.5);
 const TASK_QUEUES = new Set(["stranded-assignments", "assigned-work-invariant", "resolved-dependencies", "stale-issue-locks"]);
 type Recorded = { at: number; topic: string; name: string; fields: Record<string, unknown> };
 
 describeIssueRecovery("recovery checks while runs are active in a staging-shaped company", () => {
   const state = issueRecoveryFixture({ meter: true });
 
+  // Wall-clock origin and simulated origin of the paced window; set when fake timers start.
+  let pace: { wall: number; simulated: number } | undefined;
+  async function step(ms: number) {
+    await vi.advanceTimersByTimeAsync(ms);
+    if (!pace) return;
+    const behind = (Date.now() - pace.simulated) / MAX_SIMULATED_SPEEDUP - (performance.now() - pace.wall);
+    if (behind > 0) await wallSleep(behind);
+  }
+
   async function advance(ms: number) {
     const until = Date.now() + ms;
     while (Date.now() < until) {
-      await vi.advanceTimersByTimeAsync(Math.min(1000, until - Date.now()));
+      await step(Math.min(1000, until - Date.now()));
       await Promise.allSettled([...state.passes]); await immediate();
     }
   }
@@ -114,6 +156,7 @@ describeIssueRecovery("recovery checks while runs are active in a staging-shaped
     const fake = await provider(f.companyId, workers);
     const events = record();
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    pace = { wall: performance.now(), simulated: Date.now() };
     await state.start({});
     await advance(10 * MINUTE);
     events.length = 0;
@@ -157,7 +200,7 @@ describeIssueRecovery("recovery checks while runs are active in a staging-shaped
           payload: { issueId, commentId: comment.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: "recovery-user",
           contextSnapshot: { issueId, taskId: issueId, commentId: comment.id, wakeCommentId: comment.id, source: "issue.comment",
             wakeReason: "issue_commented" } });
-        await vi.advanceTimersByTimeAsync(Math.floor(MINUTE / runsPerMinute / 4));
+        await step(Math.floor(MINUTE / runsPerMinute / 4));
       }
       for (let timer = 0; timer < timerRunsPerMinute; timer++) {
         await state.heartbeat.wakeup(workers[(minute * timerRunsPerMinute + timer) % workers.length]!, { source: "on_demand", triggerDetail: "manual",
@@ -181,6 +224,7 @@ describeIssueRecovery("recovery checks while runs are active in a staging-shaped
       agentWriteFailures: fake.failures.length,
       statementsPerSecondBy: Object.fromEntries(Object.entries(byCheck).map(([owner, count]) => [owner, Number((count / seconds).toFixed(1))])),
       instanceSettingsReads: settingsCallers };
+    pace = undefined;
     await fake.close();
     return summary;
   }

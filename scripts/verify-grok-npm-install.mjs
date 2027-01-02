@@ -12,7 +12,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packConcurrency, packStagedPackages, packTimings } from './pack-staged-packages.mjs';
-import { materializePublishManifest } from './prepare-bundled-package.mjs';
+import { PUBLISH_WORKSPACE_VERSION_ENV, materializePublishManifest } from './prepare-bundled-package.mjs';
 import { publicInstallClosure } from './public-install-closure.mjs';
 import { GROK_PUBLIC_INSTALL_IMAGE, GROK_PUBLIC_INSTALL_LIFECYCLE, assertInstalledNativeConsumerContinuity, assertNoBundledCodexPayloads, grokConsumerDockerArgs, grokPublicInstallVersion, installedClaudeProbeSource, installedCodexProbeSource, installedDaemonProbeSource, macNodeHeadersDirectory, macPublicInstallLifecycleProfile, macInstalledStartupProbeSource, runMacInitialInstallWithDiagnostics } from './grok-public-install-sandbox.mjs';
 import { startPrefetch, stopPrefetches } from './prefetch-child.mjs';
@@ -205,6 +205,9 @@ const env = { ...process.env, NODE_PATH: '', ...(process.env.PAPERCLIP_PUBLIC_IN
 const run = (cmd, args, cwd = root) => execFileSync(cmd, args, { cwd, env, stdio: 'pipe', maxBuffer: 32 * 1024 * 1024 });
 const sourceRevision = run('git', ['rev-parse', 'HEAD'], repo).toString().trim();
 const releaseVersion = grokPublicInstallVersion(sourceRevision);
+// Every package below is staged at releaseVersion, so its workspace: dependencies
+// must name that version too, here and in the bundled-install children.
+process.env[PUBLISH_WORKSPACE_VERSION_ENV] = env[PUBLISH_WORKSPACE_VERSION_ENV] = releaseVersion;
 // The two network downloads the probes need do not depend on anything packed
 // below, so they overlap the CPU-bound staging instead of running after it.
 // The consumer image is pinned by digest and the Grok binary is checked against

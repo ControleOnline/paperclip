@@ -103,6 +103,16 @@ export const LEGACY_CONTROLLER_RENEWAL_RETRY_DELAY_MS = 1_000;
 
 export const LEGACY_CONTROLLER_RENEWAL_BUSY_RETRY_DELAY_MS = 250;
 
+/** A deadline callback this late means the event loop stalled (GC, swap), not that renewals went unanswered. */
+export const LEGACY_CONTROLLER_STALL_TOLERANCE_MS = 2_000;
+/**
+ * paperclip#183: after a stall the timers phase runs before the socket is read, so a renewal still in
+ * flight at a late deadline gets this long to deliver an answer the database may already have sent.
+ * The renewal only extends an unexpired lease this boot still holds, so the window never revives a
+ * lease that lapsed.
+ */
+export const LEGACY_CONTROLLER_STALL_SETTLE_MS = 1_000;
+
 function isStatementTimeout(error: unknown): boolean {
   for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
     if ((cause as { code?: unknown }).code === "57014") return true;
@@ -383,7 +393,22 @@ export function watchLegacyControllerLease(
       renewalCount,
     }));
   };
-  const deadlinePassed = () => lost(renewalFailed ? "renewal_error" : "renewal_deadline", true);
+  let stallSettling = false;
+  const deadlinePassed = () => {
+    const lateMs = Date.now() - deadlineDueAt;
+    if (lateMs >= LEGACY_CONTROLLER_STALL_TOLERANCE_MS && renewalsInFlight.size > 0 && !stallSettling) {
+      stallSettling = true;
+      const dueAt = deadlineDueAt;
+      const settle = setTimeout(() => {
+        stallSettling = false;
+        // A renewal that landed in the window re-armed the deadline.
+        if (deadlineDueAt === dueAt) lost(renewalFailed ? "renewal_error" : "renewal_deadline", true);
+      }, LEGACY_CONTROLLER_STALL_SETTLE_MS);
+      settle.unref();
+      return;
+    }
+    lost(renewalFailed ? "renewal_error" : "renewal_deadline", true);
+  };
   const armDeadline = (delayMs: number) => {
     clearTimeout(deadline);
     deadlineDueAt = Date.now() + delayMs;

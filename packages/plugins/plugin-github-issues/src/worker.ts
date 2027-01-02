@@ -1,12 +1,17 @@
 import { PLUGIN_RPC_ERROR_CODES, definePlugin, runWorker, type PluginContext, type PluginWebhookInput } from "@paperclipai/plugin-sdk";
 import { clearSecretCache, createGitHubClient, resolveSecretCached } from "./auth.js";
+import { AuthFailureTracker } from "./auth-failure-streak.js";
 import { connectorInstanceId, normalizeName, parseConfig, type GitHubConnectorConfig } from "./config.js";
-import type { FetchLike } from "./github-client.js";
+import type { FetchLike, GitHubClient } from "./github-client.js";
+import { applyGovernance, parseBoard, type GovernanceBoard } from "./governance.js";
 import type { ErrorCategory } from "./types.js";
 import { HealthStore, LinkStore, emptyHealth, recordError } from "./link-store.js";
 import { PLUGIN_ID, SYNC_JOB_KEY } from "./manifest.js";
 import { SyncEngine, linkScope } from "./sync-engine.js";
-import { parseWebhook, verifySignature } from "./webhook.js";
+import { parseWebhook, verifySignature, type WebhookHint } from "./webhook.js";
+import { Watchdog } from "./watchdog.js";
+import { RateBudget } from "./rate-budget.js";
+import { WebhookPromotionGate } from "./backlog-promotion.js";
 
 export interface GitHubIssuesPluginOptions {
   fetch?: FetchLike;
@@ -43,6 +48,57 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
   const locks = new Map<string, Promise<unknown>>();
   const now = options.now ?? (() => new Date());
 
+  // paperclip#348: a webhook that arrives while the scheduled sync holds the
+  // company lock does not wait behind it. The host times the webhook call out
+  // after 30 s and a poll takes minutes, so the hint would fail and the hand-off
+  // would wait for the next poll. The hint is kept here and the running sync
+  // applies it before it releases the lock, inside its own job scope.
+  const syncing = new Set<string>();
+  // #437: consecutive sync runs with a rejected GitHub credential, per company.
+  const authFailures = new AuthFailureTracker();
+  // paperclip#435: one rate budget per company connector, shared by the sync
+  // and the webhooks (same installation): a refusal seen by one is respected
+  // by the others, and the usage report covers both.
+  const budgets = new Map<string, RateBudget>();
+  const budgetOf = (companyId: string, config: GitHubConnectorConfig) => {
+    const key = `${companyId}:${config.authMode}:${config.apiBaseUrl}`;
+    let budget = budgets.get(key);
+    if (!budget) {
+      budget = new RateBudget(() => now().getTime());
+      budgets.set(key, budget);
+    }
+    return budget;
+  };
+  const webhookPromotion = new WebhookPromotionGate(() => now().getTime());
+  const pendingHints = new Map<string, Map<string, { hint: WebhookHint; verified: boolean }>>();
+
+  function deferHint(companyId: string, hint: WebhookHint, verified: boolean): void {
+    const key = hint.repository && hint.number ? `${hint.repository.toLowerCase()}#${hint.number}` : `node:${hint.nodeId ?? ""}`;
+    const queue = pendingHints.get(companyId) ?? new Map();
+    queue.set(key, { hint, verified });
+    pendingHints.set(companyId, queue);
+  }
+
+  async function drainHints(companyId: string, engine: SyncEngine): Promise<number> {
+    let applied = 0;
+    for (;;) {
+      const queue = pendingHints.get(companyId);
+      if (!queue || queue.size === 0) break;
+      pendingHints.delete(companyId);
+      for (const { hint, verified } of queue.values()) {
+        try {
+          engine.health.lastWebhookAt = now().toISOString();
+          engine.health.webhookVerified = verified;
+          await engine.applyHint(hint);
+          applied += 1;
+        } catch (error) {
+          engine.health.warnings.push(`deferred webhook failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+    return applied;
+  }
+
   function serialize<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const previous = locks.get(key) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(fn);
@@ -50,8 +106,41 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
     return next;
   }
 
+  // ControleOnline fork (#45): the governance board is read at most every
+  // few minutes per company; a failed read keeps the last good board.
+  const boards = new Map<string, { key: string; at: number; board: GovernanceBoard }>();
+  const BOARD_TTL_MS = 5 * 60_000;
+  const rawConfigs = new Map<string, Record<string, unknown>>();
+
+  async function governed(companyId: string, config: GitHubConnectorConfig, client: GitHubClient): Promise<{ config: GitHubConnectorConfig; warnings: string[] }> {
+    const source = config.governance;
+    if (!source) return { config, warnings: [] };
+    const key = `${source.repository}:${source.path}:${source.ref ?? ""}`;
+    const cached = boards.get(companyId);
+    let board = cached?.key === key ? cached.board : null;
+    const warnings: string[] = [];
+    if (!board || now().getTime() - (cached?.at ?? 0) > BOARD_TTL_MS) {
+      try {
+        const raw = await client.fileJson(source.repository, source.path, source.ref);
+        if (raw === null) throw new Error("file not found");
+        const parsed = parseBoard(raw);
+        if (!parsed.board) throw new Error(parsed.errors.join("; "));
+        board = parsed.board;
+        boards.set(companyId, { key, at: now().getTime(), board });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        warnings.push(`governance: could not read ${source.repository}/${source.path} (${reason}); ${board ? "using the last board read" : "using the panel config"}`);
+      }
+    }
+    if (!board) return { config, warnings };
+    const applied = applyGovernance(config, board, rawConfigs.get(companyId) ?? {}, source.overrides);
+    return { config: applied.config, warnings: [...warnings, ...applied.warnings] };
+  }
+
   async function loadConfig(ctx: PluginContext, companyId: string): Promise<GitHubConnectorConfig | null> {
-    const parsed = parseConfig(await ctx.config.get(companyId));
+    const raw = await ctx.config.get(companyId);
+    rawConfigs.set(companyId, raw ?? {});
+    const parsed = parseConfig(raw);
     if (!parsed.config.enabled) return null;
     if (parsed.errors.length > 0) {
       const store = new HealthStore(ctx, companyId, connectorInstanceId(companyId, parsed.config));
@@ -66,13 +155,17 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
 
   async function withEngine<T>(ctx: PluginContext, companyId: string, fn: (engine: SyncEngine) => Promise<T>): Promise<T | null> {
     return serialize(companyId, async () => {
-      const config = await loadConfig(ctx, companyId);
-      if (!config) return null;
+      const panelConfig = await loadConfig(ctx, companyId);
+      if (!panelConfig) return null;
+      let config = panelConfig;
       const fetchImpl: FetchLike = options.fetch ?? ((url, init) => ctx.http.fetch(url, init));
       let engine: SyncEngine | null = null;
       try {
-        const client = await createGitHubClient(ctx, companyId, config, fetchImpl);
+        const client = await createGitHubClient(ctx, companyId, config, fetchImpl, budgetOf(companyId, config));
+        const governance = await governed(companyId, config, client);
+        config = governance.config;
         engine = await SyncEngine.open({ ctx, pluginId: ctx.manifest.id ?? PLUGIN_ID, companyId, config, client, now });
+        engine.health.warnings.push(...governance.warnings);
         return await fn(engine);
       } catch (error) {
         const store = new HealthStore(ctx, companyId, connectorInstanceId(companyId, config));
@@ -130,6 +223,31 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
     return result;
   }
 
+  // ControleOnline fork (#198): after each scheduled poll, alert the board
+  // when the queue stalls or a task's status diverges from GitHub. A failed
+  // check never fails the poll; it becomes a health warning.
+  async function runWatchdog(ctx: PluginContext, companyId: string, engine: SyncEngine): Promise<void> {
+    try {
+      const result = await new Watchdog({
+        ctx,
+        pluginId: ctx.manifest.id ?? PLUGIN_ID,
+        companyId,
+        config: engine.config,
+        now,
+        links: () => engine.links.list(),
+        link: (externalTaskId) => engine.links.get(externalTaskId),
+        projectStatus: (issueId) => engine.onIssueUpdated(issueId),
+        refreshLink: (link) => engine.refreshLink(link),
+        warn: (message) => engine.health.warnings.push(message),
+      }).run();
+      if (Object.values(result.alerts).some((a) => a !== "unchanged") || result.drift.length > 0) {
+        ctx.logger.info("github issues watchdog", { companyId, alerts: result.alerts, staleTodo: result.staleTodo.length, idleQueue: result.idleQueue, drift: result.drift.length });
+      }
+    } catch (error) {
+      engine.health.warnings.push(`watchdog failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   return definePlugin({
     // Every handler reads the config of the company it acts on, so one worker
     // serves every configured company.
@@ -145,12 +263,47 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
         const failures: string[] = [];
         for (const { companyId } of companies) {
           try {
-            const stats = await withEngine(ctx, companyId, async (engine) => ({ ...(await engine.poll(full)), lastError: engine.health.lastError?.message ?? null }));
+            syncing.add(companyId);
+            const stats = await withEngine(ctx, companyId, async (engine) => {
+              try {
+                const pollStartedAt = now().toISOString();
+                const polled = await engine.poll(full);
+                // #437: the poll records a listing 401/403 as a stats error instead of throwing.
+                const pollError = engine.health.lastError;
+                const authRejected = pollError?.category === "provider_auth" && pollError.at >= pollStartedAt ? pollError.message : null;
+                await runWatchdog(ctx, companyId, engine);
+                // From here new webhooks queue on the lock again; the hints
+                // that arrived during the poll are applied before it is released.
+                syncing.delete(companyId);
+                const deferredHints = await drainHints(companyId, engine);
+                // paperclip#435: what the connector spent on GitHub since the last
+                // sync (this poll and the webhooks in between), per resource and
+                // per operation, with the remaining GitHub reported.
+                const githubUsage = engine.reportGitHubUsage();
+                return { ...polled, deferredHints, lastError: engine.health.lastError?.message ?? null, authRejected, githubUsage };
+              } finally {
+                syncing.delete(companyId);
+              }
+            }).finally(() => syncing.delete(companyId));
+            if (stats?.authRejected) {
+              const streak = authFailures.recordFailure(companyId, stats.authRejected, now().toISOString());
+              ctx.logger.error("github issues sync rejected by GitHub", { companyId, error: stats.authRejected, authFailureStreak: streak.count });
+            } else if (stats) {
+              authFailures.reset(companyId);
+            }
             if (stats) ctx.logger.info("github issues sync finished", { companyId, ...stats });
             if (stats && stats.errors > 0) failures.push(`${companyId}: ${stats.errors} error(s)${stats.lastError ? `, last: ${stats.lastError}` : ""}`);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            ctx.logger.error("github issues sync failed", { companyId, error: message });
+            // #437: a rejected credential accumulates a streak that onHealth reports.
+            const category = typeof error === "object" && error !== null && "category" in error ? (error as { category: unknown }).category : null;
+            if (category === "provider_auth") {
+              const streak = authFailures.recordFailure(companyId, message, now().toISOString());
+              ctx.logger.error("github issues sync failed", { companyId, error: message, authFailureStreak: streak.count });
+            } else {
+              // Another failure says nothing about the credential: the streak stays as is.
+              ctx.logger.error("github issues sync failed", { companyId, error: message });
+            }
             failures.push(`${companyId}: ${message}`);
           }
         }
@@ -159,14 +312,19 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
         if (failures.length > 0) throw new Error(`github issues sync failed for ${failures.join("; ")}`);
       });
 
-      ctx.events.on("issue.updated", async (event) => {
+      // A checkout moves the task to in_progress and emits issue.checked_out, not
+      // issue.updated, so the write-back listens to both. A checkout that emits
+      // nothing is caught up by the next poll (SyncEngine.catchUpStatus).
+      const project = async (event: { entityId?: string | null; companyId: string }) => {
         if (!event.entityId) return;
         try {
           await withEngine(ctx, event.companyId, (engine) => engine.onIssueUpdated(event.entityId as string));
         } catch (error) {
           ctx.logger.warn("github issues outbound projection failed", { issueId: event.entityId, error: error instanceof Error ? error.message : String(error) });
         }
-      });
+      };
+      ctx.events.on("issue.updated", project);
+      ctx.events.on("issue.checked_out", project);
 
       ctx.data.register("health", async (params) => {
         const companyId = requireStr(params, "companyId");
@@ -248,10 +406,20 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
           }
           verified = true;
         }
+        if (syncing.has(companyId)) {
+          deferHint(companyId, hint, verified);
+          continue;
+        }
         await withEngine(ctx, companyId, async (engine) => {
           engine.health.lastWebhookAt = now().toISOString();
           engine.health.webhookVerified = verified;
-          return engine.applyHint(hint);
+          const outcome = await engine.applyHint(hint);
+          // #262: a card leaving the last watched column can free the board (never throws).
+          // paperclip#435: promotion reads the whole board (REST), so a webhook
+          // runs it only for an event that can free a column, at most once per
+          // WEBHOOK_PROMOTION_INTERVAL_MS; the 15-minute sync runs it anyway.
+          if (webhookPromotion.allow(companyId, hint.eventType)) await engine.promoteBacklog();
+          return outcome;
         });
       }
     },
@@ -265,8 +433,15 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
       // Saving the delivery or reviewer agent applies it to imported issues
       // that have not started yet.
       try {
-        const result = await withEngine(ctx, companyId, (engine) => engine.applyAssignmentConfig());
-        if (result) ctx.logger.info("github issues assignment config applied", { companyId, ...result });
+        const result = await withEngine(ctx, companyId, async (engine) => {
+          const assignment = await engine.applyAssignmentConfig();
+          // #203: admission fields such as Simultaneous tasks apply on save.
+          // Poll now so a raised limit admits/dispatches immediately; a lowered
+          // limit only stops new admissions and never kills running work.
+          const polled = await engine.poll(false);
+          return { ...assignment, ...polled };
+        });
+        if (result) ctx.logger.info("github issues config applied", { companyId, ...result });
       } catch (error) {
         ctx.logger.warn("github issues assignment config not applied", { companyId, error: error instanceof Error ? error.message : String(error) });
       }
@@ -278,7 +453,7 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
     },
 
     async onHealth() {
-      return { status: "ok", message: "GitHub Issues connector worker is running" };
+      return authFailures.health();
     },
   });
 }

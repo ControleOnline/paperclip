@@ -1,7 +1,9 @@
 # Public Paperclip MCP connection
 
 The first-release implementation connects an external assistant **as a person**
-to one explicitly selected company. It exposes first-party task operations and
+to the companies the person explicitly checks at consent: one, several or all of
+the companies they are an active member of (see
+[Multi-company connections](#multi-company-connections)). It exposes first-party task operations and
 keeps normal Paperclip authorization, scheduling, attribution, budgets and
 approvals. The existing named agent gateways and native runner checks remain
 separate. The accepted roadmap is in
@@ -77,17 +79,30 @@ Never add upstream model keys to the MCP URL or config; the assistant’s model
 connection is configured separately.
 
 Consent names the client when available and shows its identifying URL with a site
-icon. The first available organization is selected initially; requested write
-access starts checked when the selected role permits it. Changing organization
-or refetching does not undo a write-access opt-out. Nothing is authorized until
-**Connect organization** is clicked. Organization creation stays outside consent.
+icon. Each available organization has its own checkbox, with a **Select all**
+shortcut and an "N of M" counter. With several organizations none is checked
+initially; a person with exactly one has it checked; a request pinned to one
+organization (`company_id`) shows only that one, checked and fixed. Read-only
+organizations carry a **Read only** badge. The single write checkbox ("Edit the
+data of the checked organizations") starts checked when the assistant requests
+writes and at least one checked organization's role permits them; changing the
+selection or refetching does not undo an opt-out. The connect button shows the
+count ("Connect 2 organizations") and stays disabled, with the hint "Check at
+least one organization", while nothing is checked. Help text sits behind the
+**?** button. Nothing is authorized until the button is clicked. Organization
+creation stays outside consent. The screen is translated through i18n
+(`mcpConnect.*` and `assistantConnections.*` keys; pt-BR, pt-PT and es are
+translated, other locales fall back to the English text).
 
 Return to the same Connections entry to see your connected assistants, their
 read/write access, and revoke access. The list refreshes after consent and only
-shows your active grants for the selected organization. Each connection shows your
+shows your active grants that include the selected organization. Each connection shows your
 profile avatar and defaults to a name such as “Dotta’s Codex connection.” Revoked
 connections disappear from the list; their audit records remain. The legacy
-`/assistant-connections` URL remains available for account-wide management.
+`/assistant-connections` URL remains available for account-wide management: it
+lists each connection's authorized organizations, each with **Remove** (after a
+confirmation). Removing the last organization warns that it revokes the whole
+connection.
 
 `GET /api/mcp/setup` returns `enabled: true` (kept for older clients), the
 canonical endpoint, invitation URL and copyable invitation to
@@ -112,7 +127,7 @@ claude mcp add --transport http paperclip https://YOUR-PAPERCLIP-HOST/mcp/paperc
 ```
 
 Open Claude Code's `/mcp` menu and authenticate the Paperclip server. Both flows
-open browser sign-in and consent: review the selected organization (or choose one for a direct instance connection) and review the write-access checkbox. It starts checked when the assistant requests
+open browser sign-in and consent: review the pinned organization (or check one or more organizations for a direct instance connection) and review the write-access checkbox. It starts checked when the assistant requests
 writes and your organization role allows them; uncheck it for read-only access. Read-only consent cannot delegate work.
 
 Ask the assistant to identify the connected organization and list its agents, then ask
@@ -226,6 +241,52 @@ and never-consented clients older than one hour are collected during
 registration. Clients with grants are retained, preserving their connections and
 audit/mutation history.
 
+## Multi-company connections
+
+ControleOnline #167. A personal connection is authorized for exactly the
+organizations the person checks at consent; the server stores that list on the
+grant (`mcp_oauth_grants.company_ids`, migration
+`0504_mcp_grant_company_ids`) and it is the single source of truth.
+
+- Consent sends `companyIds: string[]`. The server rejects (fails closed) an
+  empty list and any company where the person is not an active member or that is
+  archived. A request pinned with `company_id` accepts only `[company_id]`.
+  Agent (Dot/Muse) connections still send one `companyId` and stay
+  single-company; older clients sending only `companyId` get a one-company list.
+- Write/configure scopes need at least one checked company whose role permits
+  them; the viewer role is still enforced per company on every call.
+- `paperclip_connection` and `paperclip_list_companies` report only the selected
+  companies the person can still reach, with the role in each.
+- Every company-scoped tool call names its `companyId`. On each call the server
+  checks that the company is in the grant's list **and** re-resolves the
+  person's live, active membership and the company's availability, then runs the
+  call as an actor scoped to that company only (role, write permission,
+  receipts, idempotency and audit all use it). A company the person belongs to
+  but did not select is refused.
+- Calls fail closed: a missing, unselected, removed, non-member or archived
+  company is refused before dispatch; nothing falls back to another company. A
+  `paperclip_call_api` envelope and its operation must name the same company.
+- File links are bound to the company they were minted for and re-check the
+  list and membership when used.
+- `DELETE /api/mcp/connections/{id}/companies/{companyId}` (signed-in owner,
+  same browser origin) removes one company: its calls are refused from the next
+  request on while the others keep working. Removing the last one revokes the
+  connection. It returns `{ revoked, companyIds }`.
+- Every selected company stands on its own. The first selected company is kept
+  as the grant's immutable `company_id`, but only as a lifecycle record
+  (revocation indexing and audit of the authorization); it is not an authority
+  requirement. Each request is rooted at the connection's *home company*: the
+  first selected company the person can still reach (active membership, not
+  archived). Removing, leaving or archiving any one company, including the first,
+  never ends access to the others; the connection fails closed only when no
+  selected company is reachable. `paperclip_connection` reports the home company
+  as `companyId`, and event subscriptions stay on the home company.
+- Migration: `single` grants get `[company_id]`; former `memberships` grants get
+  the companies the person was an active member of at migration time (plus the
+  first company), and are pinned back to `company_scope = single`. The deprecated
+  `company_scope` column is no longer read; rows written with an empty list by an
+  older release mean exactly `[company_id]`, never more.
+
 Revocation blocks future calls; it does not cancel already delegated work or
 undo in-flight mutations. Manage existing tasks and execution in Paperclip.
 Audit records identify the human caller and connection/client for mutations.
@@ -235,7 +296,8 @@ OAuth credential bodies and redirect locations are redacted from HTTP logs.
 
 | Tool | Effect |
 | --- | --- |
-| `paperclip_connection` | Person, company, scopes, connection management link |
+| `paperclip_connection` | Person, home company, selected companies, scopes, connection management link |
+| `paperclip_list_companies` | Companies selected for this connection that you can still reach, with your role in each |
 | `paperclip_list_agents` | Safe agent summary and availability |
 | `paperclip_list_people` | Active human members: user ID, name and role (no email) |
 | `paperclip_list_projects` | Safe project summary |
@@ -256,7 +318,7 @@ agent, so a connection from another Paperclip instance can file work without
 spending the receiving company's budget. A person outside the company is
 rejected by the normal REST assignment check, identically to an unknown user ID.
 
-Every company-scoped call requires its explicit authorized company ID. The
+Every company-scoped call requires its explicit authorized company ID (validated per call, see above). The
 server emits bounded projections without upstream credentials. Direct connections
 can read the allowed operating configuration through the expanded tools below. URLs include the company's prefix so unrelated browser company
 selection cannot redirect the user to a different team's approval interface.

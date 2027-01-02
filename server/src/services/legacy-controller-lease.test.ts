@@ -8,7 +8,7 @@ import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-te
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { heartbeatService } from "./heartbeat.js";
 import { hasLiveLegacyController, LEGACY_CONTROLLER_LEASE_MS, LEGACY_CONTROLLER_RENEW_MS,
-  LEGACY_CONTROLLER_RENEWAL_RETRY_DELAY_MS, legacyControllerBootId, legacyControllerClaim, LegacyControllerLeaseLostError,
+  LEGACY_CONTROLLER_RENEWAL_RETRY_DELAY_MS, LEGACY_CONTROLLER_STALL_SETTLE_MS, legacyControllerBootId, legacyControllerClaim, LegacyControllerLeaseLostError,
   legacyControllerOwnerStamp, renewLegacyControllerLease, revokeExpiredLegacyController,
   revokeExpiredLegacyControllerWithState, watchLegacyControllerLease } from "./legacy-controller-lease.js";
 import { currentProcessSpaceHash, currentProcessStartedAtMs } from "./controller-process-identity.js";
@@ -659,5 +659,44 @@ describe("legacy controller lease loss attribution", () => {
       expect(controller.signal.reason.leaseLossTiming.renewalPendingMs).toBeGreaterThanOrEqual(60);
       expect(controller.signal.reason.leaseLossTiming.renewalCount).toBe(0);
     } finally { watch.stop(); }
+  });
+
+  it("gives a renewal in flight a settle window when the deadline runs late after an event-loop stall (#183)", async () => {
+    let answer!: (rows: unknown) => void;
+    let calls = 0;
+    const answeringDb = fakeRenewalDb(() => {
+      calls += 1;
+      return calls === 1 ? new Promise(resolve => { answer = resolve; }) : new Promise(() => {});
+    });
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const watch = watchLegacyControllerLease(answeringDb, watchedRun(LEGACY_CONTROLLER_LEASE_MS), controller);
+    try {
+      await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_LEASE_MS - 1);
+      expect(calls).toBe(1);
+      // The stall: wall time moves 3 s while no timer runs.
+      vi.setSystemTime(Date.now() + 3_000);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(controller.signal.aborted).toBe(false);
+      answer([{ id: "run" }]);
+      await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_STALL_SETTLE_MS);
+      expect(controller.signal.aborted).toBe(false);
+    } finally { watch.stop(); vi.useRealTimers(); }
+  });
+
+  it("loses the lease after the settle window when the in-flight renewal never answers (#183)", async () => {
+    const silentDb = fakeRenewalDb(() => new Promise(() => {}));
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const watch = watchLegacyControllerLease(silentDb, watchedRun(LEGACY_CONTROLLER_LEASE_MS), controller);
+    try {
+      await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_LEASE_MS - 1);
+      vi.setSystemTime(Date.now() + 3_000);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(controller.signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_STALL_SETTLE_MS);
+      expect(controller.signal.reason.leaseLossCause).toBe("renewal_deadline");
+      expect(controller.signal.reason.leaseLossTiming.deadlineLateMs).toBeGreaterThanOrEqual(3_000);
+    } finally { watch.stop(); vi.useRealTimers(); }
   });
 });

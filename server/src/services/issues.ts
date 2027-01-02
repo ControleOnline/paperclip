@@ -11835,9 +11835,30 @@ export function issueService(db: Db) {
       // opt-in UI for creating isolated worktrees. Public updates still obey
       // the feature gate; only the internal shared-workspace binding bypasses it.
       if (!isolatedWorkspacesEnabled && !options.bindRuntimeSharedWorkspace) {
+        // Clearing a runtime reuse_existing binding only makes the issue less
+        // specific, so it stays allowed with the gate off. Otherwise a binding
+        // to a workspace whose directory is gone can never be released and
+        // every run fails on restore (paperclip#230).
+        const clearsBinding =
+          issueData.executionWorkspaceId === null &&
+          !!existing.executionWorkspaceId;
+        const requestedPreference = issueData.executionWorkspacePreference;
         delete issueData.executionWorkspaceId;
         delete issueData.executionWorkspacePreference;
         delete issueData.executionWorkspaceSettings;
+        if (clearsBinding) {
+          issueData.executionWorkspaceId = null;
+          if (
+            requestedPreference === null ||
+            requestedPreference === "inherit" ||
+            requestedPreference === "shared_workspace" ||
+            requestedPreference === "agent_default"
+          ) {
+            issueData.executionWorkspacePreference = requestedPreference;
+          } else if (existing.executionWorkspacePreference === "reuse_existing") {
+            issueData.executionWorkspacePreference = null;
+          }
+        }
       }
 
       if (issueData.status) {

@@ -21,6 +21,8 @@ export type RoutingRuleKind =
   | "comment_command"
   | "label"
   | "agent_label"
+  | "delivery_gates"
+  | "release_hold"
   | "project_column"
   | "state"
   | "user_mapping"
@@ -66,6 +68,8 @@ export interface GitHubEnvelope {
   projectItemId: string | null;
   milestone: string | null;
   stateMapped: boolean;
+  /** paperclip#385: "owner/repo#n" of the sub-issue parent, when there is one. */
+  parentKey?: string | null;
 }
 
 export interface ExternalTask {
@@ -91,6 +95,8 @@ export interface ExternalTask {
 export interface ExternalComment {
   externalCommentId: string;
   actor: ExternalActor;
+  /** GitHub author_association, upper case; null when the provider has none. */
+  authorAssociation?: string | null;
   body: string;
   url: string | null;
   createdAt: string | null;
@@ -151,12 +157,39 @@ export interface TaskLink {
   lastOutboundAt: string | null;
   lastReconcileAt: string | null;
   lastWakeAt: string | null;
+  /** Fingerprint of the GitHub side at the last dispatch wake; dispatch skips an unchanged task (#275). */
+  lastDispatchFingerprint?: string | null;
+  /** #595: the release column (normalized) this card was last routed from; cleared when it leaves. */
+  deployRouted?: string | null;
+  /** paperclip#348: issue id already returned once from a finished round left in Working with no stage label. */
+  strandedReopened?: string | null;
+  /** paperclip#348 class (a): when a blocked task on a Ready/Working card was last returned to todo (ISO). */
+  blockedReactivatedAt?: string | null;
+  /** paperclip#385: sub-issue total for which the parent already returned to todo once all were closed. */
+  packageDoneAt?: string | null;
   expectedExternalState: string | null;
   status: LinkStatus;
   statusBeforePause: LinkStatus | null;
+  /**
+   * Set while a person owns the task (#190): who held it, since when and the
+   * issue status the orchestrator had. Optional so links stored before it load.
+   */
+  humanRelease?: { login: string; at: string; column: string | null; previousStatus: string } | null;
+  /** The column the orchestrator itself moved the issue to, and the humans assigned at that move (#190). */
+  agentHandOn?: { column: string; humans: string[] } | null;
+  /** Human assignees seen at the last inbound pass, normalized; the hand-on snapshots them (#190). */
+  seenHumans?: string[] | null;
   statusDetail: string | null;
   routing: { ruleKind: RoutingRuleKind; agentId: string; fingerprint: string };
   importedCommentIds: string[];
+  /**
+   * Comments by people (no echo of the plugin, no bot, no shared agent
+   * credential) imported so far. The dispatch fingerprint counts these, not
+   * importedCommentIds, so the plugin's own notes never re-wake (abc#630).
+   */
+  humanCommentCount?: number;
+  /** Labels and GitHub assignees at the last inbound pass, hashed; no column (abc#630). */
+  signalFingerprint?: string | null;
   outboundKeys: string[];
   conflicts: ConflictEntry[];
   transitions: Array<{ at: string; from: LinkStatus; to: LinkStatus; cause: string }>;
@@ -183,4 +216,18 @@ export interface ConnectorHealth {
   reconcileCursor: number;
   warnings: string[];
   errors: SyncError[];
+  /** #595: last Deploy batch wake per agent (fingerprint of the card set woken). */
+  deployBatches?: Record<string, { fingerprint: string; leadIssueId?: string; issueIds: string[]; wokenAt: string }>;
+  /**
+   * paperclip#435: GitHub spent by the connector between the last two syncs
+   * (per resource and per operation) and the remaining GitHub reported, with
+   * any refusal backoff still running.
+   */
+  githubUsage?: {
+    since: string;
+    at: string;
+    resources: Record<string, { limit: number | null; remaining: number | null; resetAt: number | null; blockedUntil: string | null }>;
+    byResource: Record<string, { requests: number; cost: number; refused: number }>;
+    byOperation: Record<string, { requests: number; cost: number; refused: number }>;
+  };
 }

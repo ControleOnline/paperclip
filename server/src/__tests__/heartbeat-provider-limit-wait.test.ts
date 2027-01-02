@@ -386,6 +386,54 @@ describePostgres("heartbeat provider usage limit wait", () => {
     expect(keptRetry.scheduledRetryAt!.getTime()).toBeGreaterThan(now.getTime() + 30 * 60_000);
   }, 60_000);
 
+  // ControleOnline fork (#312): the recovery monitor scheduled the task's retry
+  // for the weekly reset, but the limit moved the agent to its fallback model.
+  // The retry runs now, on the fallback, instead of on the reset date.
+  it("brings forward a provider quota recovery retry once the agent moved to its fallback model", async () => {
+    const weekly = new Date(Date.now() + 3 * 24 * 60 * 60_000);
+    const quotaFailure = (minutesAgo: number) => ({
+      status: "failed", errorCode: "provider_quota",
+      startedAt: new Date(Date.now() - (minutesAgo + 2) * 60_000), finishedAt: new Date(Date.now() - minutesAgo * 60_000),
+      error: "You've hit your weekly limit · resets Dec 25, 8am (America/Sao_Paulo)",
+      resultJson: { providerQuotaRetryNotBefore: weekly.toISOString() },
+    });
+    const fallbackState = (switchedAt: Date) => ({
+      modelFallback: { options: [{ model: "reserve-model" }] },
+      modelFallbackState: {
+        activeIndex: 0, primary: { adapterType, adapterConfig: {} }, switchedAt: switchedAt.toISOString(),
+        restoreAt: weekly.toISOString(), reason: "weekly limit",
+      },
+    });
+    const scheduleRecoveryRetry = async (f: Awaited<ReturnType<typeof seed>>) => {
+      const [failed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId));
+      const [retry] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", triggerDetail: "system",
+        status: "scheduled_retry", retryOfRunId: failed!.id, scheduledRetryAt: weekly, scheduledRetryAttempt: 1,
+        scheduledRetryReason: "provider_quota_recovery",
+        contextSnapshot: { issueId: f.issueId, wakeReason: "provider_quota_recovery" },
+      }).returning();
+      return retry!;
+    };
+    const moved = await seed([quotaFailure(5)], {
+      adapterConfig: { model: "reserve-model" }, runtimeConfig: fallbackState(new Date(Date.now() - 4 * 60_000)),
+    });
+    const movedRetry = await scheduleRecoveryRetry(moved);
+    // Moved to the fallback before this run, which then hit the fallback's own limit: it waits.
+    const stillLimited = await seed([quotaFailure(5)], {
+      adapterConfig: { model: "reserve-model" }, runtimeConfig: fallbackState(new Date(Date.now() - 60 * 60_000)),
+    });
+    const stillLimitedRetry = await scheduleRecoveryRetry(stillLimited);
+
+    const now = new Date();
+    const advanced = await advanceStaleProviderLimitRetries(db, {}, now);
+    expect(advanced).toContain(movedRetry.id);
+    expect(advanced).not.toContain(stillLimitedRetry.id);
+    const [movedAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, movedRetry.id));
+    const [keptAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, stillLimitedRetry.id));
+    expect(movedAfter!.scheduledRetryAt!.getTime() - now.getTime()).toBeLessThan(60_000);
+    expect(keptAfter!.scheduledRetryAt!.getTime()).toBe(weekly.getTime());
+  }, 60_000);
+
   // ControleOnline fork: agents on one adapter share the provider account, so a
   // later answered run of another agent there ends this agent's old limit.
   it("dispatches work once another agent on the same adapter got an answer after the limit", async () => {

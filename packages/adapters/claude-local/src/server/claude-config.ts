@@ -231,9 +231,11 @@ export async function prepareClaudeConfigSeed(
   return targetDir;
 }
 
-export const CLAUDE_TOOL_SHELL_PREFIX_SCRIPT = [
-  "#!/bin/sh",
-  "echo 1000 > /proc/self/oom_score_adj 2>/dev/null || :",
+// POSIX sh lines that pick the shell Claude's Bash tool should run in (the
+// configured bash/zsh first, then any bash/zsh on PATH) and leave it in
+// `$shell`. Shared with the local host command guard so both prefixes select
+// the same shell.
+export const CLAUDE_TOOL_SHELL_SELECTION_LINES: readonly string[] = [
   "shell=",
   'case "${CLAUDE_CODE_SHELL:-}" in *bash*|*zsh*) [ -x "$CLAUDE_CODE_SHELL" ] && shell=$CLAUDE_CODE_SHELL ;; esac',
   'if [ -z "$shell" ]; then',
@@ -245,6 +247,12 @@ export const CLAUDE_TOOL_SHELL_PREFIX_SCRIPT = [
   '    candidate=$(command -v "$name" 2>/dev/null) && [ -x "$candidate" ] && { shell=$candidate; break; }',
   "  done",
   "fi",
+];
+
+export const CLAUDE_TOOL_SHELL_PREFIX_SCRIPT = [
+  "#!/bin/sh",
+  "echo 1000 > /proc/self/oom_score_adj 2>/dev/null || :",
+  ...CLAUDE_TOOL_SHELL_SELECTION_LINES,
   'exec "${shell:-/bin/sh}" -c "$1"',
   "",
 ].join("\n");

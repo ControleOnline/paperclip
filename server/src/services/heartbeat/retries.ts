@@ -2004,51 +2004,27 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     };
   }
 
-  async function retryScheduledRetryNow(input: {
-    issueId: string;
+  /**
+   * Promote one live scheduled_retry run immediately, recording who asked.
+   * Returns null when the row is no longer scheduled (already promoted or
+   * cancelled concurrently). Shared by the issue and agent retry-now paths.
+   */
+  async function promoteScheduledRunNow(input: {
+    scheduled: { run: typeof heartbeatRuns.$inferSelect };
+    issueId: string | null;
     actor?: {
       actorType?: "user" | "agent" | "system";
       actorId?: string | null;
     };
-    now?: Date;
+    now: Date;
   }) {
-    const now = input.now ?? new Date();
-    const issue = await db
-      .select({ id: issues.id, companyId: issues.companyId })
-      .from(issues)
-      .where(eq(issues.id, input.issueId))
-      .then((rows) => rows[0] ?? null);
-    if (!issue) throw notFound("Issue not found");
-
-    const scheduled = await getIssueRetryRun(issue.companyId, issue.id, [
-      "scheduled_retry",
-    ]);
-    if (!scheduled) {
-      const alreadyPromoted = await getIssueRetryRun(
-        issue.companyId,
-        issue.id,
-        ["queued", "running"],
-      );
-      if (alreadyPromoted) {
-        return {
-          outcome: "already_promoted" as const,
-          message: "Scheduled retry was already promoted",
-          scheduledRetry: summarizeIssueScheduledRetryRun(alreadyPromoted),
-        };
-      }
-      return {
-        outcome: "no_scheduled_retry" as const,
-        message: "No live scheduled retry exists for this issue",
-        scheduledRetry: null,
-      };
-    }
-
+    const { scheduled, actor, now } = input;
     const contextSnapshot = {
       ...parseObject(scheduled.run.contextSnapshot),
       scheduledRetryAt: now.toISOString(),
       retryNowRequestedAt: now.toISOString(),
-      retryNowRequestedByActorType: input.actor?.actorType ?? null,
-      retryNowRequestedByActorId: input.actor?.actorId ?? null,
+      retryNowRequestedByActorType: actor?.actorType ?? null,
+      retryNowRequestedByActorId: actor?.actorId ?? null,
     };
 
     const updated = await db.transaction(async (tx) => {
@@ -2094,7 +2070,58 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       return row;
     });
 
-    if (!updated) {
+    if (!updated) return null;
+    await appendRunEvent(updated, {
+      eventType: "lifecycle",
+      stream: "system",
+      level: "info",
+      message: "Scheduled retry was requested to run now",
+      payload: {
+        issueId: input.issueId,
+        scheduledRetryAttempt: updated.scheduledRetryAttempt,
+        scheduledRetryAt: updated.scheduledRetryAt
+          ? new Date(updated.scheduledRetryAt).toISOString()
+          : null,
+        scheduledRetryReason: updated.scheduledRetryReason,
+        requestedByActorType: actor?.actorType ?? null,
+        requestedByActorId: actor?.actorId ?? null,
+      },
+    });
+
+    const promotion = await runDispatch.promoteScheduledRetry({
+      runId: updated.id,
+      companyId: updated.companyId,
+      now,
+    });
+    if (promotion.outcome === "promoted") {
+      applyRunDispatchPostCommitEffects(promotion.postCommitEffects);
+    }
+    // Promotion can preserve this row as a cleanup wait. Read that exact run,
+    // not an older cancelled retry or the pre-promotion schedule.
+    const currentRun = await getRun(updated.id);
+    return { promotion, currentRun };
+  }
+
+  async function retryScheduledRetryNow(input: {
+    issueId: string;
+    actor?: {
+      actorType?: "user" | "agent" | "system";
+      actorId?: string | null;
+    };
+    now?: Date;
+  }) {
+    const now = input.now ?? new Date();
+    const issue = await db
+      .select({ id: issues.id, companyId: issues.companyId })
+      .from(issues)
+      .where(eq(issues.id, input.issueId))
+      .then((rows) => rows[0] ?? null);
+    if (!issue) throw notFound("Issue not found");
+
+    const scheduled = await getIssueRetryRun(issue.companyId, issue.id, [
+      "scheduled_retry",
+    ]);
+    if (!scheduled) {
       const alreadyPromoted = await getIssueRetryRun(
         issue.companyId,
         issue.id,
@@ -2114,34 +2141,33 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
 
-    await appendRunEvent(updated, {
-      eventType: "lifecycle",
-      stream: "system",
-      level: "info",
-      message: "Scheduled retry was requested to run now",
-      payload: {
-        issueId: issue.id,
-        scheduledRetryAttempt: updated.scheduledRetryAttempt,
-        scheduledRetryAt: updated.scheduledRetryAt
-          ? new Date(updated.scheduledRetryAt).toISOString()
-          : null,
-        scheduledRetryReason: updated.scheduledRetryReason,
-        requestedByActorType: input.actor?.actorType ?? null,
-        requestedByActorId: input.actor?.actorId ?? null,
-      },
-    });
-
-    const promotion = await runDispatch.promoteScheduledRetry({
-      runId: updated.id,
-      companyId: updated.companyId,
+    const promoted = await promoteScheduledRunNow({
+      scheduled,
+      issueId: issue.id,
+      actor: input.actor,
       now,
     });
-    if (promotion.outcome === "promoted") {
-      applyRunDispatchPostCommitEffects(promotion.postCommitEffects);
+
+    if (!promoted) {
+      const alreadyPromoted = await getIssueRetryRun(
+        issue.companyId,
+        issue.id,
+        ["queued", "running"],
+      );
+      if (alreadyPromoted) {
+        return {
+          outcome: "already_promoted" as const,
+          message: "Scheduled retry was already promoted",
+          scheduledRetry: summarizeIssueScheduledRetryRun(alreadyPromoted),
+        };
+      }
+      return {
+        outcome: "no_scheduled_retry" as const,
+        message: "No live scheduled retry exists for this issue",
+        scheduledRetry: null,
+      };
     }
-    // Promotion can preserve this row as a cleanup wait. Read that exact run,
-    // not an older cancelled retry or the pre-promotion schedule.
-    const currentRun = await getRun(updated.id);
+    const { promotion, currentRun } = promoted;
     const scheduledRetry = currentRun
       ? summarizeIssueScheduledRetryRun({
           run: currentRun,
@@ -2187,6 +2213,88 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     };
   }
 
+  /** Live scheduled_retry runs (quota, pool wait, transient...) held for one agent. */
+  async function listAgentScheduledRetries(input: { companyId: string; agentId: string }) {
+    const rows = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, input.companyId),
+          eq(heartbeatRuns.agentId, input.agentId),
+          eq(heartbeatRuns.status, "scheduled_retry"),
+        ),
+      )
+      .orderBy(heartbeatRuns.scheduledRetryAt, heartbeatRuns.createdAt, heartbeatRuns.id);
+    return rows.map((run) => {
+      const issueId = parseObject(run.contextSnapshot).issueId;
+      return {
+        runId: run.id,
+        issueId: typeof issueId === "string" ? issueId : null,
+        scheduledRetryAt: run.scheduledRetryAt,
+        scheduledRetryAttempt: run.scheduledRetryAttempt,
+        scheduledRetryReason: run.scheduledRetryReason,
+      };
+    });
+  }
+
+  /**
+   * Manual "release retry now" for every scheduled_retry run of one agent.
+   * Each run goes through the normal dispatch promotion, so the per-agent
+   * concurrency cap and dedupe still apply: promoted runs only reach the
+   * queued pool and start when the agent has a free slot.
+   */
+  async function retryAgentScheduledRetriesNow(input: {
+    companyId: string;
+    agentId: string;
+    actor?: {
+      actorType?: "user" | "agent" | "system";
+      actorId?: string | null;
+    };
+    now?: Date;
+  }) {
+    const now = input.now ?? new Date();
+    const scheduledRuns = await listAgentScheduledRetries(input);
+    const counts = { promoted: 0, waiting: 0, gateSuppressed: 0, alreadyPromoted: 0 };
+    const runs: Array<{ runId: string; issueId: string | null; outcome: string; message?: string }> = [];
+    for (const summary of scheduledRuns) {
+      const run = await getRun(summary.runId);
+      if (!run || run.status !== "scheduled_retry") {
+        counts.alreadyPromoted += 1;
+        runs.push({ runId: summary.runId, issueId: summary.issueId, outcome: "already_promoted" });
+        continue;
+      }
+      const promoted = await promoteScheduledRunNow({
+        scheduled: { run },
+        issueId: summary.issueId,
+        actor: input.actor,
+        now,
+      });
+      if (!promoted) {
+        counts.alreadyPromoted += 1;
+        runs.push({ runId: summary.runId, issueId: summary.issueId, outcome: "already_promoted" });
+      } else if (promoted.currentRun?.status === "scheduled_retry") {
+        counts.waiting += 1;
+        runs.push({ runId: summary.runId, issueId: summary.issueId, outcome: "waiting" });
+      } else if (promoted.promotion.outcome === "promoted") {
+        counts.promoted += 1;
+        runs.push({ runId: summary.runId, issueId: summary.issueId, outcome: "promoted" });
+      } else if (promoted.promotion.outcome === "gate_suppressed") {
+        counts.gateSuppressed += 1;
+        runs.push({
+          runId: summary.runId,
+          issueId: summary.issueId,
+          outcome: "gate_suppressed",
+          message: promoted.promotion.reason,
+        });
+      } else {
+        counts.alreadyPromoted += 1;
+        runs.push({ runId: summary.runId, issueId: summary.issueId, outcome: "already_promoted" });
+      }
+    }
+    return { total: scheduledRuns.length, ...counts, runs };
+  }
+
   function timerClaimWasFirstHeartbeat(
     run: Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot">,
   ): true | undefined {
@@ -2207,6 +2315,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     promoteDueScheduledRetries,
     nextScheduledRetryAt,
     retryScheduledRetryNow,
+    listAgentScheduledRetries,
+    retryAgentScheduledRetriesNow,
 
     scheduleBoundedRetry: async (
       runId: string,

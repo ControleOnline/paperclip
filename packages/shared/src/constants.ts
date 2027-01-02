@@ -1009,7 +1009,9 @@ export const BILLING_TYPES = [
 ] as const;
 export type BillingType = (typeof BILLING_TYPES)[number];
 
-export const COST_STATUSES = ["reported", "estimated", "unpriced"] as const;
+/** "partial": settled from the run's last usage checkpoint because its final
+ * receipt never arrived; a later receipt can still reconcile it. Not a gap. */
+export const COST_STATUSES = ["reported", "estimated", "unpriced", "partial"] as const;
 export type CostStatus = (typeof COST_STATUSES)[number];
 
 export const FINANCE_EVENT_KINDS = [
@@ -1555,6 +1557,10 @@ export const PLUGIN_CAPABILITIES = [
   // user. Same apply-time active-human-member re-verification as above; the
   // web app's approval decision routes are board-only.
   "approvals.respond",
+  // ControleOnline fork (#127): list pending tool-action review cards
+  // (request_confirmation with payload.toolAction) and approve them on behalf
+  // of an active human member. Never resolves any other kind of card.
+  "tool.actions.approve",
   "issue.documents.write",
   "projects.managed",
   "routines.managed",
@@ -1887,6 +1893,8 @@ export const PLUGIN_EVENT_TYPES = [
   "issue.checked_out",
   "issue.released",
   "issue.assignment_wakeup_requested",
+  // ControleOnline fork (#127): a tool-action review card is signed and waiting.
+  "issue.tool_action.review_requested",
   "agent.created",
   "agent.updated",
   "agent.status_changed",

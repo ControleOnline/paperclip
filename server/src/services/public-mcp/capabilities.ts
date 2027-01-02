@@ -62,13 +62,19 @@ export function createMcpApiDispatch(api: Router, parentLocals?: Record<string, 
 
 export const publicMcpCapabilities: Capability[] = [
   {
-    name: "paperclip_connection", description: "Identify the connected person, explicitly authorized company and permissions. This connection acts as the person; assigning a task never impersonates its agent.",
+    name: "paperclip_connection", description: "Identify the connected person, the companies this connection was explicitly authorized for, and permissions. This connection acts as the person; assigning a task never impersonates its agent. When companies lists more than one company, pass the chosen companyId on every call.",
     schema: z.object({}).strict(),
     run: async (p, _a, _api, origin) => ({
       user: { id: p.actor.userId, name: p.actor.userName }, companyId: p.grant.companyId, company: p.company,
       scopes: p.grant.scopes, connectionId: p.grant.id, manageUrl: origin + "/assistant-connections",
       execution: "Tasks run through Paperclip scheduling, budgets and approvals. The assistant subscription does not provide agent execution capacity.",
     }),
+  },
+  {
+    name: "paperclip_list_companies", description: "List the companies the person selected for this connection, with your role in each. Pass one returned id as companyId on each company tool call; access is rechecked on every call.",
+    schema: z.object({}).strict(),
+    // Resolved by the executor, which holds the OAuth membership authority.
+    run: async () => { throw new McpCapabilityError("Resolve the connection's companies before dispatch."); },
   },
   {
     name: "paperclip_list_agents", description: "List the authorized company's agents and availability before delegating. Paused or unavailable agents may not start work.",
@@ -178,10 +184,20 @@ publicMcpCapabilities.push({
 export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiDispatch, transfers?: PublicMcpTransfers) {
   return async (accessToken: string, name: string, input: unknown) => {
     // Recheck membership, pause/archive state, expiry and revocation at invocation.
-    const principal = await oauth.authenticate(accessToken);
+    let principal = await oauth.authenticate(accessToken);
+    // Security rule (#167): every company-scoped call names its company explicitly.
+    // It must be one of the companies selected for this connection AND the person
+    // must still be an active member of it (rechecked live). Any failure is
+    // refused, never defaulted to another company.
+    const scopeTo = async (companyId: unknown) => {
+      if (typeof companyId !== "string") throw new McpCapabilityError("companyId is required for this operation.");
+      try { return await oauth.scopePrincipal(principal, companyId); }
+      catch { throw new McpCapabilityError("Company does not match the authorized connection."); }
+    };
+    let envelopeCompanyId: string | undefined;
     if (name === "paperclip_call_api") {
       const envelope = publicMcpCapabilities.find(c => c.name === name)!.schema.parse(input);
-      if (envelope.companyId !== principal.grant.companyId) throw new McpCapabilityError("Company does not match the authorized connection.");
+      envelopeCompanyId = await scopeTo(envelope.companyId).then(() => String(envelope.companyId));
       name = String(envelope.operationId);
       if (["paperclip_call_api", "paperclip_search_api"].includes(name)) throw new McpCapabilityError("Choose a discovered operation.");
       input = envelope.arguments;
@@ -189,8 +205,20 @@ export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiD
     const capability = publicMcpCapabilities.find((c) => c.name === name);
     if (!capability) throw new McpCapabilityError("Unknown Paperclip operation.");
     const args = capability.schema.parse(input);
-    if (args.companyId !== undefined && args.companyId !== principal.grant.companyId) throw new McpCapabilityError("Company does not match the authorized connection.");
     if (!principal.grant.scopes.includes("paperclip:read")) throw new McpCapabilityError("Read permission is required.");
+    const companyAgnostic = name === "paperclip_connection" || name === "paperclip_list_companies";
+    if (!companyAgnostic) {
+      // An operation reached through call_api must target the envelope's company.
+      if (envelopeCompanyId !== undefined && args.companyId !== envelopeCompanyId) throw new McpCapabilityError("Company does not match the authorized connection.");
+      principal = await scopeTo(args.companyId);
+    }
+    if (name === "paperclip_list_companies") return { companies: await oauth.authorizedCompanies(principal) };
+    if (name === "paperclip_connection") {
+      // Only the selected companies the person can still reach are reported.
+      // companyId/company is the principal's home company: the first of them.
+      const result = await capability.run(principal, args, api, oauth.config.origin, transfers) as Record<string, unknown>;
+      return { ...result, companies: await oauth.authorizedCompanies(principal) };
+    }
     if (!capability.write && !capability.configure) return capability.run(principal, args, api, oauth.config.origin, transfers);
     const scope = capability.configure ? "paperclip:configure" : "paperclip:write";
     if (!principal.grant.scopes.includes(scope) || principal.actor.memberships?.[0]?.membershipRole === "viewer") throw new McpCapabilityError(`${scope} permission is required. Reconnect and approve this permission.`);

@@ -6,6 +6,7 @@ import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
+import { modelSwitchedSince } from "../model-fallback.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
@@ -195,6 +196,9 @@ import { rehomeStrandedLegacyWorkspaceTasks } from "./legacy-workspace-rehome.js
 import { continueTasksAfterWorkspaceWriterReleased } from "./released-writer-escalation.js";
 import { retryReviewsAfterReviewerRecovered } from "./reviewer-recovered-retry.js";
 import { retryTasksAfterConfigurationRecovered } from "./configuration-recovered-retry.js";
+import { readmitTransientFailures } from "./transient-failure-readmission.js";
+import { wakeIdleAgentsForReleasedSlots } from "./released-slot-readmission.js";
+import { cancelStaleRoutineExecutions } from "./stale-routine-executions.js";
 import {
   collectDispositionRepairSourceState,
   readDispositionRepairDurableWaitingState,
@@ -2885,7 +2889,19 @@ export function recoveryService(
     if (existing) return existing;
 
     const now = new Date();
-    const retryAt = readProviderQuotaRetryAt(input.latestRun, now);
+    // ControleOnline fork (#312): when the limit moved the agent to its next
+    // model option, the task runs on it now instead of waiting for the old
+    // model's reset (the same rule as the provider limit wait, #97).
+    const [owner] = await database
+      .select({ runtimeConfig: agents.runtimeConfig })
+      .from(agents)
+      .where(and(eq(agents.companyId, input.issue.companyId), eq(agents.id, input.agentId)))
+      .limit(1);
+    const limitObservedAt = input.latestRun?.finishedAt ?? input.latestRun?.startedAt ?? input.latestRun?.createdAt ?? null;
+    const movedToFallback = Boolean(owner && limitObservedAt && modelSwitchedSince(owner, new Date(limitObservedAt)));
+    const retryAt = movedToFallback
+      ? new Date(now.getTime() + 1000)
+      : readProviderQuotaRetryAt(input.latestRun, now);
     return database.transaction(async (tx) => {
       await notifyScheduledRetryDispatch(tx, { companyId: input.issue.companyId, issueId: input.issue.id });
       const wakeup = await tx
@@ -3758,6 +3774,21 @@ export function recoveryService(
     // was repaired after it, instead of waiting for a person's Retry.
     await retryTasksAfterConfigurationRecovered(db, deps.resumeTaskRetry ?? null, { companyId: opts?.companyId })
       .catch(error => { logger.warn({ err: error }, "Repaired-configuration Retry deferred to the next sweep"); });
+    // ControleOnline fork (paperclip#211): a task parked in blocked after a
+    // transient failure, with nothing else holding it, is readmitted through
+    // the same Retry a person would press: one per agent per sweep, within
+    // the agent's free maxActiveIssues slot, bounded per failure streak.
+    await readmitTransientFailures(db, deps.resumeTaskRetry ?? null, { companyId: opts?.companyId })
+      .catch(error => { logger.warn({ err: error }, "Transient-failure readmission deferred to the next sweep"); });
+    // ControleOnline fork (paperclip#360): a task whose slot was released
+    // (in_progress with no live run -> todo) is woken once its agent is idle,
+    // one per agent per sweep, once per release, at most 3 per task per day.
+    await wakeIdleAgentsForReleasedSlots(db, deps.enqueueWakeup, { companyId: opts?.companyId })
+      .catch(error => { logger.warn({ err: error }, "Released-slot readmission deferred to the next sweep"); });
+    // ControleOnline fork (paperclip#374): a blocked execution of an archived
+    // routine, or one superseded by a later done execution, is cancelled.
+    await cancelStaleRoutineExecutions(db, { companyId: opts?.companyId })
+      .catch(error => { logger.warn({ err: error }, "Stale routine execution settlement deferred to the next sweep"); });
     const rows = await db
       .select({
         action: issueRecoveryActions,
