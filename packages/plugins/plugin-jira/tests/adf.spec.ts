@@ -91,7 +91,7 @@ describe("adfToMarkdown", () => {
 
 describe("textToAdf output against the ADF schema (#112)", () => {
   it("puts version 1 on the doc root, never under attrs", () => {
-    const adf = textToAdf("Moved to review.\n\nPaperclip issue CON-1\n[pc-jira-sync:x]") as Record<string, unknown>;
+    const adf = textToAdf("Moved to review.\n\nPaperclip issue CON-1\n[pc-jira-sync:x]") as unknown as Record<string, unknown>;
     expect(adf.type).toBe("doc");
     expect(adf.version).toBe(1);
     expect(adf.attrs).toBeUndefined();
