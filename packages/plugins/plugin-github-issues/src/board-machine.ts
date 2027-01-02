@@ -51,7 +51,7 @@ export const BOARD_RULES = {
   "R15-human-working-stop-and-notify": "Task humana em Working capturada pelo Paperclip: parar e avisar o dono.",
   "R16-org-app-only-personal-login-flagged": "Agente só com GitHub App da organização; login pessoal é desvio detectável.",
   "R18-in-review-without-gates-returns-to-stage": "In Review é só homologação com gate completo: card aberto em In Review sem produção, sem RC congelada, com gates incompletos e label de estágio volta para Working com o agente do estágio (gate vale para todos, inclusive entrega de pessoa).",
-  "R17-parked-in-review-frees-working": "Task in_review estacionada no próprio estágio (monitor futuro, sem run e sem dono humano) não segura vaga: não ocupa o teto e sai de Working para Ready; volta pela admissão quando o monitor vence.",
+  "R17-stage-in-review-stays-working": "Zero Working -> Ready: task de estágio (QA, Security, Developer...) em in_review fora do DevOps, esperando CI ou serviço externo num monitor futuro, é tratada como in_progress com monitor: fica em Working e ocupa a vaga até In Review.",
 } as const;
 
 export type RuleId = keyof typeof BOARD_RULES;
@@ -294,9 +294,10 @@ export function parkedOnMonitor(status: string, monitorAt: Date | string | null 
 }
 
 /**
- * R17: a task an agent left in_review on its own stage, parked on a future
- * monitor with no run, is not live work either. Only "in_review": a todo uses
- * parkedOnMonitor (the legacy count shares it), DevOps is excluded by the caller.
+ * R17: a task an agent left in_review on its own stage, waiting on a future
+ * monitor with no run (e.g. QA waiting for CI). paperclip#414: outside DevOps
+ * it is in_progress with a monitor: the card stays in Working and keeps its
+ * slot (R05), it never goes back to Ready. DevOps is excluded by the caller.
  */
 export function parkedInReview(
   task: Pick<BoardTask, "status" | "monitorAt" | "activeRun" | "humanOwned"> & Partial<Pick<BoardTask, "assigneeRole">>,
@@ -489,6 +490,8 @@ interface ItemView {
   /** Computed on first use: most of a 2,000+ item board (Backlog, Done) never needs it. */
   readonly owner: OwnerDecision;
   parked: boolean;
+  /** paperclip#414 (R17): a stage task in_review on a future monitor in Working: stays, holds its slot. */
+  waitingInReview: boolean;
   humanWorking: boolean;
 }
 
@@ -497,7 +500,12 @@ function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
   const task = item.task;
   // R07: DevOps never parks on a monitor before Deploy; its monitor does not exempt it.
   const devopsBeforeDeploy = task?.assigneeRole === "devops" && !DEPLOY_COLUMNS.has(column ?? "");
-  const parked = !!task && !devopsBeforeDeploy && (parkedOnMonitor(task.status, task.monitorAt, nowMs) || parkedInReview(task, nowMs, item.labels));
+  // paperclip#414 (R17): in Working, a stage task in_review on a future monitor
+  // (waiting for CI) is in_progress with a monitor, not parked: it keeps the
+  // card and its slot (R05). Elsewhere (Ready) it still neither queues nor counts.
+  const inReviewWait = !!task && !devopsBeforeDeploy && parkedInReview(task, nowMs, item.labels);
+  const waitingInReview = inReviewWait && column === BOARD_COLUMNS.working;
+  const parked = !!task && !devopsBeforeDeploy && (parkedOnMonitor(task.status, task.monitorAt, nowMs) || (inReviewWait && !waitingInReview));
   // R18: a gate review (QA, Security, DBA, Design/UX) of a person's delivery is
   // not a capture of the person's card; the person keeps the code.
   const humanWorking = column === BOARD_COLUMNS.working && (item.humanAssignees?.length ?? 0) > 0 && !gateReviewOfPerson(item);
@@ -512,6 +520,7 @@ function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
       return owner;
     },
     parked,
+    waitingInReview,
     humanWorking,
   };
 }
@@ -868,13 +877,10 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
     if (task.assigneeRole === "devops") return none(v, "DevOps run without the gates: re-routed when it ends", "R07-gates-complete-wake-devops-handoff-in-review");
     return none(v, "work running", "R05-working-stays-until-in-review");
   }
-  if (v.parked) {
-    // R17: a card parked in_review leaves Working, so the column shows only live work.
-    if (task.status === "in_review") {
-      return transition(v, "parkedToReady", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.ready, ruleId: "R17-parked-in-review-frees-working" }]);
-    }
-    return none(v, "parked on a future monitor: no slot", "R08-ceiling-counts-whole-working-column");
-  }
+  // paperclip#414 (R17): a stage task waiting in_review on its monitor (CI)
+  // stays in Working with its execution; never Working -> Ready (R05).
+  if (v.waitingInReview) return none(v, "stage task waiting on its monitor: stays Working, holds its slot", "R17-stage-in-review-stays-working");
+  if (v.parked) return none(v, "parked on a future monitor: no slot", "R08-ceiling-counts-whole-working-column");
   const sameOwner = task.assigneeRole === role;
   const pendingLabels = labelActions(v, role, "R05-working-stays-until-in-review").length > 0;
   if (sameOwner && task.status === "todo" && !pendingLabels) {
@@ -1216,9 +1222,8 @@ export function checkInvariants(before: BoardState, after: BoardState, config: B
     if (!was || was === item) continue;
 
     // R05: Working never goes back to Ready (or Backlog) between gates.
-    // R17: a card parked in_review is the one exception (it was not between gates).
-    const parkedOut = column === BOARD_COLUMNS.ready && !!was.task && parkedInReview(was.task, nowMs, was.labels);
-    if (wasColumn === BOARD_COLUMNS.working && (column === BOARD_COLUMNS.ready || column === BOARD_COLUMNS.backlog) && !parkedOut) {
+    // paperclip#414: no exception, a stage task waiting in_review included (R17).
+    if (wasColumn === BOARD_COLUMNS.working && (column === BOARD_COLUMNS.ready || column === BOARD_COLUMNS.backlog)) {
       violations.push({ ruleId: "R05-working-stays-until-in-review", key, message: `Working -> ${column}` });
     }
 
