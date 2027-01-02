@@ -2,7 +2,7 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { subscribeDatabaseWork } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { createHmac, randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -1111,6 +1111,57 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(routineIssues).toHaveLength(2);
     expect(routineIssues.map((issue) => issue.id)).toContain(previousIssue.id);
     expect(routineIssues.map((issue) => issue.id)).toContain(run.linkedIssueId);
+
+    // The idle older execution is superseded so only one execution stays live.
+    const previousAfter = await issueSvc.getById(previousIssue.id);
+    expect(previousAfter?.status).toBe("cancelled");
+    const newIssue = await issueSvc.getById(run.linkedIssueId!);
+    expect(newIssue?.status).not.toBe("cancelled");
+  });
+
+  it("supersedes an idle in-progress execution parked on a monitor but keeps blocked ones", async () => {
+    const { companyId, issueSvc, routine, svc } = await seedFixture();
+    const parked = await issueSvc.create(companyId, {
+      projectId: routine.projectId,
+      title: routine.title,
+      status: "in_progress",
+      priority: routine.priority,
+      assigneeAgentId: routine.assigneeAgentId,
+      originKind: "routine_execution",
+      originId: routine.id,
+      originRunId: randomUUID(),
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [],
+        monitor: { nextCheckAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(), scheduledBy: "assignee" },
+      },
+    });
+    expect((await issueSvc.getById(parked.id))?.monitorNextCheckAt).not.toBeNull();
+    const waiting = await issueSvc.create(companyId, {
+      projectId: routine.projectId,
+      title: routine.title,
+      status: "blocked",
+      priority: routine.priority,
+      assigneeAgentId: routine.assigneeAgentId,
+      originKind: "routine_execution",
+      originId: routine.id,
+      originRunId: randomUUID(),
+    });
+
+    const run = await svc.runRoutine(routine.id, { source: "manual" });
+    expect(run.status).toBe("issue_created");
+
+    const parkedAfter = await issueSvc.getById(parked.id);
+    expect(parkedAfter?.status).toBe("cancelled");
+    expect(parkedAfter?.monitorNextCheckAt).toBeNull();
+    expect((await issueSvc.getById(waiting.id))?.status).toBe("blocked");
+
+    const live = await db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(eq(issues.originId, routine.id), inArray(issues.status, ["todo", "in_progress"])));
+    expect(live.map((issue) => issue.id)).toEqual([run.linkedIssueId]);
   });
 
   it("creates draft routines without a project or default assignee", async () => {

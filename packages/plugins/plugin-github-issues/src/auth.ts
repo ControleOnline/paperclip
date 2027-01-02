@@ -2,6 +2,7 @@ import { createSign } from "node:crypto";
 import type { PluginContext } from "@paperclipai/plugin-sdk";
 import type { GitHubConnectorConfig } from "./config.js";
 import { GitHubClient, GitHubError, type FetchLike, type TokenSource } from "./github-client.js";
+import type { RateBudget } from "./rate-budget.js";
 
 type Ctx = Pick<PluginContext, "secrets" | "connections">;
 
@@ -173,7 +174,8 @@ export async function resolveToken(ctx: Ctx, companyId: string, config: GitHubCo
   }
 }
 
-export async function createGitHubClient(ctx: Ctx, companyId: string, config: GitHubConnectorConfig, fetchImpl: FetchLike): Promise<GitHubClient> {
+/** paperclip#435: `budget` is the connector's shared rate budget (refusals, reserve, usage). */
+export async function createGitHubClient(ctx: Ctx, companyId: string, config: GitHubConnectorConfig, fetchImpl: FetchLike, budget?: RateBudget): Promise<GitHubClient> {
   if (config.authMode === "app") {
     const { login } = await resolveInstallationToken(ctx, companyId, config, fetchImpl);
     // #589: a sync can outlive the token it started with; the client asks for
@@ -183,9 +185,9 @@ export async function createGitHubClient(ctx: Ctx, companyId: string, config: Gi
       get: async () => (await resolveInstallationToken(ctx, companyId, config, fetchImpl)).token,
       invalidate: (rejected) => invalidateInstallationToken(companyId, config, rejected),
     };
-    const client = new GitHubClient(config.apiBaseUrl, tokens, fetchImpl);
+    const client = new GitHubClient(config.apiBaseUrl, tokens, fetchImpl, undefined, budget);
     client.serviceLogin = login;
     return client;
   }
-  return new GitHubClient(config.apiBaseUrl, await resolveToken(ctx, companyId, config, fetchImpl), fetchImpl);
+  return new GitHubClient(config.apiBaseUrl, await resolveToken(ctx, companyId, config, fetchImpl), fetchImpl, undefined, budget);
 }

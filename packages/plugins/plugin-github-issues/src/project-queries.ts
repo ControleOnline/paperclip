@@ -1,4 +1,4 @@
-import { GitHubError, type GitHubClient } from "./github-client.js";
+import type { GitHubClient } from "./github-client.js";
 
 /**
  * ControleOnline fork (#262): Projects v2 and sub-issue reads used by the
@@ -48,55 +48,42 @@ export function statusFilter(statusField: string, columns: string[]): string {
   return `${field}:${columns.map((c) => `"${c.replace(/"/g, "")}"`).join(",")}`;
 }
 
-/** Number of items in these columns of a Projects v2 board. */
-export async function projectItemCount(client: GraphQL, project: ProjectRef, columns: string[]): Promise<number> {
-  const root = project.ownerType === "user" ? "user" : "organization";
-  const data = await client.graphql<Record<string, { projectV2?: { items?: { totalCount?: number } } | null } | null>>(
-    `query($login: String!, $number: Int!, $query: String!) { ${root}(login: $login) { projectV2(number: $number) { items(first: 1, query: $query) { totalCount } } } }`,
-    { login: project.owner, number: project.number, query: statusFilter(project.statusField, columns) },
-  );
-  const count = data[root]?.projectV2?.items?.totalCount;
-  if (typeof count !== "number") throw new GitHubError("provider_payload", `GitHub project ${project.owner}#${project.number} returned no item count`);
-  return count;
+/** paperclip#435: the board is read over REST; GraphQL stays for the sub-issue walk and column moves. */
+type BoardReader = Pick<GitHubClient, "projectBoardItems">;
+
+function columnSet(columns: string[]): Set<string> {
+  return new Set(columns.map((c) => c.trim().toLowerCase()));
 }
 
-type ParentContent = { id?: string; number?: number; state?: string; repository?: { nameWithOwner?: string } };
-type IssueContent = { __typename?: string; id?: string; number?: number; state?: string; title?: string; createdAt?: string; repository?: { nameWithOwner?: string }; labels?: { nodes?: Array<{ name?: string }> }; author?: { __typename?: string; login?: string } | null; parent?: ParentContent | null };
-type ItemsPage = { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }; nodes?: Array<{ id: string; fieldValueByName?: { name?: string } | null; content?: IssueContent | null }> };
+/** Number of items in these columns of a Projects v2 board (any item type or state, as the board counts them). */
+export async function projectItemCount(client: BoardReader, project: ProjectRef, columns: string[]): Promise<number> {
+  const wanted = columnSet(columns);
+  return (await client.projectBoardItems(project)).filter((item) => wanted.has((item.column ?? "").trim().toLowerCase())).length;
+}
 
-/** Open issue cards in these columns of a Projects v2 board. */
-export async function projectIssues(client: GraphQL, project: ProjectRef, columns: string[], limit = 5000): Promise<ProjectIssueItem[]> {
-  const root = project.ownerType === "user" ? "user" : "organization";
+/** Open issue cards in these columns of a Projects v2 board, in board order. */
+export async function projectIssues(client: BoardReader, project: ProjectRef, columns: string[], limit = 5000): Promise<ProjectIssueItem[]> {
+  const wanted = columnSet(columns);
   const out: ProjectIssueItem[] = [];
-  let after: string | null = null;
-  do {
-    const data: Record<string, { projectV2?: { items?: ItemsPage } | null } | null> = await client.graphql(
-      `query($login: String!, $number: Int!, $query: String!, $field: String!, $after: String) { ${root}(login: $login) { projectV2(number: $number) { items(first: 100, after: $after, query: $query) { pageInfo { hasNextPage endCursor } nodes { id fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } content { __typename ... on Issue { id number state title createdAt repository { nameWithOwner } labels(first: 50) { nodes { name } } author { __typename login } parent { id number state repository { nameWithOwner } } } } } } } } }`,
-      { login: project.owner, number: project.number, query: `is:issue is:open ${statusFilter(project.statusField, columns)}`, field: project.statusField, after },
-    );
-    const page: ItemsPage | undefined = data[root]?.projectV2?.items;
-    for (const node of page?.nodes ?? []) {
-      const c = node.content;
-      if (c?.__typename !== "Issue" || !c.id || !c.number || !c.repository?.nameWithOwner) continue;
-      out.push({
-        itemId: node.id,
-        column: node.fieldValueByName?.name ?? null,
-        nodeId: c.id,
-        number: c.number,
-        repository: c.repository.nameWithOwner,
-        state: (c.state ?? "").toLowerCase(),
-        title: c.title ?? "",
-        createdAt: c.createdAt ?? "",
-        labels: (c.labels?.nodes ?? []).map((l) => l.name ?? "").filter(Boolean),
-        author: c.author?.login ? { login: c.author.login, isBot: c.author.__typename === "Bot" } : null,
-        parent: c.parent?.id && c.parent.number && c.parent.repository?.nameWithOwner
-          ? { nodeId: c.parent.id, number: c.parent.number, repository: c.parent.repository.nameWithOwner, state: (c.parent.state ?? "").toLowerCase() }
-          : null,
-      });
-    }
-    after = page?.pageInfo?.hasNextPage ? page.pageInfo.endCursor ?? null : null;
-  } while (after && out.length < limit);
-  return out.slice(0, limit);
+  for (const item of await client.projectBoardItems(project)) {
+    if (out.length >= limit) break;
+    if (!item.isIssue || !item.nodeId || !item.number || !item.repository || item.state !== "open") continue;
+    if (!wanted.has((item.column ?? "").trim().toLowerCase())) continue;
+    out.push({
+      itemId: item.itemId,
+      column: item.column,
+      nodeId: item.nodeId,
+      number: item.number,
+      repository: item.repository,
+      state: item.state,
+      title: item.title,
+      createdAt: item.createdAt,
+      labels: item.labels,
+      author: item.author,
+      parent: item.parent,
+    });
+  }
+  return out;
 }
 
 /** Topmost parent of an issue (itself when it has none). Stops on a cycle. */

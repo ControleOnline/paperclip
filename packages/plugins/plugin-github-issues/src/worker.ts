@@ -10,6 +10,8 @@ import { PLUGIN_ID, SYNC_JOB_KEY } from "./manifest.js";
 import { SyncEngine, linkScope } from "./sync-engine.js";
 import { parseWebhook, verifySignature, type WebhookHint } from "./webhook.js";
 import { Watchdog } from "./watchdog.js";
+import { RateBudget } from "./rate-budget.js";
+import { WebhookPromotionGate } from "./backlog-promotion.js";
 
 export interface GitHubIssuesPluginOptions {
   fetch?: FetchLike;
@@ -54,6 +56,20 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
   const syncing = new Set<string>();
   // #437: consecutive sync runs with a rejected GitHub credential, per company.
   const authFailures = new AuthFailureTracker();
+  // paperclip#435: one rate budget per company connector, shared by the sync
+  // and the webhooks (same installation): a refusal seen by one is respected
+  // by the others, and the usage report covers both.
+  const budgets = new Map<string, RateBudget>();
+  const budgetOf = (companyId: string, config: GitHubConnectorConfig) => {
+    const key = `${companyId}:${config.authMode}:${config.apiBaseUrl}`;
+    let budget = budgets.get(key);
+    if (!budget) {
+      budget = new RateBudget(() => now().getTime());
+      budgets.set(key, budget);
+    }
+    return budget;
+  };
+  const webhookPromotion = new WebhookPromotionGate(() => now().getTime());
   const pendingHints = new Map<string, Map<string, { hint: WebhookHint; verified: boolean }>>();
 
   function deferHint(companyId: string, hint: WebhookHint, verified: boolean): void {
@@ -145,7 +161,7 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
       const fetchImpl: FetchLike = options.fetch ?? ((url, init) => ctx.http.fetch(url, init));
       let engine: SyncEngine | null = null;
       try {
-        const client = await createGitHubClient(ctx, companyId, config, fetchImpl);
+        const client = await createGitHubClient(ctx, companyId, config, fetchImpl, budgetOf(companyId, config));
         const governance = await governed(companyId, config, client);
         config = governance.config;
         engine = await SyncEngine.open({ ctx, pluginId: ctx.manifest.id ?? PLUGIN_ID, companyId, config, client, now });
@@ -260,7 +276,11 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
                 // that arrived during the poll are applied before it is released.
                 syncing.delete(companyId);
                 const deferredHints = await drainHints(companyId, engine);
-                return { ...polled, deferredHints, lastError: engine.health.lastError?.message ?? null, authRejected };
+                // paperclip#435: what the connector spent on GitHub since the last
+                // sync (this poll and the webhooks in between), per resource and
+                // per operation, with the remaining GitHub reported.
+                const githubUsage = engine.reportGitHubUsage();
+                return { ...polled, deferredHints, lastError: engine.health.lastError?.message ?? null, authRejected, githubUsage };
               } finally {
                 syncing.delete(companyId);
               }
@@ -395,7 +415,10 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
           engine.health.webhookVerified = verified;
           const outcome = await engine.applyHint(hint);
           // #262: a card leaving the last watched column can free the board (never throws).
-          await engine.promoteBacklog();
+          // paperclip#435: promotion reads the whole board (REST), so a webhook
+          // runs it only for an event that can free a column, at most once per
+          // WEBHOOK_PROMOTION_INTERVAL_MS; the 15-minute sync runs it anyway.
+          if (webhookPromotion.allow(companyId, hint.eventType)) await engine.promoteBacklog();
           return outcome;
         });
       }

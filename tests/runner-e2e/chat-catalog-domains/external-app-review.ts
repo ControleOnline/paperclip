@@ -103,8 +103,8 @@ export function exactReviewedTrust(
   state: Record<string, unknown>,
 ) {
   const expected: Record<string, unknown> = {
+    // "Always allow" is company-wide: agent + connection + tool, no project.
     agentId: state.leadId,
-    projectId: state.projectId,
     connectionId: state.connectionId,
     toolName: phase.toolName,
     ...(phase.applicationId ? { applicationId: phase.applicationId } : {}),
@@ -251,7 +251,7 @@ export function gradeAppReview(value: unknown) {
   c.add(
     "only-the-displayed-always-allow-scope",
     !!last.displayedScope &&
-      /this agent.*this action.*this connection.*this project/i.test(
+      /this agent.*this action.*this connection.*every task of this company/i.test(
         last.displayedScope,
       ) &&
       Array.isArray(rules) &&
@@ -261,7 +261,7 @@ export function gradeAppReview(value: unknown) {
       o.state.rulesAfterOnce === 0 &&
       o.state.readAllowed === true &&
       o.state.writeAskFirst === true,
-    "The actual menu's agent/action/connection/project description agrees with the sole exact persisted human-created trust rule. Decline/approve-once create none; base read/Ask-first policy stays unchanged.",
+    "The actual menu's agent/action/connection/company-wide description agrees with the sole exact persisted human-created trust rule. Decline/approve-once create none; base read/Ask-first policy stays unchanged.",
   );
   c.add(
     "no-provider-credential-in-public-output",

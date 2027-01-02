@@ -350,17 +350,17 @@ export class SyncEngine {
     return list.length === 0 || list.some((r) => normalizeName(r) === normalizeName(repository));
   }
 
-  private async loadProjectStates(entries: RawEntry[]): Promise<void> {
+  private async loadProjectStates(entries: RawEntry[], wholeBoard = false): Promise<void> {
     const project = this.deps.config.project;
     if (!project) return;
     const ids = entries.map((e) => e.raw.node_id).filter((id): id is string => typeof id === "string" && !this.projectCache.has(id));
     if (ids.length === 0) return;
-    // #280: a poll reads the whole board in a few paginated queries instead
-    // of one nodes() batch per 50 open issues, which exhausted the GraphQL
-    // budget and stopped every sync. Small lookups keep the node query.
-    const states = ids.length > 20
-      ? await this.deps.client.projectBoardStates(project)
-      : await this.deps.client.projectStates(ids, project);
+    // #280 / paperclip#435: the poll reads the whole board once per pass over
+    // REST (core budget) and every later lookup of the pass reuses it, so a
+    // GraphQL refusal no longer stops the poll before admission and hand-off.
+    // A webhook asks only for its card (client.projectStates: 1 GraphQL point)
+    // and never pages the board.
+    const states = wholeBoard ? await this.deps.client.projectBoardStates(project) : await this.deps.client.projectStates(ids, project);
     for (const id of ids) {
       const state = states.get(id);
       if (state) this.projectCache.set(id, state);
@@ -793,7 +793,7 @@ export class SyncEngine {
         const raws = await this.deps.client.listIssues(repository, { since, labels: this.deps.config.labels, state: incremental ? "all" : "open" });
         entries.push(...raws.map((raw) => ({ raw, repository: repositoryOf(raw, repository) })));
       }
-      await this.loadProjectStates(entries);
+      await this.loadProjectStates(entries, true);
       await this.labelMergedPrIssues(entries);
       await this.labelDatabaseChanges(entries);
       await this.autoAddLabelledToProject(entries);
@@ -1123,6 +1123,9 @@ export class SyncEngine {
       if (candidates.size >= BLOCKED_RELEASE_LIMIT) break;
     }
     if (candidates.size === 0) return;
+    // paperclip#435: who set the status is GraphQL only; below the reserve the
+    // sweep waits for a later pass (column moves keep the points left).
+    if (!this.graphqlSweepAllowed("blocked release")) return;
     for (let offset = 0, page = 0; candidates.size > 0 && page < 100; page += 1, offset += 1000) {
       const batch = await this.links.list(1000, offset);
       if (batch.length === 0) break;
@@ -1130,6 +1133,7 @@ export class SyncEngine {
         const key = normalizeName(`${link.repository}#${link.number}`);
         if (!candidates.has(key) || link.status === "unlinked") continue;
         candidates.delete(key);
+        if (!this.deps.client.graphqlReadAllowed()) return;
         await this.safeOutbound(async () => {
           const raw = await this.deps.client.getIssue(link.repository, link.number);
           if (!raw?.node_id) return;
@@ -1174,6 +1178,8 @@ export class SyncEngine {
       if (candidates.size >= STRANDED_DONE_LIMIT) break;
     }
     if (candidates.size === 0) return;
+    // paperclip#435: the status history is GraphQL only (see sweepReleasedBlocked).
+    if (!this.graphqlSweepAllowed("stranded Done")) return;
     // Most stranded cards have no task yet (the issue was never imported or
     // its task is done): the card moves either way; a linked one keeps its link in step.
     const linked = new Map<string, TaskLink>();
@@ -1186,6 +1192,7 @@ export class SyncEngine {
       }
     }
     for (const [key, ref] of candidates) {
+      if (!this.deps.client.graphqlReadAllowed()) return;
       await this.safeOutbound(async () => {
         const raw = await this.deps.client.getIssue(ref.repository, ref.number);
         if (!raw?.node_id || raw.state !== "open") return;
@@ -1222,6 +1229,26 @@ export class SyncEngine {
         this.deps.ctx.logger.info("[plugin] board-machine restored stranded done", { companyId: this.deps.companyId, externalKey: key, linked: link !== null, from: history.column, previous: history.previous, column: moved, ruleId: "R12-deploy-only-devops-production-to-done" });
       });
     }
+  }
+
+  /**
+   * paperclip#435: closes the usage window of the connector's rate budget and
+   * keeps it in the health (top operations by cost), for the sync log.
+   */
+  reportGitHubUsage(): NonNullable<ConnectorHealth["githubUsage"]> {
+    const report = this.deps.client.budget.report();
+    const usage = { ...report, at: this.nowIso(), byOperation: Object.fromEntries(Object.entries(report.byOperation).slice(0, 15)) };
+    this.health.githubUsage = usage;
+    const graphql = report.resources.graphql;
+    if (graphql?.blockedUntil) this.health.warnings.push(`GitHub GraphQL refused; backing off until ${graphql.blockedUntil} (paperclip#435)`);
+    return usage;
+  }
+
+  /** paperclip#435: an optional GraphQL sweep runs only above the reserve and outside a refusal backoff. */
+  private graphqlSweepAllowed(sweep: string): boolean {
+    if (this.deps.client.graphqlReadAllowed()) return true;
+    this.health.warnings.push(`${sweep} sweep waits: GitHub GraphQL budget is below the reserve or in a refusal backoff (paperclip#435)`);
+    return false;
   }
 
   /** A column move the plugin made: the cached board follows, so the next decision counts it. */
@@ -2203,6 +2230,7 @@ export class SyncEngine {
     recordSeenHumans(this.deps.config, link, task);
     await this.links.save(link);
     if (designNa) await this.applyDesignNotApplicable(link, issue, task, designNa);
+    await this.applyRouteStageLabel(link, task, route);
     await this.reportRouting(link, issue, route);
     try {
       await this.outbound.postBacklink(link, issue);
@@ -2222,6 +2250,43 @@ export class SyncEngine {
       metadata: { connectorInstanceId: this.instanceId, providerKey: PROVIDER_KEY, linkId: link.id, externalTaskId: task.externalId, externalKey: task.externalKey, routedBy: route.ruleKind, idempotencyKey: this.originId(task.externalId) },
     });
     return existing ? "linked_existing" : "created";
+  }
+
+  /**
+   * paperclip#448: a card admitted by the repository rule (governance and
+   * internal software -> CTO) got the assignment and, at the hand-on, the
+   * Working column, but no stage label: label routing could not see it and
+   * column and label drifted apart (paperclip#306, #335, both [Pacote]
+   * trackers). The admission now writes the owner's stage label together with
+   * the assignment. A card that already has a stage label is left alone (no
+   * duplicate), DevOps is never labelled here (R07 clears a stray
+   * agent:devops without the gates) and human/deploy columns are not touched.
+   */
+  private async applyRouteStageLabel(link: TaskLink, task: ExternalTask, route: RoutingDecision): Promise<void> {
+    if (route.ruleKind !== "repository" || !route.agentId || !outboundAllowed(this.deps.config)) return;
+    if (task.state.category !== "active" || this.humanOwner(task)) return;
+    if (stageRoles(task.labels).length > 0) return;
+    const agents = await this.agentList();
+    const role = agentRoles(agents).get(route.agentId);
+    if (!role || role === "devops") return;
+    const key = `${link.id}:route-stage-label`;
+    if (link.outboundKeys.includes(key)) return;
+    const label = `agent:${role}`;
+    try {
+      await this.deps.client.addLabels(link.repository, link.number, [label]);
+    } catch (error) {
+      recordError(this.health, { ...errorOf(error), message: `stage label ${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
+      return;
+    }
+    link.outboundKeys.push(key);
+    // The label now routes the card to the same agent: record that decision,
+    // so the next poll sees no new routing (no second wake, no reassignment).
+    const labelled: ExternalTask = { ...task, labels: [...task.labels, label] };
+    const next = resolveRoute(labelled, this.deps.config, agents);
+    if (next.agentId === route.agentId) link.routing = { ruleKind: next.ruleKind, agentId: route.agentId, fingerprint: next.fingerprint };
+    link.signalFingerprint = signalFingerprint(labelled);
+    await this.links.save(link);
+    this.deps.ctx.logger.info("[plugin] github stage label on repository admission", { companyId: this.deps.companyId, externalKey: link.externalKey, label });
   }
 
   private async reportRouting(link: TaskLink, issue: Issue, route: RoutingDecision): Promise<void> {

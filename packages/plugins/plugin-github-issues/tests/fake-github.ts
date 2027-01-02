@@ -70,6 +70,11 @@ export class FakeGitHub {
   hiddenRepos = new Set<string>();
   /** paperclip#384: native blocked_by relations, dependent REST id -> blocker REST ids. */
   blockedBy = new Map<number, number[]>();
+  /**
+   * paperclip#435: every GraphQL call answers RATE_LIMITED (HTTP 200 with
+   * errors), as GitHub does when the installation's GraphQL budget is spent.
+   */
+  graphqlRateLimited = false;
   private seq = 1000;
   private bump = 0;
 
@@ -139,6 +144,11 @@ export class FakeGitHub {
 
   /** Repository files served by the contents API, keyed by "owner/repo/path". */
   files = new Map<string, string>();
+
+  /** paperclip#435: GraphQL reads (queries, not mutations) the connector sent. */
+  graphqlQueries(): FakeRequest[] {
+    return this.requests.filter((r) => r.method === "POST" && r.url.endsWith("/graphql") && !/^\s*mutation\b/.test(String((r.body as { query?: string })?.query ?? "")));
+  }
 
   writes(): FakeRequest[] {
     return this.requests.filter((r) => r.method !== "GET" && !(r.url.endsWith("/graphql") && !String((r.body as { query?: string })?.query ?? "").startsWith("mutation")));
@@ -214,7 +224,16 @@ export class FakeGitHub {
       if (content === undefined) return json({ message: "Not Found" }, 404);
       return json({ encoding: "base64", content: Buffer.from(content).toString("base64") });
     }
-    if (path === "/graphql" && method === "POST") return this.graphql(body as { query: string; variables: Record<string, unknown> }, json);
+    if (path === "/graphql" && method === "POST") {
+      if (this.graphqlRateLimited) {
+        const reset = String(Math.floor(this.now() / 1000) + 600);
+        return json({ errors: [{ type: "RATE_LIMITED", message: "API rate limit already exceeded for installation ID 1." }] }, 200, { "x-ratelimit-resource": "graphql", "x-ratelimit-remaining": "0", "x-ratelimit-limit": "5000", "x-ratelimit-reset": reset });
+      }
+      return this.graphql(body as { query: string; variables: Record<string, unknown> }, json);
+    }
+    // paperclip#435: the REST Projects v2 API (project, fields, items).
+    const projectRest = new RegExp(`^/orgs/${OWNER}/projectsV2/(\\d+)(/fields|/items)?$`).exec(path);
+    if (projectRest && method === "GET") return this.projectRest(projectRest[2] ?? "", parsed, json);
 
     if (path === "/search/issues" && method === "GET") {
       // #311: enough of the search syntax for the webhook sibling lookup.
@@ -391,6 +410,46 @@ export class FakeGitHub {
       const column = this.columns.get(i.node_id);
       return column !== undefined && wanted.has(column.toLowerCase()) && (!openOnly || i.state === "open");
     });
+  }
+
+  /** paperclip#435: REST render of a board card, as GET .../projectsV2/N/items answers it. */
+  private restItem(nodeId: string, column: string) {
+    const issue = this.byNode(nodeId);
+    const parentNode = issue ? this.parents.get(issue.node_id) : undefined;
+    // Same parent the GraphQL fake reported (setParent / linkSubIssue), so the board reads did not change.
+    const parent = parentNode ? this.byNode(parentNode) : undefined;
+    const author = issue ? this.graphAuthor(issue) : null;
+    return {
+      id: 900000 + (issue?.id ?? 0),
+      node_id: `item-${nodeId}`,
+      content_type: "Issue",
+      content: issue
+        ? { ...this.render(issue), user: author ? { login: author.login, type: author.__typename === "Bot" ? "Bot" : "User" } : null }
+        : { node_id: nodeId },
+      fields: [
+        { id: 101, name: "Status", data_type: "single_select", value: { id: this.projectOptions.find((o) => o.name === column)?.id ?? "opt-x", name: { raw: column, html: column } } },
+        { id: 102, name: "Parent issue", data_type: "parent_issue", value: parent ? { node_id: parent.node_id, number: parent.number, state: parent.state, repository_url: `${API}/repos/${parent.repo}` } : null },
+      ],
+    };
+  }
+
+  /** Project reads of the REST Projects v2 API; items page with `after` like GitHub. */
+  private projectRest(sub: string, parsed: URL, json: (value: unknown, status?: number, extra?: Record<string, string>) => Response): Response {
+    if (sub === "") return json({ id: 7, node_id: "proj-node", number: 7 });
+    if (sub === "/fields") {
+      return json([
+        { id: 100, node_id: "field-title", name: "Title", data_type: "title" },
+        { id: 101, node_id: "field-status", name: "Status", data_type: "single_select", options: this.projectOptions.map((o) => ({ id: o.id, name: { raw: o.name, html: o.name } })) },
+        { id: 102, node_id: "field-parent", name: "Parent issue", data_type: "parent_issue" },
+      ]);
+    }
+    const all = [...this.columns.entries()];
+    const size = Math.min(Number(parsed.searchParams.get("per_page") ?? "100"), this.pageSize);
+    const offset = Number(parsed.searchParams.get("after") ?? "0");
+    const slice = all.slice(offset, offset + size).map(([id, column]) => this.restItem(id, column));
+    const next = new URL(parsed.toString());
+    next.searchParams.set("after", String(offset + size));
+    return json(slice, 200, offset + size < all.length ? { link: `<${next.toString()}>; rel="next"` } : {});
   }
 
   private graphql(body: { query: string; variables: Record<string, unknown> }, json: (value: unknown, status?: number) => Response): Response {
