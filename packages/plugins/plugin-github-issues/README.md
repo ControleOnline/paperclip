@@ -39,6 +39,15 @@ Authentication (`authMode`):
   `<app-slug>[bot]` (used for echo detection without calling `GET /user`). The App needs Issues (read/write), Metadata
   (read) and, for project columns, organization Projects (read/write).
 
+GitHub rate limits: the board (status, labels, parent of every card) is read through the REST Projects v2 API
+(`GET /orgs/<owner>/projectsV2/<n>/items`, core budget), once per sync and once per webhook that needs it. GraphQL is
+used for column moves and a few reads REST does not offer (who set a status, the status history, the sub-issue walk);
+those reads stop when fewer than 500 GraphQL points are left, so the points go to column moves. When GitHub refuses a
+call (primary or secondary limit, or GraphQL `RATE_LIMITED`), the connector waits the time GitHub gave before calling
+that resource again, and a secondary limit is no longer taken for rejected credentials. The sync log
+(`github issues sync finished`, field `githubUsage`) and the health show what the connector spent since the last sync,
+per resource and per operation, and the remaining GitHub reported.
+
 | Field | Example |
 | --- | --- |
 | `owner` | `ControleOnline` |

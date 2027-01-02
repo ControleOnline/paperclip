@@ -117,6 +117,12 @@ async function promote(host: PromotionHost): Promise<string[]> {
   const chosen = rankCandidates(candidates, rule.firstRepositories, config.admission.priority)[0];
   if (!chosen) return [];
 
+  // paperclip#435: the sub-issue walk is GraphQL; below the reserve it waits
+  // for the next pass instead of moving half a package.
+  if (!client.graphqlReadAllowed()) {
+    host.warn("backlog promotion waits: GitHub GraphQL budget is below the reserve or in a refusal backoff (paperclip#435)");
+    return [];
+  }
   const tree = await issueFamily(client, chosen.nodeId);
   const root = tree[0] ?? { number: chosen.number, repository: chosen.repository };
   const family = tree.filter((m) => m.state === "open" && host.inScope(m.repository));

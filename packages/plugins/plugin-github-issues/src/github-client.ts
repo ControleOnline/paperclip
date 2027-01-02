@@ -1,4 +1,5 @@
 import type { PullRequestFile } from "./database-review.js";
+import { GRAPHQL_RESERVE_POINTS, RateBudget, resourceOfUrl } from "./rate-budget.js";
 import type { ErrorCategory } from "./types.js";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -79,6 +80,95 @@ export interface ProjectMeta {
   options: Array<{ id: string; name: string }>;
 }
 
+export interface BoardProject {
+  owner: string;
+  ownerType: "organization" | "user";
+  number: number;
+  statusField: string;
+}
+
+/**
+ * paperclip#435: one card of the board as the REST Projects v2 API returns it.
+ * Issue cards carry their content; pull requests and drafts only count.
+ */
+export interface BoardItem {
+  itemId: string;
+  column: string | null;
+  isIssue: boolean;
+  nodeId: string | null;
+  number: number | null;
+  repository: string | null;
+  state: string;
+  title: string;
+  createdAt: string;
+  labels: string[];
+  author: { login: string; isBot: boolean } | null;
+  parent: { nodeId: string; number: number; repository: string; state: string } | null;
+}
+
+interface BoardSnapshot {
+  items: BoardItem[];
+  byNode: Map<string, BoardItem>;
+  byItem: Map<string, BoardItem>;
+}
+
+interface RestProjectField {
+  id?: number | string;
+  node_id?: string;
+  name?: string | { raw?: string };
+  data_type?: string;
+  options?: Array<{ id?: string; name?: string | { raw?: string } }>;
+}
+
+interface RestProjectItem {
+  node_id?: string;
+  content_type?: string;
+  content?: {
+    node_id?: string;
+    number?: number;
+    state?: string;
+    title?: string;
+    created_at?: string;
+    repository_url?: string;
+    labels?: Array<string | { name?: string }>;
+    user?: { login?: string; type?: string } | null;
+  } | null;
+  fields?: Array<{ id?: number | string; data_type?: string; value?: unknown }>;
+}
+
+function textOf(value: string | { raw?: string } | null | undefined): string | null {
+  if (typeof value === "string") return value;
+  return value?.raw ?? null;
+}
+
+function repositoryFromUrl(url: string | undefined): string | null {
+  const match = /\/repos\/([^/]+)\/([^/?#]+)/.exec(url ?? "");
+  return match ? `${decodeURIComponent(match[1]!)}/${decodeURIComponent(match[2]!)}` : null;
+}
+
+/** A short name of a request for the usage report: method and path without ids. */
+export function operationOf(method: string, url: string, base: string): string {
+  const path = (url.startsWith(base) ? url.slice(base.length) : url).split("?")[0] ?? url;
+  const template = path
+    .replace(/^\/repos\/[^/]+\/[^/]+/, "/repos/:repo")
+    .replace(/^\/(orgs|users|organizations)\/[^/]+\/projectsV2\/\d+/, "/projects/:owner/:n")
+    .replace(/\/\d+(?=\/|$)/g, "/:n");
+  return `${method} ${template}`;
+}
+
+/** A short name of a GraphQL document: its operation name, else its first root field. */
+export function graphqlOperationOf(query: string): string {
+  const named = /^\s*(query|mutation)\s+(\w+)/.exec(query);
+  if (named) return `graphql ${named[1]} ${named[2]}`;
+  const kind = /^\s*mutation\b/.test(query) ? "mutation" : "query";
+  const root = /\{\s*(\w+)/.exec(query)?.[1] ?? "anonymous";
+  return `graphql ${kind} ${root}`;
+}
+
+function isMutation(query: string): boolean {
+  return /^\s*mutation\b/.test(query);
+}
+
 export class GitHubError extends Error {
   readonly category: ErrorCategory;
   readonly status: number | null;
@@ -136,6 +226,8 @@ export class GitHubClient {
     token: string | TokenSource,
     private readonly fetchImpl: FetchLike,
     private readonly sleep: (ms: number) => Promise<void> = defaultSleep,
+    /** paperclip#435: refusals, remaining points and usage, shared by the clients of one connector. */
+    readonly budget: RateBudget = new RateBudget(),
   ) {
     this.base = apiBaseUrl.replace(/\/+$/, "");
     this.tokens = typeof token === "string" ? { get: async () => token, invalidate: () => {} } : token;
@@ -147,16 +239,37 @@ export class GitHubClient {
   private readonly refreshable: boolean;
 
   /**
+   * paperclip#435: whether an optional GraphQL read may run now: GraphQL is not
+   * in a refusal backoff and its remaining points are above the reserve kept
+   * for column moves. Sweeps that need GraphQL ask before they start.
+   */
+  graphqlReadAllowed(reserve = GRAPHQL_RESERVE_POINTS): boolean {
+    return this.budget.blockedFor("graphql") === 0 && !this.budget.belowReserve("graphql", reserve);
+  }
+
+  private refusedError(resource: string, waitSeconds: number, detail: string): GitHubError {
+    return new GitHubError("provider_rate_limited", `GitHub ${resource} rate limit: ${detail}; waiting ${waitSeconds}s before calling it again`, null, waitSeconds);
+  }
+
+  /**
    * ControleOnline fork (#266): the host's plugin fetch never follows
    * redirects (SSRF guard), so a renamed or transferred repository answers
    * 301 (GET) or 307/308 (any method) and every read of its old name failed.
    * Follow the Location here, only to the same API origin and at most
    * MAX_REDIRECTS times; each hop goes back through the host's guarded fetch.
    */
-  private async send(method: string, url: string, body?: unknown): Promise<Response> {
+  private async send(method: string, url: string, body?: unknown, operation?: string): Promise<Response> {
+    // paperclip#435: while GitHub's refusal lasts, do not knock again.
+    const resource = resourceOfUrl(url);
+    const label = operation ?? operationOf(method, url, this.base);
+    const blocked = this.budget.blockedFor(resource);
+    if (blocked > 0) {
+      this.budget.record(resource, label, 0, true);
+      throw this.refusedError(resource, Math.ceil(blocked / 1000), "refused earlier");
+    }
     let target = url;
     for (let hops = 0; ; hops += 1) {
-      const response = await this.sendWithRetry(method, target, body);
+      const response = await this.sendWithRetry(method, target, body, label);
       const next = this.redirectTarget(method, response);
       if (!next) return this.check(method, target, response);
       if (hops >= MAX_REDIRECTS) {
@@ -186,7 +299,7 @@ export class GitHubClient {
     return url.replace(this.base, "").split("?")[0] ?? url;
   }
 
-  private async sendWithRetry(method: string, url: string, body?: unknown): Promise<Response> {
+  private async sendWithRetry(method: string, url: string, body: unknown, label: string): Promise<Response> {
     let reauthenticated = false;
     for (let retries = 0; ; retries += 1) {
       const canRetry = method === "GET" && retries < MAX_TRANSIENT_READ_RETRIES;
@@ -200,6 +313,9 @@ export class GitHubClient {
       }
       try {
         response = await this.sendOnce(method, url, token, body);
+        const resource = resourceOfUrl(url);
+        this.budget.observe(response.headers, resource);
+        this.budget.record(resource, label);
       } catch (error) {
         if (canRetry && error instanceof GitHubError && error.category === "provider_request") {
           await this.sleep(TRANSIENT_RETRY_BASE_MS * 2 ** retries);
@@ -243,13 +359,36 @@ export class GitHubClient {
     return response;
   }
 
-  private check(method: string, url: string, response: Response): Response {
+  /**
+   * paperclip#435: how long GitHub asked to wait, from retry-after, else from
+   * x-ratelimit-reset when the remaining is 0; null = not said.
+   */
+  private waitOf(response: Response): number | null {
+    const retryAfter = Number(response.headers.get("retry-after"));
+    if (Number.isFinite(retryAfter) && retryAfter > 0) return retryAfter;
+    const reset = Number(response.headers.get("x-ratelimit-reset"));
+    if (response.headers.get("x-ratelimit-remaining") === "0" && Number.isFinite(reset) && reset > 0) {
+      return Math.max(1, Math.ceil(reset - this.budget.nowMs() / 1000));
+    }
+    return null;
+  }
+
+  private async check(method: string, url: string, response: Response): Promise<Response> {
     const path = url.replace(this.base, "").split("?")[0];
-    if (response.status === 429 || (response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0")) {
-      const reset = Number(response.headers.get("x-ratelimit-reset"));
-      const retryAfter = Number(response.headers.get("retry-after"));
-      const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : Number.isFinite(reset) && reset > 0 ? Math.max(0, Math.ceil(reset - Date.now() / 1000)) : null;
-      throw new GitHubError("provider_rate_limited", "GitHub rate limit reached", response.status, wait);
+    // paperclip#435: a secondary (or installation) limit answers 403 with the
+    // remaining above 0 and says so only in the body. It used to be taken for
+    // rejected credentials (provider_auth), which also dropped the token.
+    let limited = response.status === 429 || (response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0");
+    let detail = "";
+    if (!limited && response.status === 403) {
+      detail = await response.clone().text().catch(() => "");
+      limited = /rate limit/i.test(detail);
+    }
+    if (limited) {
+      const resource = resourceOfUrl(url);
+      const seconds = this.budget.refuse(resource, this.waitOf(response));
+      const error = this.refusedError(resource, seconds, `${method} ${path} answered ${response.status}`);
+      throw new GitHubError(error.category, error.message, response.status, seconds);
     }
     if (response.status === 401 || response.status === 403) {
       throw new GitHubError("provider_auth", `GitHub rejected credentials for ${method} ${path} (${response.status})`, response.status);
@@ -443,15 +582,43 @@ export class GitHubClient {
     await this.request("PATCH", `${repoPath(repository)}/issues/${number}`, { state: "closed", state_reason: "completed" });
   }
 
-  async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
-    const result = await this.json<{ data?: T; errors?: Array<{ message?: string }> }>(
-      await this.send("POST", graphqlUrl(this.base), { query, variables }),
-      "graphql",
-    );
+  /**
+   * paperclip#435: a GraphQL call. Reads are optional by default: below the
+   * reserve (GRAPHQL_RESERVE_POINTS) or during a refusal they are not sent, so
+   * the points left go to column moves. Each query also asks for its own
+   * rateLimit { cost remaining }, which feeds the usage report. A RATE_LIMITED
+   * answer (HTTP 200 with errors) backs GraphQL off until the reset.
+   */
+  async graphql<T>(query: string, variables: Record<string, unknown>, options: { essential?: boolean } = {}): Promise<T> {
+    const mutation = isMutation(query);
+    const essential = options.essential ?? mutation;
+    const operation = graphqlOperationOf(query);
+    if (!essential && this.budget.belowReserve("graphql", GRAPHQL_RESERVE_POINTS)) {
+      const state = this.budget.state("graphql");
+      this.budget.record("graphql", operation, 0, true);
+      const wait = state?.resetAt ? Math.max(1, Math.ceil(state.resetAt - this.budget.nowMs() / 1000)) : 60;
+      throw new GitHubError("provider_rate_limited", `GitHub graphql budget below the reserve of ${GRAPHQL_RESERVE_POINTS} points (${state?.remaining ?? "?"} left): ${operation} skipped, the rest is kept for column moves`, null, wait);
+    }
+    const measured = mutation || !/^\s*query\b/.test(query) ? query : query.replace(/\}\s*$/, " rateLimit { cost remaining resetAt limit } }");
+    const response = await this.send("POST", graphqlUrl(this.base), { query: measured, variables }, operation);
+    const result = await this.json<{ data?: T & { rateLimit?: { cost?: number; remaining?: number; resetAt?: string; limit?: number } }; errors?: Array<{ type?: string; message?: string }> }>(response, "graphql");
     if (result?.errors?.length) {
-      throw new GitHubError("provider_payload", `GitHub GraphQL error: ${result.errors.map((e) => e.message ?? "unknown").join("; ")}`);
+      const limited = result.errors.some((e) => e.type === "RATE_LIMITED" || /rate limit/i.test(e.message ?? ""));
+      const message = result.errors.map((e) => e.message ?? "unknown").join("; ");
+      if (limited) {
+        const seconds = this.budget.refuse("graphql", this.waitOf(response));
+        throw new GitHubError("provider_rate_limited", `GitHub graphql rate limit: ${message}; waiting ${seconds}s before calling it again`, response.status, seconds);
+      }
+      throw new GitHubError("provider_payload", `GitHub GraphQL error: ${message}`);
     }
     if (!result?.data) throw new GitHubError("provider_payload", "GitHub GraphQL response has no data");
+    const rate = result.data.rateLimit;
+    if (rate) {
+      this.budget.observeGraphql(rate);
+      // send() counted the call as 1; the query's real cost replaces it.
+      if (typeof rate.cost === "number") this.budget.addCost("graphql", operation, rate.cost - 1);
+      delete result.data.rateLimit;
+    }
     return result.data;
   }
 
@@ -459,25 +626,24 @@ export class GitHubClient {
     const data = await this.graphql<{ node?: { number?: number; repository?: { nameWithOwner?: string } } | null }>(
       "query($id: ID!) { node(id: $id) { ... on Issue { number repository { nameWithOwner } } } }",
       { id: nodeId },
+      // paperclip#435: a project-item webhook needs it to hand the card off (1 point).
+      { essential: true },
     );
     const node = data.node;
     return node?.number && node.repository?.nameWithOwner ? { repository: node.repository.nameWithOwner, number: node.number } : null;
   }
 
-  async projectStates(nodeIds: string[], project: { owner: string; number: number; statusField: string }): Promise<Map<string, ProjectItemState>> {
+  /**
+   * paperclip#435: the column of these issues on the board, from the REST
+   * board snapshot (no GraphQL). Issues not on the board are absent.
+   */
+  async projectStates(nodeIds: string[], project: BoardProject): Promise<Map<string, ProjectItemState>> {
     const out = new Map<string, ProjectItemState>();
-    for (let i = 0; i < nodeIds.length; i += 50) {
-      const ids = nodeIds.slice(i, i + 50);
-      const data = await this.graphql<{ nodes: Array<{ id?: string; projectItems?: { nodes?: Array<{ id: string; project?: { number?: number; owner?: { login?: string } }; fieldValueByName?: { name?: string } | null }> } } | null> }>(
-        `query($ids: [ID!]!, $field: String!) { nodes(ids: $ids) { ... on Issue { id projectItems(first: 5) { nodes { id project { number owner { ... on Organization { login } ... on User { login } } } fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }`,
-        { ids, field: project.statusField },
-      );
-      for (const node of data.nodes ?? []) {
-        if (!node?.id) continue;
-        const item = node.projectItems?.nodes?.find((candidate) =>
-          candidate.project?.number === project.number && (candidate.project.owner?.login ?? "").toLowerCase() === project.owner.toLowerCase());
-        if (item) out.set(node.id, { itemId: item.id, column: item.fieldValueByName?.name ?? null });
-      }
+    if (nodeIds.length === 0) return out;
+    const board = await this.boardSnapshot(project);
+    for (const id of nodeIds) {
+      const item = board.byNode.get(id);
+      if (item) out.set(id, { itemId: item.itemId, column: item.column });
     }
     return out;
   }
@@ -517,45 +683,149 @@ export class GitHubClient {
   }
 
   /**
-   * Every item of the project in a few paginated queries, keyed by issue node
-   * id. One poll over hundreds of open issues used to ask nodes(50) x
-   * projectItems for each of them and burned the GraphQL budget (#280); the
-   * board itself is the cheaper source of the same column state.
+   * Every issue card of the project, keyed by issue node id (#280).
+   * paperclip#435: read from the REST board snapshot, not GraphQL.
    */
-  async projectBoardStates(project: { owner: string; ownerType: "organization" | "user"; number: number; statusField: string }): Promise<Map<string, ProjectItemState>> {
+  async projectBoardStates(project: BoardProject): Promise<Map<string, ProjectItemState>> {
     const out = new Map<string, ProjectItemState>();
-    const root = project.ownerType === "user" ? "user" : "organization";
-    let after: string | null = null;
-    // No fixed page cap: the board passed 2,000 items (2026-12-24) and a
-    // 20-page cap silently dropped the rest, so auto-add treated Working
-    // issues as outside the project and reset them to Ready. Page until
-    // GitHub says there is no next page; the high cap is only a loop guard.
-    for (let page = 0; page < 500; page++) {
-      const data: Record<string, { projectV2?: { items?: { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }; nodes?: Array<{ id: string; fieldValueByName?: { name?: string } | null; content?: { id?: string } | null }> } } | null } | null> =
-        await this.graphql(
-          `query($login: String!, $number: Int!, $field: String!, $after: String) { ${root}(login: $login) { projectV2(number: $number) { items(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } content { ... on Issue { id } } } } } } }`,
-          { login: project.owner, number: project.number, field: project.statusField, after },
-        );
-      const items = data[root]?.projectV2?.items;
-      if (!items) throw new GitHubError("config_invalid", `GitHub project ${project.owner}#${project.number} was not found`);
-      for (const item of items.nodes ?? []) {
-        if (item.content?.id) out.set(item.content.id, { itemId: item.id, column: item.fieldValueByName?.name ?? null });
-      }
-      if (!items.pageInfo?.hasNextPage || !items.pageInfo.endCursor) break;
-      after = items.pageInfo.endCursor;
+    for (const item of (await this.boardSnapshot(project)).items) {
+      if (item.isIssue && item.nodeId) out.set(item.nodeId, { itemId: item.itemId, column: item.column });
     }
     return out;
   }
 
-  async projectMeta(project: { owner: string; ownerType: "organization" | "user"; number: number; statusField: string }): Promise<ProjectMeta> {
-    const root = project.ownerType === "user" ? "user" : "organization";
-    const data = await this.graphql<Record<string, { projectV2?: { id?: string; field?: { id?: string; options?: Array<{ id: string; name: string }> } | null } | null } | null>>(
-      `query($login: String!, $number: Int!, $field: String!) { ${root}(login: $login) { projectV2(number: $number) { id field(name: $field) { ... on ProjectV2SingleSelectField { id options { id name } } } } } }`,
-      { login: project.owner, number: project.number, field: project.statusField },
-    );
-    const p = data[root]?.projectV2;
-    if (!p?.id || !p.field?.id) throw new GitHubError("config_invalid", `GitHub project ${project.owner}#${project.number} or its field "${project.statusField}" was not found`);
-    return { projectId: p.id, fieldId: p.field.id, options: p.field.options ?? [] };
+  /** paperclip#435: every card of the project (REST), issues with their content. */
+  async projectBoardItems(project: BoardProject): Promise<BoardItem[]> {
+    return (await this.boardSnapshot(project)).items;
+  }
+
+  private boards = new Map<string, Promise<BoardSnapshot>>();
+  private fieldLists = new Map<string, Promise<RestProjectField[]>>();
+
+  private projectRoot(project: BoardProject): string {
+    const kind = project.ownerType === "user" ? "users" : "orgs";
+    return `/${kind}/${encodeURIComponent(project.owner)}/projectsV2/${project.number}`;
+  }
+
+  private projectKey(project: BoardProject): string {
+    return `${project.ownerType}:${project.owner.toLowerCase()}#${project.number}:${project.statusField.toLowerCase()}`;
+  }
+
+  private notFound(project: BoardProject, error: unknown): unknown {
+    if (error instanceof GitHubError && error.status === 404) {
+      return new GitHubError("config_invalid", `GitHub project ${project.owner}#${project.number} was not found`, 404);
+    }
+    return error;
+  }
+
+  /** The fields of the project (REST), read once per client. */
+  private projectFields(project: BoardProject): Promise<RestProjectField[]> {
+    const key = this.projectKey(project);
+    let pending = this.fieldLists.get(key);
+    if (!pending) {
+      pending = this.paginate<RestProjectField>(`${this.projectRoot(project)}/fields?per_page=100`, 1000).catch((error: unknown) => {
+        this.fieldLists.delete(key);
+        throw this.notFound(project, error);
+      });
+      this.fieldLists.set(key, pending);
+    }
+    return pending;
+  }
+
+  private async statusFieldOf(project: BoardProject): Promise<RestProjectField> {
+    const wanted = project.statusField.trim().toLowerCase();
+    const field = (await this.projectFields(project)).find((f) => (textOf(f.name) ?? "").trim().toLowerCase() === wanted);
+    if (!field?.id) throw new GitHubError("config_invalid", `GitHub project ${project.owner}#${project.number} has no field "${project.statusField}"`);
+    return field;
+  }
+
+  /**
+   * paperclip#435: the whole board over REST (GET .../projectsV2/N/items,
+   * 100 per page, following the Link header), read once per client: the sync
+   * builds one client per pass, so every lookup of the pass reuses it. Only
+   * the status and parent fields are asked for; labels, title, author and
+   * state come with the issue content. Column moves made through this client
+   * update the snapshot, so it never contradicts what the plugin just did.
+   * No page cap: the board passed 2,000 items (2026-12-24, ui-ppc#116).
+   */
+  private boardSnapshot(project: BoardProject): Promise<BoardSnapshot> {
+    const key = this.projectKey(project);
+    let pending = this.boards.get(key);
+    if (!pending) {
+      pending = this.loadBoard(project).catch((error: unknown) => {
+        this.boards.delete(key);
+        throw this.notFound(project, error);
+      });
+      this.boards.set(key, pending);
+    }
+    return pending;
+  }
+
+  private async loadBoard(project: BoardProject): Promise<BoardSnapshot> {
+    const status = await this.statusFieldOf(project);
+    const parentField = (await this.projectFields(project)).find((f) => f.data_type === "parent_issue");
+    const fieldIds = [status.id, parentField?.id].filter((id) => id !== undefined && id !== null).join(",");
+    const raw = await this.paginate<RestProjectItem>(`${this.projectRoot(project)}/items?per_page=100&fields=${encodeURIComponent(fieldIds)}`, 100_000);
+    const items: BoardItem[] = [];
+    for (const entry of raw) {
+      if (!entry.node_id) continue;
+      const fields = entry.fields ?? [];
+      const statusValue = fields.find((f) => String(f.id) === String(status.id))?.value as { name?: string | { raw?: string } } | null | undefined;
+      const parentValue = parentField ? fields.find((f) => String(f.id) === String(parentField.id))?.value as { node_id?: string; number?: number; state?: string; repository_url?: string } | null | undefined : null;
+      const content = entry.content ?? null;
+      const isIssue = entry.content_type === "Issue" && Boolean(content?.node_id);
+      const parentRepo = repositoryFromUrl(parentValue?.repository_url);
+      items.push({
+        itemId: entry.node_id,
+        column: textOf(statusValue?.name) ?? null,
+        isIssue,
+        nodeId: content?.node_id ?? null,
+        number: content?.number ?? null,
+        repository: repositoryFromUrl(content?.repository_url),
+        state: (content?.state ?? "").toLowerCase(),
+        title: content?.title ?? "",
+        createdAt: content?.created_at ?? "",
+        labels: (content?.labels ?? []).map((l) => (typeof l === "string" ? l : l.name ?? "")).filter(Boolean),
+        author: content?.user?.login ? { login: content.user.login, isBot: content.user.type === "Bot" } : null,
+        parent: parentValue?.node_id && parentValue.number && parentRepo
+          ? { nodeId: parentValue.node_id, number: parentValue.number, repository: parentRepo, state: (parentValue.state ?? "").toLowerCase() }
+          : null,
+      });
+    }
+    const byNode = new Map<string, BoardItem>();
+    const byItem = new Map<string, BoardItem>();
+    for (const item of items) {
+      if (item.isIssue && item.nodeId) byNode.set(item.nodeId, item);
+      byItem.set(item.itemId, item);
+    }
+    return { items, byNode, byItem };
+  }
+
+  /** Snapshots already read by this client (a pending read is left alone). */
+  private async loadedBoards(): Promise<BoardSnapshot[]> {
+    const out: BoardSnapshot[] = [];
+    for (const pending of this.boards.values()) {
+      const board = await pending.catch(() => null);
+      if (board) out.push(board);
+    }
+    return out;
+  }
+
+  /**
+   * The project and status field node ids with the column options, for the
+   * GraphQL column move. paperclip#435: read over REST (project + fields).
+   */
+  async projectMeta(project: BoardProject): Promise<ProjectMeta> {
+    let projectNode: { node_id?: string } | undefined;
+    try {
+      projectNode = await this.request<{ node_id?: string }>("GET", this.projectRoot(project));
+    } catch (error) {
+      throw this.notFound(project, error);
+    }
+    const field = await this.statusFieldOf(project).catch(() => null);
+    if (!projectNode?.node_id || !field?.node_id) throw new GitHubError("config_invalid", `GitHub project ${project.owner}#${project.number} or its field "${project.statusField}" was not found`);
+    const options = (field.options ?? []).flatMap((o) => (o.id && textOf(o.name) ? [{ id: o.id, name: textOf(o.name) as string }] : []));
+    return { projectId: projectNode.node_id, fieldId: field.node_id, options };
   }
 
   /** Adds an issue (by node id) to a Projects v2 board; returns the item id. */
@@ -566,6 +836,14 @@ export class GitHubClient {
     );
     const itemId = data.addProjectV2ItemById?.item?.id;
     if (!itemId) throw new GitHubError("provider_payload", "GitHub addProjectV2ItemById returned no item id");
+    // paperclip#435: the snapshot learns the new card (no column yet).
+    for (const board of await this.loadedBoards()) {
+      if (board.byNode.has(contentId)) continue;
+      const item: BoardItem = { itemId, column: null, isIssue: true, nodeId: contentId, number: null, repository: null, state: "open", title: "", createdAt: "", labels: [], author: null, parent: null };
+      board.items.push(item);
+      board.byNode.set(contentId, item);
+      board.byItem.set(itemId, item);
+    }
     return itemId;
   }
 
@@ -574,5 +852,12 @@ export class GitHubClient {
       "mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) { projectV2Item { id } } }",
       { project: meta.projectId, item: itemId, field: meta.fieldId, option: optionId },
     );
+    // paperclip#435: the snapshot follows the move this client just made.
+    const column = meta.options.find((o) => o.id === optionId)?.name;
+    if (column === undefined) return;
+    for (const board of await this.loadedBoards()) {
+      const item = board.byItem.get(itemId);
+      if (item) item.column = column;
+    }
   }
 }

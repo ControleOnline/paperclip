@@ -218,4 +218,16 @@ export interface ConnectorHealth {
   errors: SyncError[];
   /** #595: last Deploy batch wake per agent (fingerprint of the card set woken). */
   deployBatches?: Record<string, { fingerprint: string; leadIssueId?: string; issueIds: string[]; wokenAt: string }>;
+  /**
+   * paperclip#435: GitHub spent by the connector between the last two syncs
+   * (per resource and per operation) and the remaining GitHub reported, with
+   * any refusal backoff still running.
+   */
+  githubUsage?: {
+    since: string;
+    at: string;
+    resources: Record<string, { limit: number | null; remaining: number | null; resetAt: number | null; blockedUntil: string | null }>;
+    byResource: Record<string, { requests: number; cost: number; refused: number }>;
+    byOperation: Record<string, { requests: number; cost: number; refused: number }>;
+  };
 }
