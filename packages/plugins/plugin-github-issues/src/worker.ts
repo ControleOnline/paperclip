@@ -1,5 +1,6 @@
 import { PLUGIN_RPC_ERROR_CODES, definePlugin, runWorker, type PluginContext, type PluginWebhookInput } from "@paperclipai/plugin-sdk";
 import { clearSecretCache, createGitHubClient, resolveSecretCached } from "./auth.js";
+import { AuthFailureTracker } from "./auth-failure-streak.js";
 import { connectorInstanceId, normalizeName, parseConfig, type GitHubConnectorConfig } from "./config.js";
 import type { FetchLike, GitHubClient } from "./github-client.js";
 import { applyGovernance, parseBoard, type GovernanceBoard } from "./governance.js";
@@ -51,6 +52,8 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
   // would wait for the next poll. The hint is kept here and the running sync
   // applies it before it releases the lock, inside its own job scope.
   const syncing = new Set<string>();
+  // #437: consecutive sync runs with a rejected GitHub credential, per company.
+  const authFailures = new AuthFailureTracker();
   const pendingHints = new Map<string, Map<string, { hint: WebhookHint; verified: boolean }>>();
 
   function deferHint(companyId: string, hint: WebhookHint, verified: boolean): void {
@@ -247,22 +250,40 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
             syncing.add(companyId);
             const stats = await withEngine(ctx, companyId, async (engine) => {
               try {
+                const pollStartedAt = now().toISOString();
                 const polled = await engine.poll(full);
+                // #437: the poll records a listing 401/403 as a stats error instead of throwing.
+                const pollError = engine.health.lastError;
+                const authRejected = pollError?.category === "provider_auth" && pollError.at >= pollStartedAt ? pollError.message : null;
                 await runWatchdog(ctx, companyId, engine);
                 // From here new webhooks queue on the lock again; the hints
                 // that arrived during the poll are applied before it is released.
                 syncing.delete(companyId);
                 const deferredHints = await drainHints(companyId, engine);
-                return { ...polled, deferredHints, lastError: engine.health.lastError?.message ?? null };
+                return { ...polled, deferredHints, lastError: engine.health.lastError?.message ?? null, authRejected };
               } finally {
                 syncing.delete(companyId);
               }
             }).finally(() => syncing.delete(companyId));
+            if (stats?.authRejected) {
+              const streak = authFailures.recordFailure(companyId, stats.authRejected, now().toISOString());
+              ctx.logger.error("github issues sync rejected by GitHub", { companyId, error: stats.authRejected, authFailureStreak: streak.count });
+            } else if (stats) {
+              authFailures.reset(companyId);
+            }
             if (stats) ctx.logger.info("github issues sync finished", { companyId, ...stats });
             if (stats && stats.errors > 0) failures.push(`${companyId}: ${stats.errors} error(s)${stats.lastError ? `, last: ${stats.lastError}` : ""}`);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            ctx.logger.error("github issues sync failed", { companyId, error: message });
+            // #437: a rejected credential accumulates a streak that onHealth reports.
+            const category = typeof error === "object" && error !== null && "category" in error ? (error as { category: unknown }).category : null;
+            if (category === "provider_auth") {
+              const streak = authFailures.recordFailure(companyId, message, now().toISOString());
+              ctx.logger.error("github issues sync failed", { companyId, error: message, authFailureStreak: streak.count });
+            } else {
+              // Another failure says nothing about the credential: the streak stays as is.
+              ctx.logger.error("github issues sync failed", { companyId, error: message });
+            }
             failures.push(`${companyId}: ${message}`);
           }
         }
@@ -409,7 +430,7 @@ export function createGitHubIssuesPlugin(options: GitHubIssuesPluginOptions = {}
     },
 
     async onHealth() {
-      return { status: "ok", message: "GitHub Issues connector worker is running" };
+      return authFailures.health();
     },
   });
 }
