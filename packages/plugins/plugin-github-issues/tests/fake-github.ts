@@ -75,6 +75,8 @@ export class FakeGitHub {
    * errors), as GitHub does when the installation's GraphQL budget is spent.
    */
   graphqlRateLimited = false;
+  /** paperclip#450: issue events (oldest first) by issue REST id. */
+  events = new Map<number, Array<{ event: string; commit_id: string | null }>>();
   private seq = 1000;
   private bump = 0;
 
@@ -115,6 +117,13 @@ export class FakeGitHub {
     const issue = this.byNumber(repo, number);
     Object.assign(issue, patch);
     issue.updated_at = this.tick();
+  }
+
+  /** paperclip#450: closes the issue as completed, as a merged `Closes #N` pull request (commit) or a person (null) does. */
+  closeAsCompleted(number: number, commit: string | null, repo = REPO): void {
+    const issue = this.byNumber(repo, number);
+    this.events.set(issue.id, [...(this.events.get(issue.id) ?? []), { event: "closed", commit_id: commit }]);
+    this.touch(number, { state: "closed", state_reason: "completed" }, repo);
   }
 
   /** paperclip#285: the issue is deleted on GitHub (reads answer 404). */
@@ -336,6 +345,13 @@ export class FakeGitHub {
       if (!issue) return json({ message: "Not Found" }, 404);
       if (pull[3]) return json(issue.files ?? []);
       return json({ title: issue.title, body: issue.body, state: issue.state, merged_at: issue.merged_at ?? null, head: { ref: issue.head ?? "feature" } });
+    }
+
+    const events = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/events$/.exec(path);
+    if (events && method === "GET") {
+      const issue = [...this.issues.values()].find((i) => i.repo === decodeURIComponent(events[1] ?? "") && i.number === Number(events[2]));
+      if (!issue) return json({ message: "Not Found" }, 404);
+      return json(this.events.get(issue.id) ?? []);
     }
 
     const one = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)(\/comments|\/labels(?:\/([^/]+))?)?$/.exec(path);

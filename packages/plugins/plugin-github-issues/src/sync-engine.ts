@@ -3170,6 +3170,7 @@ export class SyncEngine {
     }
 
     if (next.category === "terminal") {
+      if (await this.reopenClosedByMerge(link, issue, task, prev.stateName)) return issue;
       if (CLOSED.has(issue.status)) return issue;
       if (this.deps.config.allowAutoClose && (issue.status === "backlog" || issue.status === "todo")) {
         await this.comment(issue.id, `${move}. Auto-close is on and no work started, so the issue was closed.`);
@@ -3222,6 +3223,41 @@ export class SyncEngine {
     link.baseSnapshot.paperclipStatus = status;
     this.settleConflicts(link, "closure", status);
     return updated;
+  }
+
+  /**
+   * paperclip#450: a closing keyword (`Closes #N`) in a pull request merged
+   * into the integration branch closes the issue as completed before the
+   * QA/Security/DevOps gates (paperclip#421 by PR #422, paperclip#435 by PR
+   * #441): the card went from Working to Done. An issue outside the
+   * governance repository that just closed as completed without
+   * agent:devops:production, whose latest `closed` event carries a commit
+   * (a merge, not a person), is reopened on GitHub. Its labels are untouched,
+   * so the stage label routes the card again and R12 brings it back from
+   * Done. Only on the close transition (this pass or the issues.closed
+   * webhook), so the events read costs 1-2 REST calls per closed issue.
+   */
+  private async reopenClosedByMerge(link: TaskLink, issue: Issue, task: ExternalTask, previousState: string): Promise<boolean> {
+    if (!outboundAllowed(this.deps.config) || task.envelope.stateReason !== "completed") return false;
+    if (task.labels.some((l) => normalizeName(l) === PRODUCTION_LABEL) || this.isGovernanceRepository(link.repository)) return false;
+    let commit: string | null = null;
+    try {
+      commit = await this.deps.client.closingCommit(link.repository, link.number);
+      if (!commit) return false;
+      await this.deps.client.reopenIssue(link.repository, link.number);
+    } catch (error) {
+      recordError(this.health, { ...errorOf(error), message: `${link.externalKey}: reopen after merge close: ${errorOf(error).message}`, at: this.nowIso() });
+      return false;
+    }
+    // The reopened issue comes back in its previous state: not a move.
+    link.expectedExternalState = previousState;
+    const key = this.keyOf(link, task);
+    this.deps.ctx.logger.info("[plugin] reopened issue closed by merge", {
+      companyId: this.deps.companyId, externalKey: key, commit, labels: task.labels,
+      reason: `closed as completed by commit ${commit} without ${PRODUCTION_LABEL}`,
+    });
+    await this.comment(issue.id, `GitHub ${key} was closed as completed by commit ${commit.slice(0, 12)} (a merged pull request with a closing keyword) without \`${PRODUCTION_LABEL}\`, before the QA/Security/DevOps gates. It was reopened on GitHub and keeps its stage label, so the card follows its rule again (paperclip#450).`);
+    return true;
   }
 
   /** The repository that holds the governance board (direct publication, agents-brain-community#672). */
