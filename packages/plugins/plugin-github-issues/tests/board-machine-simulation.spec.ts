@@ -68,7 +68,10 @@ function simulate(initial: BoardState, config: BoardConfig, seed: number, maxRou
     }
     const active = decision.transitions.some((t) => t.name !== "none");
     const nextMs = Date.parse(next.now);
-    const busy = next.items.some((i) => i.task?.activeRun || (i.state === "open" && i.task && parkedOnMonitor(i.task.status, i.task.monitorAt, nextMs)));
+    // paperclip#451: a homologated card waiting for the hourly publication is
+    // pending work too (faster refill can land the last one between batches).
+    const busy = next.items.some((i) => i.task?.activeRun || (i.state === "open" && i.task && parkedOnMonitor(i.task.status, i.task.monitorAt, nextMs))
+      || (i.state === "open" && i.column === inReview && i.labels.includes("agent:devops:done") && !i.labels.includes("agent:devops:production")));
     if (!active && !busy) {
       quiet += 1;
       if (quiet >= 2) {

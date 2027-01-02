@@ -62,7 +62,7 @@ describe("R08 (paperclip#451): 5 execuções e fim; fila SysAdmin > Manager > CT
     expect(at(decideBoard(managerRunning, c), 10).name).toBe("none");
     // The Manager finished: the CTO goes.
     const managerDone = board([
-      item(11, { column: working, labels: ["agent:manager"], task: task({ status: "done", assigneeRole: "manager" }) }),
+      item(11, { state: "closed", column: BOARD_COLUMNS.done, labels: ["agent:manager"], task: task({ status: "done", assigneeRole: "manager" }) }),
       item(10, { labels: ["agent:cto"] }),
     ]);
     expect(at(decideBoard(managerDone, c), 10).name).toBe("admit");

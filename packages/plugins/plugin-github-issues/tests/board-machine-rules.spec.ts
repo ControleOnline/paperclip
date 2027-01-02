@@ -258,9 +258,11 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     const gov = item(2, { repository: GOV_REPO, title: "[governanca] regra" });
     const critical = item(3, { labels: ["servidor-fora"] });
     const cto = item(4, { labels: ["agent:cto"] });
-    expect(admitted(board([plain, gov, critical, cto]))).toEqual([3]);
-    expect(admitted(board([plain, gov, cto]))).toEqual([2]);
-    expect(admitted(board([plain, cto]))).toEqual([4]);
+    // paperclip#451: the CTO is in the priority lane (SysAdmin > Manager > CTO),
+    // outside the ceiling of 1, so it is admitted beside the best ranked card.
+    expect(admitted(board([plain, gov, critical, cto]))).toEqual([3, 4]);
+    expect(admitted(board([plain, gov, cto]))).toEqual([2, 4]);
+    expect(admitted(board([plain, cto]))).toEqual([1, 4]);
     // Same module as the work in Working goes first.
     const inOrders = item(10, { repository: "ControleOnline/api-platform-orders", column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) });
     expect(admitted(board([inOrders, item(11), item(12, { repository: "ControleOnline/api-platform-orders" })]), cfg({ maxWorking: 2 }))).toEqual([12]);
