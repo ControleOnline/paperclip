@@ -58,6 +58,8 @@ export const agents = pgTable(
     lifecycleWorkIdx: index("agents_lifecycle_work_idx").on(table.lifecycleState, table.updatedAt, table.id),
     companyStatusIdx: index("agents_company_status_idx").on(table.companyId, table.status),
     companyReportsToIdx: index("agents_company_reports_to_idx").on(table.companyId, table.reportsTo),
+    // Dashboard "agents without heartbeat" lookup (ControleOnline/paperclip#113).
+    companyLastHeartbeatIdx: index("agents_company_last_heartbeat_idx").on(table.companyId, table.lastHeartbeatAt),
     companyDefaultEnvironmentIdx: index("agents_company_default_environment_idx").on(table.companyId, table.defaultEnvironmentId),
   }),
 );
