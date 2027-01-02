@@ -12,7 +12,10 @@ vi.hoisted(() => { process.env.PAPERCLIP_DEBUG_WORK_SIGNALS = "stranded-assignme
 
 const MINUTE = 60_000;
 const TEST_TIMEOUT_MS = 240_000;
-const STEP_TIMEOUT_MS = 20_000;
+// A stall detector, not an assertion: one delivery pass over the ~860 settled
+// tasks can take over 20 s of real time on a loaded CI runner (paperclip#439).
+// 60 s still fails a real hang fast and by name, well inside TEST_TIMEOUT_MS.
+const STEP_TIMEOUT_MS = 60_000;
 const TOPICS = new Set(["stranded-assignments", "assigned-work-invariant"]);
 const realSetTimeout = globalThis.setTimeout;
 const realClearTimeout = globalThis.clearTimeout;
