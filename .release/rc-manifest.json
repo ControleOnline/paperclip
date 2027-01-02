@@ -1,8 +1,8 @@
 {
-  "rc": "rc/423-437",
+  "rc": "rc/423-437-427",
   "repo": "ControleOnline/paperclip",
-  "base": "318db6163be4f8bae3d1eb9209147ec3dd87cb6a",
-  "baseReason": "queued rc/423 tip (gap unit pc-deploy-gap-318d pending), itself on installed 07154c70",
+  "base": "911c4f82b52726d845a9bbf20e0fc49052dee0e3",
+  "baseReason": "queued rc/423-437 tip (gap unit pc-deploy-gap-911c pending), itself on installed rc/423 318db616",
   "tasks": [
     {
       "issue": "ControleOnline/paperclip#423",
@@ -27,17 +27,23 @@
         "agent:security:accepted",
         "agent:design-ux:accepted"
       ]
-    }
-  ],
-  "excluded": [
+    },
     {
-      "pr": "ControleOnline/paperclip#428",
       "issue": "ControleOnline/paperclip#427",
-      "reason": "not gated (agent:qa pending)"
+      "pr": "ControleOnline/paperclip#428",
+      "head": "1d62da43a6",
+      "merge": "c53dda0475",
+      "gates": [
+        "agent:developer:done",
+        "agent:qa:accepted",
+        "agent:security:accepted",
+        "agent:design-ux:accepted"
+      ]
     }
   ],
+  "excluded": [],
   "stackedOn": {
-    "rc": "rc/423",
-    "sha": "318db6163be4f8bae3d1eb9209147ec3dd87cb6a"
+    "rc": "rc/423-437",
+    "sha": "911c4f82b52726d845a9bbf20e0fc49052dee0e3"
   }
 }
