@@ -8,7 +8,8 @@ import {
 } from "@paperclipai/db";
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION, ASSIGNED_WORK_REPAIRS_PER_MINUTE } from "../services/recovery/assigned-work-sweep.js";
+import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION, ASSIGNED_WORK_REPAIRS_PER_MINUTE, ORPHANED_NO_MONITOR_WAIT_MS,
+  ORPHANED_NO_MONITOR_WAKE } from "../services/recovery/assigned-work-sweep.js";
 import { CONTINUATION_CAP } from "../services/recovery/assigned-work-invariant.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
@@ -447,8 +448,9 @@ describePostgres("assigned-work invariant sweep", () => {
 
   it("a task whose latest run succeeded and saw no change is left waiting; a change by someone else continues it (#275)", async () => {
     const f = await seedCompany();
+    const finishedAt = new Date(Date.now() - 20 * 60_000);
     const succeeded = { status: "succeeded", errorCode: null, livenessState: "completed",
-      startedAt: new Date(Date.now() - 2 * HOUR), finishedAt: new Date(Date.now() - 2 * HOUR + 30_000) };
+      startedAt: new Date(finishedAt.getTime() - 30_000), finishedAt };
     const quiet = await f.issue({ status: "todo" });
     const run = await f.run(quiet, succeeded);
     const own = await f.issue({ status: "todo" });
@@ -477,9 +479,11 @@ describePostgres("assigned-work invariant sweep", () => {
     const queue = wakeQueue();
     const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup });
     expect(run.status).toBe("succeeded");
+    // Waiting is bounded: the sweep looks again when the orphan wait ends (agents-brain-community#726).
     for (const id of [quiet, own]) {
       expect(await sweep.checkIssue({ companyId: f.companyId, issueId: id }))
-        .toMatchObject({ outcome: "waiting_no_change", retryAt: null, verdict: { kind: "violation", reason: "no_pending_path" } });
+        .toMatchObject({ outcome: "waiting_no_change", retryAt: new Date(finishedAt.getTime() + ORPHANED_NO_MONITOR_WAIT_MS),
+          verdict: { kind: "violation", reason: "no_pending_path" } });
     }
     expect(queue.calls).toHaveLength(0);
     for (const id of [touched, edited, synced]) {
@@ -490,6 +494,45 @@ describePostgres("assigned-work invariant sweep", () => {
     const crashed = await f.issue({ status: "todo" });
     await f.run(crashed, { status: "failed", errorCode: "adapter_failed" });
     expect(await sweep.checkIssue({ companyId: f.companyId, issueId: crashed })).toMatchObject({ outcome: "repaired" });
+  }, 60_000);
+
+  it("a quiet task left with no run, wake or monitor is woken after the orphan wait, then at doubling intervals (abc#726)", async () => {
+    const f = await seedCompany();
+    // Shape seen on CON-1841: the run said it would wait for CI, ended without a monitor, and the task sat in todo for ~10 h.
+    const finishedAt = new Date(Date.now() - ORPHANED_NO_MONITOR_WAIT_MS - 60_000);
+    const orphan = await f.issue({ status: "todo" });
+    const orphanRun = await f.run(orphan, { status: "succeeded", errorCode: null, livenessState: "completed",
+      startedAt: new Date(finishedAt.getTime() - 60_000), finishedAt });
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: orphan, authorAgentId: f.agentId,
+      createdByRunId: orphanRun.id, body: "I will wait for the CI to finish before merging." } as never);
+    // A task with a monitor due later is never a suspect.
+    const monitored = await f.issue({ status: "todo", monitorNextCheckAt: new Date(Date.now() + HOUR) });
+    await f.run(monitored, { status: "succeeded", errorCode: null, livenessState: "completed",
+      startedAt: new Date(finishedAt.getTime() - 60_000), finishedAt });
+
+    const queue = wakeQueue();
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: orphan }))
+      .toMatchObject({ outcome: "repaired", verdict: { kind: "violation", reason: "no_pending_path" } });
+    expect(queue.calls.map(call => call.issueId)).toEqual([orphan]);
+    const [activity] = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+      eq(activityLog.entityId, orphan), eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION)));
+    expect(activity?.details).toMatchObject({ outcome: "queued", wake: ORPHANED_NO_MONITOR_WAKE });
+    const suspects = await sweep.listSuspects({ companyId: f.companyId }, null, 100);
+    expect(suspects.map(row => row.id)).not.toContain(monitored);
+
+    // The next quiet run of the same task waits twice as long before another wake.
+    const again = await f.issue({ status: "todo" });
+    const againFinished = new Date(Date.now() - 90 * 60_000);
+    await f.run(again, { status: "succeeded", errorCode: null, livenessState: "completed",
+      startedAt: new Date(againFinished.getTime() - 60_000), finishedAt: againFinished });
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "system", actorId: "system", agentId: f.agentId,
+      action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: again,
+      details: { outcome: "queued", violation: "no_pending_path", wake: ORPHANED_NO_MONITOR_WAKE },
+      createdAt: new Date(againFinished.getTime() - 5 * 60_000) });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: again }))
+      .toMatchObject({ outcome: "waiting_no_change", retryAt: new Date(againFinished.getTime() + 2 * ORPHANED_NO_MONITOR_WAIT_MS) });
+    expect(queue.calls.map(call => call.issueId)).toEqual([orphan]);
   }, 60_000);
 
   it("the routing writes that created a run are not a change after it, even when its started_at is older than its row (abc#630)", async () => {
@@ -528,7 +571,8 @@ describePostgres("assigned-work invariant sweep", () => {
     const queue = wakeQueue();
     const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup });
     expect(await sweep.checkIssue({ companyId: f.companyId, issueId: routed }))
-      .toMatchObject({ outcome: "waiting_no_change", retryAt: null, verdict: { kind: "violation", reason: "no_pending_path" } });
+      .toMatchObject({ outcome: "waiting_no_change", retryAt: new Date(shape.finishedAt.getTime() + ORPHANED_NO_MONITOR_WAIT_MS),
+        verdict: { kind: "violation", reason: "no_pending_path" } });
     expect(queue.calls).toHaveLength(0);
     for (const id of [later, other]) {
       expect(await sweep.checkIssue({ companyId: f.companyId, issueId: id })).toMatchObject({ outcome: "repaired" });
