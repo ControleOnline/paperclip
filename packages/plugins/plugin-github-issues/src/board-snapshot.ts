@@ -5,6 +5,8 @@
  * passes. Column moves made through the same client update it.
  */
 
+import { toEnglishLabels } from "./english-labels.js";
+
 export interface ProjectItemState {
   itemId: string;
   column: string | null;
@@ -113,7 +115,8 @@ function toBoardItem(entry: RestProjectItem & { node_id: string }, statusId: str
     state: (content?.state ?? "").toLowerCase(),
     title: content?.title ?? "",
     createdAt: content?.created_at ?? "",
-    labels: (content?.labels ?? []).map((l) => (typeof l === "string" ? l : l.name ?? "")).filter(Boolean),
+    // paperclip#454: Portuguese flow labels are read as their English name.
+    labels: toEnglishLabels((content?.labels ?? []).map((l) => (typeof l === "string" ? l : l.name ?? "")).filter(Boolean)),
     author: content?.user?.login ? { login: content.user.login, isBot: content.user.type === "Bot" } : null,
     parent: parentValue?.node_id && parentValue.number && parentRepo
       ? { nodeId: parentValue.node_id, number: parentValue.number, repository: parentRepo, state: (parentValue.state ?? "").toLowerCase() }

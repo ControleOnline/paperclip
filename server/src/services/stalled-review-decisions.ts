@@ -8,6 +8,7 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import { executionIssueCondition } from "./issue-visibility.js";
+import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import {
   executeIssuePostCommitActions,
   issueService,
@@ -24,7 +25,25 @@ export interface DecideStalledReviewInput {
   companyId: string;
   action: StalledReviewDecisionAction;
   note?: string;
+  /**
+   * Withdraw the pending cards that are the review's only action paths and
+   * decide anyway (paperclip#107). Without it, such a review stays a 409.
+   */
+  closePendingInteractions?: boolean;
   actor: StalledReviewDecisionActor;
+}
+
+/**
+ * A review whose only maintained paths are pending interaction cards: the
+ * board may close those cards and decide, instead of leaving the parent stuck
+ * in `in_review` until someone answers every item of every card.
+ */
+function pendingCardOnlyInteractionIds(
+  reviewAttention: { state: string; paths: Array<{ kind: string; ref?: string | null }> } | undefined,
+): string[] {
+  if (reviewAttention?.state !== "covered" || reviewAttention.paths.length === 0) return [];
+  if (!reviewAttention.paths.every((path) => path.kind === "interaction" && path.ref)) return [];
+  return [...new Set(reviewAttention.paths.map((path) => path.ref as string))];
 }
 
 export function stalledReviewDecisionService(db: Db) {
@@ -57,10 +76,20 @@ export function stalledReviewDecisionService(db: Db) {
         const reviewAttention = await svc
           .listReviewAttention(lockedIssue.companyId, [lockedIssue], tx)
           .then((rows) => rows.get(lockedIssue.id));
-        if (reviewAttention?.state !== "stalled") {
+        const pendingInteractionIds = pendingCardOnlyInteractionIds(reviewAttention);
+        const closesPendingCards =
+          input.closePendingInteractions === true && pendingInteractionIds.length > 0;
+        if (reviewAttention?.state !== "stalled" && !closesPendingCards) {
           throw conflict("Issue is no longer a stalled review", {
             issueId: lockedIssue.id,
             reviewAttentionState: reviewAttention?.state ?? "none",
+            ...(pendingInteractionIds.length > 0
+              ? {
+                  pendingInteractionIds,
+                  remediation:
+                    "Only pending cards hold this review. Send closePendingInteractions: true with a note to withdraw them and decide.",
+                }
+              : {}),
           });
         }
 
@@ -73,6 +102,24 @@ export function stalledReviewDecisionService(db: Db) {
               tx,
             )
           : null;
+        // Withdraw before the status change: a card can only be resolved while
+        // its issue is open. Recorded verdicts stay on the card's result; the
+        // undecided items remain visible as undecided (complete: false).
+        const closedPendingInteractionIds: string[] = [];
+        if (closesPendingCards) {
+          const interactions = issueThreadInteractionService(txDb);
+          for (const interactionId of pendingInteractionIds) {
+            await interactions.withdrawInteraction(
+              lockedIssue,
+              interactionId,
+              {
+                reason: `Closed by the board's review decision (${input.action}); see the decision note.`,
+              },
+              { userId: input.actor.userId, runId: input.actor.runId ?? null },
+            );
+            closedPendingInteractionIds.push(interactionId);
+          }
+        }
         const status = input.action === "approve" ? "done" : "todo";
         const updated = await svc.update(
           lockedIssue.id,
@@ -118,6 +165,7 @@ export function stalledReviewDecisionService(db: Db) {
             identifier: updated.identifier,
             commentId: comment?.id ?? null,
             authorUserId: comment ? input.actor.userId : null,
+            closedPendingInteractionIds,
             _previous: { status: lockedIssue.status },
           },
         });

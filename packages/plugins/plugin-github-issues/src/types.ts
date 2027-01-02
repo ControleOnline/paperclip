@@ -70,6 +70,8 @@ export interface GitHubEnvelope {
   stateMapped: boolean;
   /** paperclip#385: "owner/repo#n" of the sub-issue parent, when there is one. */
   parentKey?: string | null;
+  /** paperclip#454: Portuguese flow labels found on the issue (read as English, corrected on GitHub). */
+  portugueseLabels?: string[];
 }
 
 export interface ExternalTask {
@@ -167,6 +169,8 @@ export interface TaskLink {
   blockedReactivatedAt?: string | null;
   /** paperclip#385: sub-issue total for which the parent already returned to todo once all were closed. */
   packageDoneAt?: string | null;
+  /** paperclip#318: when the plugin saw the task enter done/in_review (ISO); null once it leaves. */
+  finishedAt?: string | null;
   expectedExternalState: string | null;
   status: LinkStatus;
   statusBeforePause: LinkStatus | null;

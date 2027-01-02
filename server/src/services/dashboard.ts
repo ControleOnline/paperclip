@@ -1,5 +1,14 @@
-import { and, eq, gte, lte, sql } from "drizzle-orm";
+import { and, eq, gte, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import {
+  AGENT_HEARTBEAT_EXEMPT_STATUSES,
+  AGENT_HEARTBEAT_NO_PULSE_HOURS,
+  DEFAULT_AGENT_HEARTBEAT_ALERT_HOURS,
+  MIN_AGENT_HEARTBEAT_ALERT_HOURS,
+  computeAgentHeartbeatHealth,
+  type DashboardHeartbeatAlertAgent,
+  type DashboardHeartbeatAlerts,
+} from "@paperclipai/shared";
 import { agents, approvals, companies, costEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { notFound } from "../errors.js";
 import { budgetService } from "./budgets.js";
@@ -22,6 +31,61 @@ function getRecentUtcDateKeys(now: Date, days: number): string[] {
     const dayOffset = index - (days - 1);
     return formatUtcDateKey(new Date(todayUtc + dayOffset * 24 * 60 * 60 * 1000));
   });
+}
+
+type HeartbeatCandidateRow = {
+  id: string;
+  name: string;
+  role: string;
+  status: string;
+  lastHeartbeatAt: Date | null;
+  createdAt: Date;
+  runtimeConfig: Record<string, unknown> | null;
+};
+
+/**
+ * Builds the "agents without heartbeat" summary from the candidate rows (agents
+ * silent for at least the minimum threshold) and the number of watched agents.
+ */
+export function buildHeartbeatAlerts(
+  candidates: readonly HeartbeatCandidateRow[],
+  watchedAgents: number,
+  now: Date,
+): DashboardHeartbeatAlerts {
+  const out: DashboardHeartbeatAlertAgent[] = [];
+  let muted = 0;
+  for (const row of candidates) {
+    const result = computeAgentHeartbeatHealth(row, now);
+    if (result.health === null) {
+      muted += 1;
+      continue;
+    }
+    if (result.health === "healthy") continue;
+    out.push({
+      id: row.id,
+      name: row.name,
+      role: row.role,
+      status: row.status,
+      lastHeartbeatAt: row.lastHeartbeatAt ? row.lastHeartbeatAt.toISOString() : null,
+      silenceSeconds: result.silenceSeconds,
+      thresholdHours: result.thresholdHours,
+      heartbeatHealth: result.health,
+    });
+  }
+  out.sort((a, b) =>
+    (a.heartbeatHealth === b.heartbeatHealth ? 0 : a.heartbeatHealth === "no_pulse" ? -1 : 1)
+    || b.silenceSeconds - a.silenceSeconds);
+  const noPulse = out.filter((agent) => agent.heartbeatHealth === "no_pulse").length;
+  return {
+    defaultThresholdHours: DEFAULT_AGENT_HEARTBEAT_ALERT_HOURS,
+    noPulseHours: AGENT_HEARTBEAT_NO_PULSE_HOURS,
+    late: out.length - noPulse,
+    noPulse,
+    // Muted agents silent past the minimum threshold are known and excluded;
+    // a muted agent with a recent heartbeat is not fetched and counts here.
+    healthy: Math.max(0, watchedAgents - out.length - muted),
+    agents: out,
+  };
 }
 
 export function dashboardService(db: Db) {
@@ -188,6 +252,33 @@ export function dashboardService(db: Db) {
         bucket.total += count;
       }
 
+      // Only agents silent for at least the minimum per-agent threshold are
+      // fetched; (company_id, last_heartbeat_at) keeps this off a full scan.
+      const heartbeatCutoff = new Date(now.getTime() - MIN_AGENT_HEARTBEAT_ALERT_HOURS * 3600_000);
+      const heartbeatCandidates = await retryIdempotentDatabaseOperation(() => db
+        .select({
+          id: agents.id,
+          name: agents.name,
+          role: agents.role,
+          status: agents.status,
+          lastHeartbeatAt: agents.lastHeartbeatAt,
+          createdAt: agents.createdAt,
+          runtimeConfig: agents.runtimeConfig,
+        })
+        .from(agents)
+        .where(and(
+          eq(agents.companyId, companyId),
+          notInArray(agents.status, [...AGENT_HEARTBEAT_EXEMPT_STATUSES]),
+          or(
+            lt(agents.lastHeartbeatAt, heartbeatCutoff),
+            and(isNull(agents.lastHeartbeatAt), lt(agents.createdAt, heartbeatCutoff)),
+          ),
+        )));
+      const watchedAgents = agentRows
+        .filter((row) => !(AGENT_HEARTBEAT_EXEMPT_STATUSES as readonly string[]).includes(row.status))
+        .reduce((sum, row) => sum + Number(row.count), 0);
+      const heartbeatAlerts = buildHeartbeatAlerts(heartbeatCandidates, watchedAgents, now);
+
       const utilization =
         company.budgetMonthlyCents > 0
           ? (monthSpendCents / company.budgetMonthlyCents) * 100
@@ -216,6 +307,7 @@ export function dashboardService(db: Db) {
           pausedProjects: budgetOverview.pausedProjectCount,
         },
         runActivity: Array.from(runActivity.values()),
+        heartbeatAlerts,
       };
     },
   };

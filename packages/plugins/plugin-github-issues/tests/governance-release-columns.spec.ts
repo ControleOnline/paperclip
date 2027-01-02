@@ -29,7 +29,7 @@ const config = (routingRules = rules) => ({
 }) as never;
 const route = (labels: string[], column: string, issueState = "open", routingRules = rules) =>
   resolveRoute({ labels, assignees: [], envelope: { issueState, projectColumn: column, repository: "ControleOnline/paperclip" } } as never, config(routingRules), agents);
-const GATES = ["agent:design-ux:design-nao-aplicavel", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"];
+const GATES = ["agent:design-ux:not-applicable", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"];
 
 describe("governance repository release columns route to DevOps (#570)", () => {
   it("Deploy without a stage label goes to DevOps, not the repository owner", () => {

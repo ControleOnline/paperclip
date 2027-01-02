@@ -20,6 +20,11 @@ import type { NextFunction, Request, Response } from "express";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  buildPasswordResetUrl,
+  deliverPasswordResetEmail,
+  issuePasswordResetToken,
+} from "../auth/password-reset.js";
+import {
   assets,
   agentApiKeys,
   authUsers,
@@ -4483,6 +4488,47 @@ export function accessRoutes(
       if (!member) throw notFound("Member not found");
       res.json(member);
     }
+  );
+
+  // paperclip#169: an admin/owner issues a single-use reset link for a member
+  // who lost their password. The link is mailed when SMTP is configured and is
+  // always returned so the admin can hand it over; it is never logged.
+  router.post(
+    "/companies/:companyId/members/:memberId/password-reset",
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      const memberId = req.params.memberId as string;
+      await assertCompanyPermission(req, companyId, "users:manage_permissions");
+      const member = await access.getMemberById(companyId, memberId);
+      if (!member) throw notFound("Member not found");
+      await assertCanManageCompanyMember(req, access, companyId, member);
+      if (member.principalType !== "user") throw badRequest("Only user members have a password");
+      const user = await db
+        .select({ id: authUsers.id, email: authUsers.email, name: authUsers.name })
+        .from(authUsers)
+        .where(eq(authUsers.id, member.principalId))
+        .then((rows) => rows[0] ?? null);
+      if (!user) throw notFound("User account not found");
+
+      const { token, expiresAt } = await issuePasswordResetToken(db, user.id);
+      const origin = resolveBaseUrl(req, opts.authPublicBaseUrl);
+      const resetUrl = buildPasswordResetUrl(origin, token);
+      const emailSent = user.email
+        ? await deliverPasswordResetEmail({ email: user.email, name: user.name, resetUrl })
+        : false;
+
+      await logActivity(db, {
+        companyId,
+        actorType: "user",
+        actorId: req.actor.userId ?? "board",
+        action: "company_member.password_reset_issued",
+        entityType: "company_membership",
+        entityId: memberId,
+        details: { emailSent, expiresAt: expiresAt.toISOString() },
+      });
+
+      res.status(201).json({ resetUrl, expiresAt: expiresAt.toISOString(), emailSent });
+    },
   );
 
   router.post(

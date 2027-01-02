@@ -23,7 +23,7 @@ const config = (rules: unknown[] = []) => ({
   triageAgentId: "dev",
   admission: { exclusiveAgent: "SysAdmin" },
 }) as never;
-const GATES = ["agent:design-ux:design-nao-aplicavel", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"];
+const GATES = ["agent:design-ux:not-applicable", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"];
 const RC = "rc/1.10.300-rc.1";
 const route = (labels: string[], column = "In Review", opts: { state?: string; rules?: unknown[]; command?: string } = {}) =>
   resolveRoute({
@@ -111,7 +111,7 @@ describe("release hold parks the task without waking anyone", () => {
     expect(wakesOf(env, issue.id)).toHaveLength(0);
 
     // Homologation rejected: a stage label routes and wakes again.
-    env.fake.touch(1, { labels: ["paperclip", "agent:design-ux:design-nao-aplicavel", "agent:developer", RC] });
+    env.fake.touch(1, { labels: ["paperclip", "agent:design-ux:not-applicable", "agent:developer", RC] });
     await env.sync();
     after = (await env.issues())[0]!;
     expect(after.assigneeAgentId).toBe("agent-dev");

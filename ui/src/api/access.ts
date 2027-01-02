@@ -1,6 +1,12 @@
 import type { AgentAdapterType, JoinRequest, PermissionKey } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
 
+export interface MemberPasswordResetResponse {
+  resetUrl: string;
+  expiresAt: string;
+  emailSent: boolean;
+}
+
 export type HumanCompanyRole = "owner" | "admin" | "operator" | "viewer";
 
 type InviteSummary = {
@@ -356,6 +362,9 @@ export const accessApi = {
       }>;
     },
   ) => api.patch<CompanyMember>(`/companies/${companyId}/members/${memberId}/role-and-grants`, input),
+
+  issueMemberPasswordReset: (companyId: string, memberId: string) =>
+    api.post<MemberPasswordResetResponse>(`/companies/${companyId}/members/${memberId}/password-reset`, {}),
 
   archiveMember: (
     companyId: string,

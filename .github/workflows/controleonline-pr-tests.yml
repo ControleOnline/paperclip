@@ -5,6 +5,8 @@ name: Controle Online PR tests
 on:
   pull_request:
     branches: [controleonline]
+    # paperclip#450: `edited` re-runs the closing-keyword guard when the body/title changes.
+    types: [opened, edited, synchronize, reopened]
   workflow_dispatch:
     inputs:
       files:
@@ -15,11 +17,34 @@ permissions:
   contents: read
 
 concurrency:
-  group: controleonline-pr-tests-${{ github.event.pull_request.number || github.run_id }}
+  # A body/title edit must not cancel an in-flight vitest run of the same PR.
+  group: controleonline-pr-tests-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'edited' && 'edited' || 'code' }}
   cancel-in-progress: true
 
 jobs:
+  # paperclip#450: a closing keyword ("Closes #N") closes the issue on merge into the
+  # integration branch, before QA/Security/DevOps. PRs must use `Refs #N`.
+  closing-keyword:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Reject closing keywords in PR title/body
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: node .github/scripts/check-integration-closing-keyword.mjs
+
   vitest:
+    if: github.event.action != 'edited'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

@@ -19,7 +19,7 @@ export const NOW = "2026-12-27T15:00:00.000Z";
 export const API_REPO = "ControleOnline/api-platform-common";
 export const UI_REPO = "ControleOnline/app-community";
 export const GOV_REPO = "ControleOnline/agents-brain-community";
-export const NA = "agent:design-ux:design-nao-aplicavel";
+export const NA = "agent:design-ux:not-applicable";
 export const GATES = ["agent:developer:done", "agent:qa:accepted", "agent:security:accepted", NA];
 
 let seq = 0;
@@ -110,7 +110,7 @@ export function generateBoard(seed: number): GeneratedBoard {
   for (let i = 0; i < 10; i += 1) add({ repository: pick(apiRepos), labels: [...GATES] });
   for (let i = 0; i < 6; i += 1) add({ repository: GOV_REPO, title: `[governanca] regra ${i}` });
   for (let i = 0; i < 3; i += 1) add({ repository: pick(apiRepos), labels: ["agent:sysadmin"] });
-  for (let i = 0; i < 4; i += 1) add({ repository: pick(apiRepos), labels: ["servidor-fora"] });
+  for (let i = 0; i < 4; i += 1) add({ repository: pick(apiRepos), labels: ["server-down"] });
   for (let i = 0; i < 4; i += 1) add({ repository: pick(apiRepos), humanAssignees: ["some-person"] });
   for (let i = 0; i < 4; i += 1) add({ repository: pick(apiRepos), labels: ["agent:developer", NA], task: task({ status: "todo", monitorAt: plus(NOW, 120) }) });
 
@@ -188,7 +188,7 @@ function finish(item: BoardItem, r: () => number): BoardItem {
     default:
       // CTO / SysAdmin finish their own work with every gate accepted.
       labels = labels.filter((l) => !/^agent:[^:]+$/.test(l));
-      add("agent:developer:done", "agent:qa:accepted", "agent:security:accepted", "agent:design-ux:design-nao-aplicavel");
+      add("agent:developer:done", "agent:qa:accepted", "agent:security:accepted", "agent:design-ux:not-applicable");
   }
   return { ...item, state, labels, task: { ...task, status: "done", activeRun: false } };
 }

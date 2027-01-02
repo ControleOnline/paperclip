@@ -65,8 +65,10 @@ Regression tests in `tests/human-working.spec.ts` cover:
 ```ts
 humanWorkStatuses: ["working"]   // default
 agentLogins: ["luizkim"]          // production service account
-admission: { exclusiveAgent: "SysAdmin", maxOpenPerAgent: 2, priority: ["agent:sysadmin", "critico", "p0", "governanca"] }
+admission: { exclusiveAgent: "SysAdmin", maxOpenPerAgent: 2, priority: ["agent:sysadmin", "critical", "p0", "governanca"] }
 ```
+
+Flow labels are English only ([#454](https://github.com/ControleOnline/paperclip/issues/454)): e.g. `agent:design-ux:not-applicable`, `critical`, `server-down`, `incident`, `current-block`. A Portuguese flow label (e.g. `agent:design-ux:design-nao-aplicavel`, `critico`, `servidor-fora`) is a deviation: the plugin reads it as the English label (no gate is lost) and replaces it on the GitHub issue once (map in `src/english-labels.ts`).
 
 ## Related
 
