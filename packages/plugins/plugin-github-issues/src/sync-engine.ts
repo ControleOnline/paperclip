@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import { promoteBacklog, type PromotionHost } from "./backlog-promotion.js";
 import { completeAdmittedPackages, deliveredParentComplete } from "./package-completion.js";
-import { connectorInstanceId, inboundAllowed, normalizeName, outboundAllowed, type GitHubConnectorConfig, type ProjectConfig } from "./config.js";
+import { connectorInstanceId, DEFAULT_STALL_MINUTES, inboundAllowed, normalizeName, outboundAllowed, type GitHubConnectorConfig, type ProjectConfig } from "./config.js";
 import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemState, type ProjectMeta } from "./github-client.js";
 import { humanOwner, linkedHumanOwner, recordSeenHumans, releaseToHuman, resumeFromHuman, type OwnershipPort } from "./human-ownership.js";
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
@@ -29,7 +29,7 @@ import {
 } from "./database-review.js";
 import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
-import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, shadowReport } from "./board-shadow.js";
+import { activityFingerprint, advanceActivityClock, agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, lastRealCommentAt, shadowReport, type ActivityClock } from "./board-shadow.js";
 import { addEdge, inheritedRanks, parseDependencyRefs, refKey, type BlockingEdges, type IssueRef } from "./dependency-priority.js";
 import { BOARD_COLUMNS, decideBoard, gateReviewOfPerson, gatesComplete, inReviewWithoutGates, isDocumentationRole, machineColumnFor, occupancy, parkedOnMonitor, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
@@ -123,6 +123,15 @@ export const isParkedOnMonitor = (issue: Pick<Issue, "status" | "monitorNextChec
 const BOARD_FRESH_MS = 45 * 60_000;
 /** CON-1778: Blocked cards checked per pass for a release (one GraphQL read each). */
 const BLOCKED_RELEASE_LIMIT = 10;
+/** paperclip#362 (R19): the reason written on GitHub and in Paperclip when a stalled task goes to Blocked. */
+export function stallReason(since: string, minutes: number): string {
+  return `Impedimento automático (paperclip#362): nenhuma atividade real (run, comentário, troca de status ou label) desde ${since || "a última leitura"}, mais de ${minutes} min. O card foi para Blocked e a vaga foi liberada para a próxima issue de Ready. Para retomar, o agente ou uma pessoa tira a task de blocked.`;
+}
+
+/** paperclip#362: statuses and columns the activity clock follows (R19), and Paperclip comment reads per pass. */
+const STALL_STATUSES = new Set(["in_progress", "in_review", "blocked"]);
+const STALL_COLUMNS = new Set(["ready", "working"]);
+const STALL_COMMENT_READS = 20;
 /** paperclip#399: open cards in Done (no production) restored per pass. */
 const STRANDED_DONE_LIMIT = 20;
 /** Machine transitions the sweep applies from the fresh board read (paperclip#348). */
@@ -874,6 +883,7 @@ export class SyncEngine {
     await this.sweepParked();
     await this.sweepReleasedBlocked();
     await this.sweepStrandedDone();
+    await this.sweepStalled();
     if (stats.errors === 0) {
       // A clean sync clears the error the last failure left behind, as the Jira connector does.
       this.health.lastError = null;
@@ -913,19 +923,72 @@ export class SyncEngine {
         if (issue) issues.set(issue.id, issue);
       }
       const agents = await this.shadowAgents();
+      const tasks = entries.map((entry) => this.normalize(entry));
       return boardStateFromRead({
         now: this.nowIso(),
         config: this.deps.config,
-        tasks: entries.map((entry) => this.normalize(entry)),
+        tasks,
         links,
         issues,
         roles: agentRoles(agents),
         pendingMoves: after ? this.passMoves : undefined,
+        // paperclip#362: the sweep decides from the after-pass read only.
+        activity: after ? await this.activityClocks(tasks, links, issues) : undefined,
       });
     } catch (error) {
       this.deps.ctx.logger.warn("[plugin] board-machine shadow read failed", { companyId: this.deps.companyId, error: errorOf(error).message });
       return null;
     }
+  }
+
+  /**
+   * paperclip#362 (R19): advances the activity clock of every live task on a
+   * Ready/Working card and returns issue id -> last real activity. The clock
+   * moves with what agents and people change, never with the plugin's own
+   * writes (see activityFingerprint). A candidate past stallMinutes has its
+   * Paperclip comments read (a run leaves one), STALL_COMMENT_READS per pass;
+   * one not read is not judged this pass. Any failure = no clock (nothing stalls).
+   */
+  private async activityClocks(tasks: ExternalTask[], links: Map<string, TaskLink>, issues: Map<string, Issue>): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    const minutes = this.deps.config.stallMinutes ?? DEFAULT_STALL_MINUTES;
+    if (!(minutes > 0)) return out;
+    try {
+      const key = { scopeKind: "company" as const, scopeId: this.deps.companyId, namespace: STATE_NAMESPACE, stateKey: `stall-clock:v1:${this.instanceId}` };
+      const stored = await this.deps.ctx.state.get(key);
+      const prev = stored && typeof stored === "object" && !Array.isArray(stored) ? (stored as Record<string, ActivityClock>) : {};
+      const next: Record<string, ActivityClock> = {};
+      // Host wall clock, like the fresh board's `now` and the host's own times.
+      const now = new Date().toISOString();
+      const nowMs = Date.parse(now);
+      let changed = false;
+      let reads = 0;
+      for (const task of tasks) {
+        const link = links.get(task.externalId);
+        const issue = link ? issues.get(link.issueId) : undefined;
+        if (!link || !issue || next[issue.id] || !STALL_STATUSES.has(issue.status)) continue;
+        if (!STALL_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? ""))) continue;
+        let clock = advanceActivityClock(prev[issue.id], issue, activityFingerprint(issue, task, link), now);
+        let judged = true;
+        if (nowMs - Date.parse(clock.at) > minutes * 60_000 && !this.hasActiveRun(issue)) {
+          if (reads < STALL_COMMENT_READS) {
+            reads += 1;
+            const comment = lastRealCommentAt(await this.deps.ctx.issues.listComments(issue.id, this.deps.companyId));
+            if (comment && comment > clock.at) clock = { ...clock, at: comment };
+          } else {
+            judged = false;
+          }
+        }
+        next[issue.id] = clock;
+        if (prev[issue.id] !== clock) changed = true;
+        if (judged) out.set(issue.id, clock.at);
+      }
+      if (changed || Object.keys(prev).length !== Object.keys(next).length) await this.deps.ctx.state.set(key, next);
+    } catch (error) {
+      this.deps.ctx.logger.warn("[plugin] stall activity clock failed", { companyId: this.deps.companyId, error: errorOf(error).message });
+      return new Map();
+    }
+    return out;
   }
 
   /** Agents read for the shadow only: the engine's agent cache is left as the pass fills it. */
@@ -1064,6 +1127,56 @@ export class SyncEngine {
         const moved = await this.moveUnlinkedCard(ref, column);
         if (moved) this.deps.ctx.logger.info("[plugin] board-machine moved unlinked card", { companyId: this.deps.companyId, externalKey: key, column: moved });
       });
+    }
+  }
+
+  /**
+   * paperclip#362 (R19, owner's order over R10): a live task (in_progress,
+   * in_review, blocked) with no live run and no real activity for longer than
+   * stallMinutes goes to Blocked on GitHub and in Paperclip, with the reason on
+   * both sides, and its slot frees for the next Ready issue. Applied from the
+   * fresh board read like the other sweeps. The Paperclip task goes to blocked
+   * too, so sweepReleasedBlocked gives the card back only when the agent or a
+   * person takes the task out of blocked.
+   */
+  private async sweepStalled(): Promise<void> {
+    const board = this.freshBoard();
+    if (!board || !outboundAllowed(this.deps.config) || !this.deps.config.writeBack.projectStatus) return;
+    const wanted = new Map<string, string>();
+    try {
+      const since = new Map(board.state.items.map((i) => [normalizeName(`${i.repository}#${i.number}`), i.task?.lastActivityAt ?? ""] as const));
+      for (const t of decideBoard(board.state, board.config).transitions) {
+        if (t.name === "stalledToBlocked") wanted.set(t.key, since.get(t.key) ?? "");
+      }
+    } catch (error) {
+      this.deps.ctx.logger.warn("[plugin] board-machine stall sweep failed", { companyId: this.deps.companyId, error: errorOf(error).message });
+      return;
+    }
+    const minutes = board.config.stallMinutes;
+    for (let offset = 0, page = 0; wanted.size > 0 && page < 100; page += 1, offset += 1000) {
+      const batch = await this.links.list(1000, offset);
+      if (batch.length === 0) break;
+      for (const link of batch) {
+        const key = normalizeName(`${link.repository}#${link.number}`);
+        if (!wanted.has(key) || link.status === "unlinked") continue;
+        const since = wanted.get(key)!;
+        wanted.delete(key);
+        await this.safeOutbound(async () => {
+          const from = link.baseSnapshot.stateName ?? null;
+          const moved = await this.outbound.machineMove(link, BOARD_COLUMNS.blocked);
+          if (!moved) return;
+          await this.links.save(link);
+          const reason = stallReason(since, minutes);
+          const issue = await this.issue(link.issueId, true);
+          if (issue) {
+            if (issue.status !== "blocked") await this.updateIssue(issue.id, { status: "blocked" });
+            await this.comment(issue.id, reason);
+            await this.outbound.postComment(link, `stall:${since}`, reason, issue);
+            await this.links.save(link);
+          }
+          this.deps.ctx.logger.info("[plugin] board-machine stalled to blocked", { companyId: this.deps.companyId, externalKey: link.externalKey, from, column: moved, since, ruleId: "R19-stalled-task-to-blocked" });
+        });
+      }
     }
   }
 
