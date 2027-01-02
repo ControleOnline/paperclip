@@ -2550,6 +2550,15 @@ export class SyncEngine {
     // agents-brain-community#571: a note on a closed issue (a production
     // report) is not a rejection. Only reopening the issue reopens the task.
     if (task.state.category === "terminal") return issue;
+    if (FINISHED.has(issue.status)) {
+      // paperclip#318 (#190, #225, #204): the agent posts its closing comment
+      // with the shared credential just before it marks the task done. A
+      // comment written at or before the task entered done/in_review is part
+      // of the delivery, never a rejection.
+      const since = this.finishedSince(link, issue);
+      if (since !== null) fresh = fresh.filter((c) => c.createdAt === null || Date.parse(c.createdAt) > since);
+      if (fresh.length === 0) return issue;
+    }
     const symphony = this.deps.config.runMode === "symphony_compatible";
     if (this.deps.config.reopenOnExternalComment && symphony && FINISHED.has(issue.status)) {
       return this.reopen(link, issue, task, fresh, `New GitHub comment on ${this.keyOf(link, task)}`);
@@ -2561,6 +2570,18 @@ export class SyncEngine {
     if (issue.status === "blocked") issue = await this.unblockOnAnswer(link, issue, fresh);
     if (this.deps.config.wakeOnExternalComment) await this.wake(link, issue, "github_external_comment");
     return issue;
+  }
+
+  /**
+   * paperclip#318: when the task entered done/in_review (epoch ms), or null.
+   * Paperclip's completedAt for done, and the moment the plugin saw the status
+   * event (link.finishedAt); the later one wins.
+   */
+  private finishedSince(link: TaskLink, issue: Issue): number | null {
+    const times = [issue.status === "done" ? issue.completedAt : null, link.finishedAt ?? null]
+      .map((t) => (t ? new Date(t).getTime() : NaN))
+      .filter((t) => Number.isFinite(t));
+    return times.length > 0 ? Math.max(...times) : null;
   }
 
   /**
@@ -3432,6 +3453,7 @@ export class SyncEngine {
     await this.comment(issue.id, this.pointer ? rejection : `${move}. The issue is reopened.${reasonText}`);
     const updated = await this.updateIssue(issue.id, { status: "todo" });
     link.baseSnapshot.paperclipStatus = "todo";
+    link.finishedAt = null;
     await this.wake(link, updated, "github_issue_reopened");
     return updated;
   }
@@ -3565,6 +3587,10 @@ export class SyncEngine {
     if (!link || link.status === "paused" || link.status === "unlinked") return false;
     const issue = await this.issue(issueId, true);
     if (!issue || issue.status === link.baseSnapshot.paperclipStatus) return false;
+    // paperclip#318: stamp when the task entered done/in_review, so comments
+    // written before it (the agent's closing comment) never reopen it.
+    const wasFinished = FINISHED.has(link.baseSnapshot.paperclipStatus);
+    link.finishedAt = !FINISHED.has(issue.status) ? null : wasFinished ? link.finishedAt ?? this.nowIso() : this.nowIso();
     link.baseSnapshot.paperclipStatus = issue.status;
     try {
       await this.outbound.projectStatus(link, issue);
