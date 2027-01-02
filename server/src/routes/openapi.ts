@@ -1543,6 +1543,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PATCH /api/companies/{companyId}/members/{memberId}",
   "PATCH /api/companies/{companyId}/members/{memberId}/role-and-grants",
   "POST /api/companies/{companyId}/members/{memberId}/archive",
+  "POST /api/companies/{companyId}/members/{memberId}/password-reset",
   "PATCH /api/companies/{companyId}/members/{memberId}/permissions",
   "GET /api/companies/{companyId}/user-directory",
   "GET /api/companies/{companyId}/managed-agent-profiles",
@@ -7846,6 +7847,29 @@ registry.registerPath({
   },
   responses: {
     200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/members/{memberId}/password-reset",
+  tags: ["access"],
+  summary: "Issue a password reset link for a company member",
+  description: "Board-only. Creates a single-use reset link (expires in 1 hour) for a user member; it is emailed when SMTP is configured and always returned so the admin can hand it over. A person does this on the Members page at /<prefix>/company/settings/members (prefix = the company's issue prefix); link that page as a Markdown link.",
+  request: {
+    params: z.object({ companyId: z.string(), memberId: z.string() }),
+  },
+  responses: {
+    201: r.ok(
+      z.object({
+        resetUrl: z.string(),
+        expiresAt: z.string().datetime(),
+        emailSent: z.boolean(),
+      }),
+    ),
     400: r.badRequest,
     401: r.unauthorized,
     404: r.notFound,

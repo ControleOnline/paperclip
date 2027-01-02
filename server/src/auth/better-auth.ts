@@ -11,6 +11,7 @@ import {
   authVerifications,
 } from "@paperclipai/db";
 import type { Config } from "../config.js";
+import { createSendResetPassword, PASSWORD_RESET_TOKEN_TTL_SECONDS } from "./password-reset.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
 import {
   workspaceLoginHandoffPlugin,
@@ -293,6 +294,11 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
       enabled: true,
       requireEmailVerification: false,
       disableSignUp: config.authDisableSignUp,
+      // Forgot-password (paperclip#169): Better Auth stores the single-use token;
+      // the hook mails a link to the UI reset page when SMTP is configured.
+      sendResetPassword: createSendResetPassword({ publicUrl }),
+      resetPasswordTokenExpiresIn: PASSWORD_RESET_TOKEN_TTL_SECONDS,
+      revokeSessionsOnPasswordReset: true,
     },
     rateLimit: buildBetterAuthRateLimitOptions({
       deploymentMode: config.deploymentMode,
