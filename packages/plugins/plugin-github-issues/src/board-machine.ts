@@ -216,7 +216,7 @@ export function boardConfig(overrides: Partial<BoardConfig> = {}): BoardConfig {
     outsideCeilingRoles: ["sysadmin"],
     priorityLane: ["sysadmin", "manager", "cto"],
     governanceRepositories: [],
-    criticalLabels: ["servidor-fora", "critico", "crítico", "incidente"],
+    criticalLabels: ["server-down", "critical", "incident"], // paperclip#454: English only
     repositoryOwners: [],
     defaultRole: "developer",
     humanColumns: [],

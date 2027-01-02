@@ -6,7 +6,7 @@ import { OWNER } from "./fake-github.js";
 // until the state changes. A stored decision already naming DevOps (the label
 // event was consumed) must not leave the task stranded with another agent.
 const COLUMNS = ["Ready", "Working", "In Review", "Deploy HLG", "Deploy", "Backlog", "Blocked", "Done"];
-const GATES = ["agent:design-ux:design-nao-aplicavel", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"];
+const GATES = ["agent:design-ux:not-applicable", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"];
 const DEVOPS = { id: "agent-devops", name: "DevOps", urlKey: "devops", role: "devops", status: "idle" };
 
 async function gatesComplete() {

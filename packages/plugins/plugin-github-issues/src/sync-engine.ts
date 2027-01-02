@@ -28,6 +28,7 @@ import {
   type DatabaseReviewRecord,
 } from "./database-review.js";
 import { entryKey, isLoose, siblingsOf } from "./packaging.js";
+import { englishFlowLabel } from "./english-labels.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 import { activityFingerprint, advanceActivityClock, agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, lastRealCommentAt, shadowReport, type ActivityClock } from "./board-shadow.js";
 import { addEdge, inheritedRanks, parseDependencyRefs, refKey, type BlockingEdges, type IssueRef } from "./dependency-priority.js";
@@ -1704,7 +1705,9 @@ export class SyncEngine {
     const priority = this.deps.config.admission.priority;
     const title = normalizeName(task.title);
     const repository = normalizeName(task.envelope.repository ?? "");
-    const index = priority.findIndex((p) => task.labels.includes(p) || title.includes(p) || repository === p);
+    // paperclip#454: a configured Portuguese flow label matches its English label
+    // (labels are read in English); the title still matches the word as given.
+    const index = priority.findIndex((p) => task.labels.includes(englishFlowLabel(p) ?? p) || title.includes(p) || repository === p);
     return index === -1 ? priority.length : index;
   }
 
@@ -2260,19 +2263,43 @@ export class SyncEngine {
   }
 
   /**
-   * #268: writes agent:design-ux:design-nao-aplicavel on the GitHub issue once per
+   * paperclip#454: a Portuguese flow label is a deviation. normalize.ts already
+   * reads it as the English label; this writes the fix on GitHub: one POST adds
+   * the English labels, one DELETE per Portuguese label. Once per label per
+   * link (outbound key), so a failure retries on the next pass and a success is
+   * never repeated.
+   */
+  private async correctPortugueseLabels(link: TaskLink, task: ExternalTask): Promise<void> {
+    if (!outboundAllowed(this.deps.config)) return;
+    const pending = (task.envelope.portugueseLabels ?? []).filter((l) => !link.outboundKeys.includes(`${link.id}:english-label:${normalizeName(l)}`));
+    if (pending.length === 0) return;
+    const english = [...new Set(pending.map((l) => englishFlowLabel(l)).filter((l): l is string => l !== null))];
+    try {
+      // The English label goes in before the Portuguese one leaves: the gate never drops.
+      await this.deps.client.addLabels(link.repository, link.number, english);
+      for (const label of pending) await this.deps.client.removeLabel(link.repository, link.number, label);
+    } catch (error) {
+      recordError(this.health, { ...errorOf(error), message: `english labels ${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
+      return;
+    }
+    for (const label of pending) link.outboundKeys.push(`${link.id}:english-label:${normalizeName(label)}`);
+    this.deps.ctx.logger.info("[plugin] github portuguese flow label corrected", { externalKey: link.externalKey, removed: pending, added: english });
+  }
+
+  /**
+   * #268: writes agent:design-ux:not-applicable on the GitHub issue once per
    * link, and explains it on both sides. If a person removes the label later,
    * it is not added again: that removal is the way to ask for a prototype.
    */
   private async applyDesignNotApplicable(link: TaskLink, issue: Issue, task: ExternalTask, decision: DesignDecision): Promise<ExternalTask> {
     const policy = designPolicyOf(this.deps.config);
+    // paperclip#454: this key stays "design-na-v2" across the English rename, so
+    // a link already labelled is never labelled or commented again (the GitHub
+    // comment key below only runs past this guard).
     const key = `${link.id}:design-na-v2`;
     if (link.outboundKeys.includes(key)) return task;
     try {
       await this.deps.client.addLabels(link.repository, link.number, [policy.label]);
-      if (task.labels.map((l) => normalizeName(l)).includes(LEGACY_DESIGN_NOT_APPLICABLE_LABEL)) {
-        await this.deps.client.removeLabel(link.repository, link.number, LEGACY_DESIGN_NOT_APPLICABLE_LABEL);
-      }
     } catch (error) {
       recordError(this.health, { ...errorOf(error), message: `design label ${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
       return task;
@@ -2283,7 +2310,7 @@ export class SyncEngine {
     const pending = gates.missing.length > 0 ? `Remaining gates: ${gates.missing.join(", ")}.` : "Every gate before the DevOps RC is satisfied.";
     const text = `Design/UX not applicable (${decision.reason}): label \`${policy.label}\` added. The design gate is satisfied and no prototype is needed. ${pending} In Review and Deploy stay human/DevOps as per the flow. If this task has a UI, remove the label and add \`agent:design-ux\`.`;
     await this.comment(issue.id, text);
-    await this.safeOutbound(() => this.outbound.postComment(link, "design:design-nao-aplicavel", text, issue));
+    await this.safeOutbound(() => this.outbound.postComment(link, "design:not-applicable", text, issue));
     this.deps.ctx.logger.info("[plugin] github design gate not applicable", { externalKey: link.externalKey, reason: decision.reason });
     return labelled;
   }
@@ -2358,6 +2385,7 @@ export class SyncEngine {
     };
     recordSeenHumans(this.deps.config, link, task);
     await this.links.save(link);
+    await this.correctPortugueseLabels(link, task);
     if (designNa) await this.applyDesignNotApplicable(link, issue, task, designNa);
     await this.applyRouteStageLabel(link, task, route);
     await this.reportRouting(link, issue, route);
@@ -2505,6 +2533,7 @@ export class SyncEngine {
     // #268: retroactive pass. A linked open task without UI, in an operational
     // column and never labelled by this link, gets the label before routing,
     // so a task held by design-first goes on to its next stage.
+    if (!observer) await this.correctPortugueseLabels(link, task);
     if (!observer && issue.status !== "cancelled") {
       const decision = this.designNotApplicable(task);
       if (decision) task = await this.applyDesignNotApplicable(link, issue, task, decision);

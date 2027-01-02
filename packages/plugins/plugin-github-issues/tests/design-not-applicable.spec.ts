@@ -5,7 +5,7 @@ import { resolveRoute } from "../src/routing.js";
 import { AGENTS, baseConfig, createEnv } from "./env.js";
 
 // Design/UX gate for tasks without UI (ControleOnline/paperclip#268,
-// agents-brain-community#520): the plugin labels agent:design-ux:design-nao-aplicavel
+// agents-brain-community#520): the plugin labels agent:design-ux:not-applicable
 // on admission. The label satisfies the gate, so the task never waits for a prototype.
 
 const policy = DEFAULT_DESIGN_POLICY;
@@ -101,7 +101,7 @@ describe("deliveryGates", () => {
   it("UI task with only the prototype accepted misses the design gate (#632/#647)", () => {
     const g = deliveryGates(["agent:design-ux:prototype-accepted", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"]);
     expect(g.readyForStaging).toBe(false);
-    expect(g.missing).toEqual(["agent:design-ux:accepted | agent:design-ux:design-nao-aplicavel"]);
+    expect(g.missing).toEqual(["agent:design-ux:accepted | agent:design-ux:not-applicable"]);
   });
   it("UI task with the implemented screen accepted passes", () => {
     expect(deliveryGates(["agent:design-ux:prototype-accepted", "agent:design-ux:accepted", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"]).readyForStaging).toBe(true);
@@ -244,9 +244,10 @@ describe("retroactive reconciliation of linked tasks", () => {
   });
 });
 
-describe("label rename #270", () => {
-  it("new label is design-nao-aplicavel and legacy still passes gate", () => {
-    expect(DESIGN_NOT_APPLICABLE_LABEL).toBe("agent:design-ux:design-nao-aplicavel");
+describe("label rename #454 (reverses #270)", () => {
+  it("the label is English; the Portuguese one still passes the gate and maps to English in config", () => {
+    expect(DESIGN_NOT_APPLICABLE_LABEL).toBe("agent:design-ux:not-applicable");
+    expect(LEGACY_DESIGN_NOT_APPLICABLE_LABEL).toBe("agent:design-ux:design-nao-aplicavel");
     expect(deliveryGates([LEGACY_DESIGN_NOT_APPLICABLE_LABEL]).design).toBe(true);
     expect(parseDesignPolicy({ label: LEGACY_DESIGN_NOT_APPLICABLE_LABEL }).label).toBe(DESIGN_NOT_APPLICABLE_LABEL);
   });

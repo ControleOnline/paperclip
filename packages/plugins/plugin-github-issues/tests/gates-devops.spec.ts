@@ -38,8 +38,8 @@ describe("delivery gates hand off to DevOps (#272)", () => {
     expect(d.agentId).toBe("devops");
     expect(d.ruleKind).toBe("delivery_gates");
   });
-  it("design-nao-aplicavel satisfies the design gate", () => {
-    expect(route(["agent:design-ux:design-nao-aplicavel", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"], "Ready").agentId).toBe("devops");
+  it("not-applicable satisfies the design gate", () => {
+    expect(route(["agent:design-ux:not-applicable", "agent:developer:done", "agent:qa:accepted", "agent:security:accepted"], "Ready").agentId).toBe("devops");
   });
   it("a stale lower stage label does not keep the task", () => {
     expect(route([...GATES, "agent:security"]).agentId).toBe("devops");
