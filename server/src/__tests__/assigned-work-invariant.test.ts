@@ -448,7 +448,7 @@ describePostgres("assigned-work invariant sweep", () => {
 
   it("a task whose latest run succeeded and saw no change is left waiting; a change by someone else continues it (#275)", async () => {
     const f = await seedCompany();
-    const finishedAt = new Date(Date.now() - 20 * 60_000);
+    const finishedAt = new Date(Date.now() - 5 * 60_000);
     const succeeded = { status: "succeeded", errorCode: null, livenessState: "completed",
       startedAt: new Date(finishedAt.getTime() - 30_000), finishedAt };
     const quiet = await f.issue({ status: "todo" });
@@ -523,7 +523,7 @@ describePostgres("assigned-work invariant sweep", () => {
 
     // The next quiet run of the same task waits twice as long before another wake.
     const again = await f.issue({ status: "todo" });
-    const againFinished = new Date(Date.now() - 90 * 60_000);
+    const againFinished = new Date(Date.now() - 15 * 60_000);
     await f.run(again, { status: "succeeded", errorCode: null, livenessState: "completed",
       startedAt: new Date(againFinished.getTime() - 60_000), finishedAt: againFinished });
     await db.insert(activityLog).values({ companyId: f.companyId, actorType: "system", actorId: "system", agentId: f.agentId,
@@ -539,7 +539,7 @@ describePostgres("assigned-work invariant sweep", () => {
     const f = await seedCompany();
     // Shape seen on CON-1556: run started_at 20:31:24, created_at 20:31:31; the plugin's label routing
     // (assignee patch, status, routing note, wake request for this run) landed between the two.
-    const startedAt = new Date(Date.now() - HOUR);
+    const startedAt = new Date(Date.now() - 5 * 60_000);
     const createdAt = new Date(startedAt.getTime() + 7_000);
     const shape = { status: "succeeded", errorCode: null, livenessState: "completed", startedAt, createdAt,
       finishedAt: new Date(startedAt.getTime() + 84_000) };
