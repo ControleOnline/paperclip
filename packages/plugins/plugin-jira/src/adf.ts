@@ -243,21 +243,32 @@ export function sanitizeCommentText(text: string): string {
   return clean.trim().length > 0 ? clean : "(empty)";
 }
 
-export function textToAdf(text: string): AdfNode {
+/**
+ * Bumped whenever the ADF that textToAdf emits changes shape. A comment Jira
+ * rejected is recorded with the format it was sent in, so a format fix posts
+ * it once more instead of leaving it lost (#112).
+ */
+export const ADF_COMMENT_FORMAT = 2;
+
+/**
+ * ControleOnline fork (#112): Jira Cloud wants `version: 1` on the doc root
+ * (not under `attrs`) and rejects the whole comment with 400 INVALID_INPUT
+ * otherwise. Paragraphs are never empty and text nodes never empty,
+ * since Jira refuses those too.
+ */
+export function textToAdf(text: string): AdfNode & { version: 1 } {
   const paragraphs = sanitizeCommentText(text).split(/\n{2,}/).map((p) => p.trim()).filter((p) => p.length > 0);
-  return {
-    type: "doc",
-    attrs: { version: 1 },
-    content: paragraphs.map((p) => {
-      const lines = p.split("\n");
-      const content: AdfNode[] = [];
-      lines.forEach((line, i) => {
-        if (i > 0) content.push({ type: "hardBreak" });
-        if (line.length > 0) content.push(...linkify(line));
-      });
-      return { type: "paragraph", content };
-    }),
-  } as AdfNode;
+  const content: AdfNode[] = [];
+  for (const p of paragraphs) {
+    const inline: AdfNode[] = [];
+    p.split("\n").forEach((line, i) => {
+      if (i > 0) inline.push({ type: "hardBreak" });
+      if (line.length > 0) inline.push(...linkify(line));
+    });
+    if (inline.some((n) => n.type === "text")) content.push({ type: "paragraph", content: inline });
+  }
+  if (content.length === 0) content.push({ type: "paragraph", content: [{ type: "text", text: "(empty)" }] });
+  return { type: "doc", version: 1, content };
 }
 
 function linkify(line: string): AdfNode[] {

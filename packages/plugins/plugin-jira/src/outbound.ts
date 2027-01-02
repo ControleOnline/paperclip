@@ -1,5 +1,5 @@
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
-import { textToAdf } from "./adf.js";
+import { ADF_COMMENT_FORMAT, textToAdf } from "./adf.js";
 import { normalizeName, outboundAllowed, type JiraConnectorConfig } from "./config.js";
 import type { JiraClient, JiraTransition } from "./jira-client.js";
 import type { LinkStore } from "./link-store.js";
@@ -57,7 +57,10 @@ export class OutboundEngine {
   async postComment(link: TaskLink, effectKey: string, body: string, issue: Pick<Issue, "id" | "identifier">): Promise<boolean> {
     if (!this.enabled) return false;
     const key = `${link.id}:${effectKey}`;
-    if (link.outboundKeys.includes(key)) return false;
+    // #112: a rejection is recorded with the ADF format it was sent in, so it is
+    // not retried every cycle, yet a later format fix posts the comment once more.
+    const rejectedKey = `${key}#rejected@${ADF_COMMENT_FORMAT}`;
+    if (link.outboundKeys.includes(key) || link.outboundKeys.includes(rejectedKey)) return false;
     const text = `${body}\n\n${footer(this.deps, issue)}`;
     let commentId: string;
     try {
@@ -66,7 +69,7 @@ export class OutboundEngine {
       // ControleOnline fork (#82): Jira refusing the comment (4xx: invalid
       // body, or the issue does not take comments) will not change on retry,
       // so it is a warning on that issue, not a sync failure; the comment is
-      // marked done so it is not posted again every cycle.
+      // marked rejected for this ADF format so it is not posted again every cycle.
       const status = (error as { status?: unknown })?.status;
       const category = (error as { category?: unknown })?.category;
       if (category !== "provider_status" || typeof status !== "number" || status < 400 || status >= 500) throw error;
@@ -74,7 +77,7 @@ export class OutboundEngine {
       const warning = `${link.externalKey}: write-back comment skipped: ${message}`;
       if (!this.deps.health.warnings.includes(warning)) this.deps.health.warnings.push(warning);
       this.deps.ctx.logger.warn("jira write-back comment rejected", { companyId: this.deps.companyId, externalKey: link.externalKey, effect: effectKey, error: message });
-      link.outboundKeys.push(key);
+      link.outboundKeys.push(rejectedKey);
       return false;
     }
     link.outboundKeys.push(key);
