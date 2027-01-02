@@ -1,0 +1,18 @@
+{
+  "rc": "rc/723",
+  "repo": "ControleOnline/paperclip",
+  "base": "4011b7ebcdac03cb92bab3d6d75bcc6c0f7165a0",
+  "baseReason": "installed production payload (install.json sha)",
+  "tasks": [
+    {
+      "issue": "ControleOnline/agents-brain-community#723",
+      "pr": "ControleOnline/paperclip#426",
+      "head": "423707e264fd57e8bf07851a246383221dabcc4d",
+      "merge": "c1d9e8faf9286f367ec719236efc172710caf970",
+      "gates": ["agent:developer:done", "agent:qa:accepted", "agent:security:accepted", "agent:design-ux:design-nao-aplicavel"]
+    }
+  ],
+  "excluded": [
+    {"pr": "ControleOnline/paperclip#424", "issue": "ControleOnline/paperclip#423", "reason": "not gated (agent:qa pending)"}
+  ]
+}
