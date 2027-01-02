@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import { promoteBacklog, type PromotionHost } from "./backlog-promotion.js";
 import { completeAdmittedPackages, deliveredParentComplete } from "./package-completion.js";
+import { DOCUMENTED_LABEL, MANAGER_LABEL, PRODUCTION_LABEL as CLOSURE_PRODUCTION_LABEL, needsManagerMark } from "./manager-closure.js";
 import { connectorInstanceId, DEFAULT_STALL_MINUTES, inboundAllowed, normalizeName, outboundAllowed, type GitHubConnectorConfig, type ProjectConfig } from "./config.js";
 import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemState, type ProjectMeta } from "./github-client.js";
 import { humanOwner, linkedHumanOwner, recordSeenHumans, releaseToHuman, resumeFromHuman, type OwnershipPort } from "./human-ownership.js";
@@ -890,6 +891,7 @@ export class SyncEngine {
     this.health.lastPollAt = this.nowIso();
     stats.reconciled = await this.reconcile(passed);
     await this.closeDeliveredParents(entries);
+    await this.markManagerClosure(startedAt);
     await this.wakeCompletedParents(entries);
     await this.promoteBacklog();
     await this.runBoardShadow(entries, shadowBefore);
@@ -1506,6 +1508,46 @@ export class SyncEngine {
       await this.safeOutbound(() => this.deps.client.addComment(entry.repository, entry.raw.number,
         `Fechada como concluída em ${this.nowIso()} (UTC) pela regra automática do plugin: a entrega desta issue já está em produção (\`${PRODUCTION_LABEL}\`) e todas as ${total} sub-issues estão fechadas. Reabrir a issue a devolve ao fluxo.`));
     }
+  }
+
+  /**
+   * paperclip#162 (agents-brain-community#407): closed deliveries in production
+   * and documented get agent:manager, with no task and no wake; the Manager's
+   * weekly routine closes the batch (rule in manager-closure.ts). One filtered
+   * listing per repository; after the first pass only issues GitHub changed
+   * since the last one (a label change bumps updated_at).
+   */
+  private async markManagerClosure(startedAt: Date): Promise<void> {
+    if (!outboundAllowed(this.deps.config)) return;
+    const previous = this.health.managerMarkCursor ? new Date(this.health.managerMarkCursor) : null;
+    const since = previous && !Number.isNaN(previous.getTime())
+      ? new Date(previous.getTime() - this.deps.config.pollOverlapMinutes * 60_000).toISOString()
+      : null;
+    let failed = false;
+    let repositories: string[];
+    try {
+      repositories = await this.repositories();
+    } catch (error) {
+      this.health.warnings.push(`manager closure mark skipped: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    for (const repository of repositories) {
+      if (!this.inScope(repository)) continue;
+      try {
+        const raws = await this.deps.client.listIssues(repository, { since, labels: [CLOSURE_PRODUCTION_LABEL, DOCUMENTED_LABEL], state: "all" });
+        for (const raw of raws) {
+          if (!needsManagerMark(raw)) continue;
+          const target = repositoryOf(raw, repository);
+          await this.deps.client.addLabels(target, raw.number, [MANAGER_LABEL]);
+          this.deps.ctx.logger.info("[plugin] marked for manager closure", { companyId: this.deps.companyId, externalKey: `${target}#${raw.number}` });
+        }
+      } catch (error) {
+        failed = true;
+        this.health.warnings.push(`manager closure mark ${repository}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    // A failed repository keeps the cursor, so the next pass retries its window.
+    if (!failed) this.health.managerMarkCursor = startedAt.toISOString();
   }
 
   /**
@@ -2879,7 +2921,11 @@ export class SyncEngine {
     const route = resolveRoute(task, this.deps.config, agents);
     const target = agents.find((a) => a.id === route.agentId);
     if (!target || !LABEL_ROUTES.has(route.ruleKind)) return null;
-    const documentation = [target.urlKey, target.name, target.role].some((n) => Boolean(n) && isDocumentationRole(String(n).replace(/\s+/g, "-")));
+    const names = [target.urlKey, target.name, target.role].filter(Boolean).map((n) => String(n).replace(/\s+/g, "-"));
+    // paperclip#162 (agents-brain-community#407): agent:manager is a batch
+    // mark for the Manager's weekly routine, never a hand-off: no wake.
+    if (names.some((n) => normalizeName(n) === "manager")) return null;
+    const documentation = names.some((n) => isDocumentationRole(n));
     return documentation ? route : null;
   }
 
