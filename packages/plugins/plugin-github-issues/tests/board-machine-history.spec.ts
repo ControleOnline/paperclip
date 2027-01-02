@@ -74,9 +74,10 @@ describe("board-machine: desvios históricos (paperclip#348)", () => {
       manual,
       item(10), item(11), item(12), item(13),
     ]), cfg({ maxWorking: 3 }));
-    // Teto = execuções de agente (ordem 29/12 20:35): os cards 1 e 2, de
-    // pessoa e sem task de agente, não seguram vaga; o card manual 3 segura.
-    expect(decision.summary.occupancy).toBe(1);
+    // Teto = execuções de agente (ordem 29/12 20:35; paperclip#451 02/01): os
+    // cards 1 e 2, de pessoa e sem task de agente, não seguram vaga; o card
+    // manual 3 ainda não tem execução, mas ganha a dele nesta rodada e segura.
+    expect(decision.summary.occupancy).toBe(0);
     expect(decision.summary.admitted).toBe(2);
     // The manual card without an execution gets its one execution, in place.
     expect(at(decision, 3).name).toBe("workingWithoutTask");

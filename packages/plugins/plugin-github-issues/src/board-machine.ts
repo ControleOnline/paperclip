@@ -41,7 +41,7 @@ export const BOARD_RULES = {
   "R05-working-stays-until-in-review": "Uma vez Working, fica Working até In Review; nunca volta a Ready entre gates.",
   "R06-pipeline-rejection-returns-to-developer": "Pipeline Design/UX -> Developer -> DBA (só com mudança de banco) -> QA -> Security -> DevOps; rejeição volta ao Developer limpando gates seguintes.",
   "R07-gates-complete-wake-devops-handoff-in-review": "Gates completos acordam o DevOps na mesma rodada; hand-off do DevOps move para In Review. DevOps não trabalha Ready/Working; monitor só depois do Deploy.",
-  "R08-ceiling-counts-whole-working-column": "Teto de tasks simultâneas configurável: admissão nunca passa do teto contando a coluna Working inteira; Deploy, SysAdmin e card de pessoa sem agente (R15) fora do teto; estacionado em monitor futuro não ocupa teto nem fila; abaixo do teto com Ready elegível, repõe.",
+  "R08-ceiling-counts-whole-working-column": "Teto de execuções simultâneas do Paperclip configurável (padrão 5): conta execuções de agente (task viva em Working ou reservada em Ready), nunca cards sem execução; fila de prioridade separada fora do teto, uma execução por vez, SysAdmin > Manager > CTO (o Manager só quando o SysAdmin não executa, o CTO só quando nenhum dos dois executa; o SysAdmin sempre entra) (paperclip#451); Deploy e card de pessoa sem agente (R15) fora do teto; estacionado em monitor futuro não ocupa teto nem fila; abaixo do teto com Ready elegível, repõe.",
   "R09-priority-governance-blocks-backlog-groups": "Prioridade SysAdmin > CTO > DevOps; governança Ready antes de tudo exceto servidor fora/crítico; blocos por módulo; Backlog promovido por grupo só quando Ready limpar.",
   "R10-human-columns-untouchable-in-review-frozen": "Backlog, Blocked e coluna humana intocáveis pelos automáticos (única exceção: a task parada da R19 entra em Blocked); In Review nunca é reroteado para agente operacional nem volta a Ready.",
   "R11-publication-rule-from-config": "Publicação: regra temporária (In Review de hora em hora sem aprovação humana até Ready + Backlog promovido zerarem), depois aprovação humana + Deploy domingo 09:00; a regra vigente vem da configuração, com expiração explícita.",
@@ -88,6 +88,8 @@ const gatesAfterDeveloper = () => ["agent:developer:done", "agent:qa:accepted", 
 const own = (record: Record<string, string>, key: string): string | undefined => (Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined);
 const PROTOTYPE_REJECTED = ["agent:design-ux:prototype-rejected", "agent:design:prototype-rejected", "agent:ux:prototype-rejected"];
 const LIVE = new Set(["todo", "in_progress"]);
+/** paperclip#451: statuses where the agent execution is over (or never began). */
+const ENDED = new Set(["done", "cancelled", "backlog"]);
 /** paperclip#385: columns where a parent counts as admitted (its backlog children may join it). */
 const ADMITTED_PARENT_COLUMNS = new Set<string>(["ready", "working", "in review"]);
 const REOPENABLE = new Set(["backlog", "blocked", "done", "cancelled", "in_review"]);
@@ -174,6 +176,12 @@ export interface BoardConfig {
   rolePriority: string[];
   /** Roles outside the ceiling (R08). */
   outsideCeilingRoles: string[];
+  /**
+   * paperclip#451: the priority lane outside the ceiling, highest first. One
+   * execution at a time: a role runs only when no role of the lane executes;
+   * the first role (SysAdmin) is never held by the lane.
+   */
+  priorityLane: string[];
   /** Governance repositories (owner/repo globs) admitted before everything but critical (R09). */
   governanceRepositories: string[];
   /** Labels that mean "server down / critical": admitted before governance (R09). */
@@ -206,6 +214,7 @@ export function boardConfig(overrides: Partial<BoardConfig> = {}): BoardConfig {
     maxWorking: 5,
     rolePriority: ["sysadmin", "cto", "devops"],
     outsideCeilingRoles: ["sysadmin"],
+    priorityLane: ["sysadmin", "manager", "cto"],
     governanceRepositories: [],
     criticalLabels: ["servidor-fora", "critico", "crítico", "incidente"],
     repositoryOwners: [],
@@ -548,14 +557,17 @@ function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
 function occupiesSlot(v: ItemView, config: BoardConfig): boolean {
   if (!v.open) return false;
   const task = v.item.task;
-  if (task && config.outsideCeilingRoles.includes(task.assigneeRole ?? "")) return false;
+  if (task && outsideCeiling(task.assigneeRole, config)) return false;
   if (v.parked) return false;
   if (awaitingRc(v)) return false;
   // paperclip#348 (29/12 20:35): a person works this Working card and no agent
   // runs it (R15). The ceiling counts agent executions; three cards a person
   // created and moved to Working held admission at 4/5 with one agent working.
   if (v.humanWorking && (!task || task.humanOwned || !task.assigneeRole || !(LIVE.has(task.status) || task.activeRun))) return false;
-  if (v.column === BOARD_COLUMNS.working) return true;
+  // paperclip#451 (Luiz, 02/01): the ceiling counts Paperclip executions, not
+  // cards. A Working card with no live agent task (a manual move, a finished
+  // round waiting for its move) is not an execution.
+  if (v.column === BOARD_COLUMNS.working) return !!task && !!task.assigneeRole && (task.activeRun || !ENDED.has(task.status));
   if (v.column === BOARD_COLUMNS.ready) {
     if (!task || !LIVE.has(task.status)) return false;
     // Gates complete: DevOps homologates in place without a slot (R07).
@@ -570,6 +582,44 @@ function occupiesSlot(v: ItemView, config: BoardConfig): boolean {
     return true;
   }
   return false;
+}
+
+/** paperclip#451: roles outside the ceiling: the listed ones and the priority lane. */
+export function outsideCeiling(role: string | null | undefined, config: BoardConfig): boolean {
+  if (!role) return false;
+  const key = roleKey(role);
+  return config.outsideCeilingRoles.map(roleKey).includes(key) || config.priorityLane.map(roleKey).includes(key);
+}
+
+/** paperclip#451: whether the role belongs to the priority lane but is not its head (held while the lane executes). */
+export function laneHeldRole(role: string | null | undefined, config: BoardConfig): boolean {
+  if (!role) return false;
+  const lane = config.priorityLane.map(roleKey);
+  const index = lane.indexOf(roleKey(role));
+  return index > 0;
+}
+
+/**
+ * paperclip#451: a role of the priority lane executes now (a live task in
+ * Ready/Working, not parked on a monitor nor held by a recovery action).
+ * `exceptKey` leaves one card out (the card being decided).
+ */
+export function laneExecuting(state: BoardState, config: BoardConfig, exceptKey: string | null = null): boolean {
+  const nowMs = Date.parse(state.now);
+  const lane = config.priorityLane.map(roleKey);
+  return state.items.some((item) => {
+    if (exceptKey && itemKey(item) === exceptKey) return false;
+    const v = view(item, config, nowMs);
+    return laneView(v, lane);
+  });
+}
+
+function laneView(v: ItemView, lane: string[]): boolean {
+  const task = v.item.task;
+  if (!v.open || !task || !task.assigneeRole || !lane.includes(roleKey(task.assigneeRole))) return false;
+  if (v.column !== BOARD_COLUMNS.ready && v.column !== BOARD_COLUMNS.working) return false;
+  if (v.parked || task.held || task.humanOwned) return false;
+  return LIVE.has(task.status) || task.activeRun;
 }
 
 /**
@@ -954,8 +1004,10 @@ function admissionRank(v: ItemView, config: BoardConfig, workingBlocks: Set<stri
   const labels = v.item.labels.map(normalizeName);
   const critical = labels.some((l) => config.criticalLabels.map(normalizeName).includes(l)) ? 0 : 1;
   const governance = config.governanceRepositories.some((g) => repositoryMatches(g, v.item.repository)) ? 0 : 1;
-  const roleIndex = config.rolePriority.indexOf(v.owner.role ?? "");
-  const role = roleIndex === -1 ? config.rolePriority.length : roleIndex;
+  // paperclip#451: the priority lane (SysAdmin > Manager > CTO) ranks first.
+  const order = [...config.priorityLane.map(roleKey), ...config.rolePriority.filter((r) => !config.priorityLane.map(roleKey).includes(roleKey(r)))];
+  const roleIndex = order.indexOf(roleKey(v.owner.role ?? ""));
+  const role = roleIndex === -1 ? order.length : roleIndex;
   const block = workingBlocks.has(blockOf(v.item)) ? 0 : 1;
   const p = labels.map((l) => PRIORITY_LABEL.exec(l)?.[1]).find((d) => d !== undefined);
   return [critical, governance, role, block, p === undefined ? 9 : Number(p), normalizeName(v.item.repository), v.item.number];
@@ -1024,9 +1076,23 @@ export function decideBoard(state: BoardState, config: BoardConfig): BoardDecisi
     .map(({ v, index }) => ({ v, index, rank: admissionRank(v, config, workingBlocks) }))
     .sort((a, b) => compareRank(a.rank, b.rank));
   let admitted = 0;
+  // paperclip#451: the priority lane runs one execution at a time.
+  const lane = config.priorityLane.map(roleKey);
+  let laneBusy = views.some((v, i) => {
+    const t = transitions[i];
+    const projected = t && t.name !== "none" ? view(applyTransition(v.item, t, state.now, {}).item, config, nowMs) : v;
+    return laneView(projected, lane);
+  });
   for (const { v, index } of candidates) {
     const role = v.owner.role!;
-    const outside = config.outsideCeilingRoles.includes(role);
+    const outside = outsideCeiling(role, config);
+    if (lane.includes(roleKey(role))) {
+      if (laneHeldRole(role, config) && laneBusy) {
+        transitions[index] = none(v, `priority lane busy: one execution at a time (${config.priorityLane.join(" > ")})`, "R08-ceiling-counts-whole-working-column");
+        continue;
+      }
+      laneBusy = true;
+    }
     if (!outside && occupied >= config.maxWorking) {
       transitions[index] = none(v, `ceiling ${config.maxWorking} reached (occupancy ${occupied})`, "R08-ceiling-counts-whole-working-column");
       continue;
@@ -1342,7 +1408,7 @@ export function checkInvariants(before: BoardState, after: BoardState, config: B
   }
   const quota = new Set((after.quotaExhaustedRoles ?? []).map(roleKey));
   // A card promoted from Backlog in this same pass is admitted on the next one.
-  const eligible = views.filter((v) => eligibleForAdmission(v, quota) && !config.outsideCeilingRoles.includes(v.owner.role ?? "")
+  const eligible = views.filter((v) => eligibleForAdmission(v, quota) && !outsideCeiling(v.owner.role, config)
     && normalizeName(prior.get(v.key)?.column ?? "") !== BOARD_COLUMNS.backlog);
   if (occAfter < config.maxWorking && eligible.length > 0) {
     violations.push({ ruleId: "R08-ceiling-counts-whole-working-column", key: null, message: `occupancy ${occAfter} below ceiling ${config.maxWorking} with ${eligible.length} eligible Ready card(s)` });

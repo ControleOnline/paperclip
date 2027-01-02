@@ -31,7 +31,7 @@ import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 import { activityFingerprint, advanceActivityClock, agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, lastRealCommentAt, shadowReport, type ActivityClock } from "./board-shadow.js";
 import { addEdge, inheritedRanks, parseDependencyRefs, refKey, type BlockingEdges, type IssueRef } from "./dependency-priority.js";
-import { BOARD_COLUMNS, decideBoard, gateReviewOfPerson, gatesComplete, inReviewWithoutGates, isDocumentationRole, machineColumnFor, occupancy, parkedOnMonitor, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
+import { BOARD_COLUMNS, decideBoard, gateReviewOfPerson, gatesComplete, inReviewWithoutGates, isDocumentationRole, laneExecuting, laneHeldRole, machineColumnFor, occupancy, outsideCeiling, parkedOnMonitor, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -212,7 +212,7 @@ export class SyncEngine {
    */
   /** paperclip#348: column moves the plugin issued in the current pass (shadow "after" state). */
   private readonly passMoves = new Map<string, string>();
-  private board: { state: BoardState; config: BoardConfig; roles: Map<string, string>; readAt: number; admitted: number } | null = null;
+  private board: { state: BoardState; config: BoardConfig; roles: Map<string, string>; readAt: number; admitted: number; laneAdmitted?: boolean } | null = null;
   private workingSnapshotAt = 0;
   private projectCache = new Map<string, ProjectItemState>();
   private commentCache = new Map<string, ExternalComment[]>();
@@ -1976,7 +1976,13 @@ export class SyncEngine {
     // cards admitted since that read. Without a fresh read, the legacy count.
     const board = this.freshBoard();
     const occupied = async () => (board ? occupancy(board.state, board.config) + board.admitted : (await this.workingOccupancy(agents, maxWorking!)).total);
-    if (maxWorking && route.agentId !== exclusive?.id && (await occupied()) >= maxWorking) {
+    // paperclip#451: the priority lane (SysAdmin > Manager > CTO) is outside
+    // the ceiling and runs one execution at a time; its head is never held.
+    const boardRole = board ? board.roles.get(route.agentId) ?? null : null;
+    if (board && boardRole && outsideCeiling(boardRole, board.config)) {
+      if (laneHeldRole(boardRole, board.config) && (board.laneAdmitted || laneExecuting(board.state, board.config))) return "exclusive_agent_busy";
+      if (board.config.priorityLane.some((r) => r === boardRole)) board.laneAdmitted = true;
+    } else if (maxWorking && route.agentId !== exclusive?.id && (await occupied()) >= maxWorking) {
       const stage = stages.length > 0 ? this.stageRank(route.agentId, agents) : Number.POSITIVE_INFINITY;
       if (Number.isFinite(stage)) this.stageWaiting = Math.min(this.stageWaiting, stage);
       return "working_limit";
@@ -2976,8 +2982,14 @@ export class SyncEngine {
     const board = this.freshBoard();
     if (!board) return false;
     const role = board.roles.get(route.agentId) ?? null;
-    if (!role || role === "devops" || board.config.outsideCeilingRoles.includes(role)) return false;
     const key = normalizeName(`${link.repository}#${link.number}`);
+    // paperclip#451: a lane role (Manager, CTO) waits while the lane executes.
+    if (role && laneHeldRole(role, board.config) && laneExecuting(board.state, board.config, key)) {
+      this.defer("exclusive_agent_busy", link.externalKey ?? key);
+      this.deps.ctx.logger.info("github label hand-off held by the priority lane", { companyId: this.deps.companyId, externalKey: link.externalKey, toAgent: route.agentId, lane: board.config.priorityLane, ruleId: "R08-ceiling-counts-whole-working-column" });
+      return true;
+    }
+    if (!role || role === "devops" || outsideCeiling(role, board.config)) return false;
     const others = board.state.items.filter((item) => normalizeName(`${item.repository}#${item.number}`) !== key);
     const occupiedByOthers = occupancy({ ...board.state, items: others }, board.config) + board.admitted;
     if (occupiedByOthers < maxWorking) {
