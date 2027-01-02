@@ -2347,24 +2347,34 @@ describeEmbeddedPostgres("tool gateway service", () => {
     expect(calls).toBe(1);
     const rules = await db.select().from(toolPolicies).where(eq(toolPolicies.policyType, "trust_rule"));
     expect(rules).toHaveLength(1);
-    expect(rules[0].selectors).toMatchObject({ agentId: agent.id, projectId: project.id, connectionId: connection.id, toolName: tool.name });
+    expect(rules[0].selectors).toMatchObject({ agentId: agent.id, connectionId: connection.id, toolName: tool.name });
+    expect(rules[0].selectors).not.toHaveProperty("projectId");
     await call(20);
     expect(calls).toBe(2);
     const [otherAgent] = await db.insert(agents).values({ companyId: company.id, name: "Other agent", role: "engineer", adapterType: "process" }).returning();
-    for (const boundary of [{ agentId: agent.id, projectId: null }, { agentId: otherAgent.id, projectId: project.id }]) {
-      const [otherIssue] = await db.insert(issues).values({ companyId: company.id, title: "Other scope", status: "in_progress", assigneeAgentId: boundary.agentId, projectId: boundary.projectId }).returning();
-      const [otherRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: boundary.agentId, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: otherIssue.id } }).returning();
-      const otherSession = await gateway.createSession({ companyId: company.id, agentId: boundary.agentId, runId: otherRun.id });
-      await expect(gateway.executeTool({ sessionToken: otherSession.token, tool: tool.name, parameters: { limit: 25 } })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [otherProject] = await db.insert(projects).values({ companyId: company.id, name: "Other project" }).returning();
+    const sessionFor = async (agentId: string, projectId: string | null) => {
+      const [otherIssue] = await db.insert(issues).values({ companyId: company.id, title: "Other scope", status: "in_progress", assigneeAgentId: agentId, projectId }).returning();
+      const [otherRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: otherIssue.id } }).returning();
+      return gateway.createSession({ companyId: company.id, agentId, runId: otherRun.id });
+    };
+    // The same agent keeps the remembered permission on other tasks of the company.
+    for (const projectId of [null, otherProject.id]) {
+      const otherSession = await sessionFor(agent.id, projectId);
+      await gateway.executeTool({ sessionToken: otherSession.token, tool: tool.name, parameters: { limit: 25 } });
     }
-    expect(calls).toBe(2);
+    expect(calls).toBe(4);
+    // Another agent still needs review, even in the reviewed project.
+    const otherAgentSession = await sessionFor(otherAgent.id, project.id);
+    await expect(gateway.executeTool({ sessionToken: otherAgentSession.token, tool: tool.name, parameters: { limit: 25 } })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    expect(calls).toBe(4);
     const [deny] = await db.insert(toolPolicies).values({ companyId: company.id, name: "Explicit denial", policyType: "block", priority: 999, selectors: { connectionId: connection.id } }).returning();
     await expect(call(30)).rejects.toMatchObject({ status: 403 });
-    expect(calls).toBe(2);
+    expect(calls).toBe(4);
     await db.delete(toolPolicies).where(eq(toolPolicies.id, deny.id));
     await db.update(toolCatalogEntries).set({ versionHash: "changed-definition" }).where(eq(toolCatalogEntries.id, catalogEntry.id));
     await expect(call(40)).rejects.toMatchObject({ reasonCode: "approval_required" });
-    expect(calls).toBe(2);
+    expect(calls).toBe(4);
   });
 
   it("rolls back approval when remembered permission cannot be saved", async () => {
