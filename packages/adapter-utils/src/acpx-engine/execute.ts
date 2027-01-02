@@ -57,6 +57,7 @@ import {
   classifyToolDefinitionFailure,
   formatTerminalSessionFailure,
   isInvalidProviderCredentialText,
+  classifyProviderCreditFailure,
   sanitizeTerminalSessionFailure,
   typedSessionFailureClientCapabilities,
   typedTerminalTurnResult,
@@ -5313,7 +5314,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // classifier. Redact before bounding so partial secrets cannot leak.
         activeTurnFailureHandler = (failure: AcpxTerminalSessionFailure) => {
           terminalFailureClassification = classifyToolDefinitionFailure(failure)
-            ?? deps.classifyTerminalSessionFailure?.(failure, new Date(now())) ?? null;
+            ?? deps.classifyTerminalSessionFailure?.(failure, new Date(now()))
+            ?? classifyProviderCreditFailure(failure) ?? null;
           terminalSessionFailure = sanitizeTerminalSessionFailure(
             failure, prepared.env, ctx.authToken, parseObject(ctx.config.env),
           );
