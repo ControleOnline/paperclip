@@ -730,6 +730,53 @@ describeEmbeddedPostgres("tool access policy service", () => {
     });
   });
 
+  it("decides a provider tool name with the catalog entry the gateway uses (#42)", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { application, connection } = await createTool(db, company.id);
+    const jiraEntry = await db.insert(toolCatalogEntries).values({
+      companyId: company.id,
+      applicationId: application.id,
+      connectionId: connection.id,
+      name: "mcp_app-gallery-jira_editjiraissue",
+      toolName: "editJiraIssue",
+      riskLevel: "write",
+      versionHash: randomUUID(),
+      schemaHash: randomUUID(),
+    }).returning().then((rows) => rows[0]!);
+    const policy = await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "Ask first for writes",
+      policyType: "require_approval",
+      priority: 10,
+      selectors: { riskLevels: ["write"] },
+    }).returning().then((rows) => rows[0]!);
+    const expected = {
+      allowed: false,
+      decision: "require_approval",
+      reasonCode: "requires_approval_policy",
+      matchedPolicyIds: [policy.id],
+      policyExplanation: { policyId: policy.id, policyName: "Ask first for writes", policySource: "tool_policy" },
+    };
+    const svc = toolAccessPolicyService(db);
+    const actor = { actorType: "agent" as const, actorId: agent.id, agentId: agent.id };
+
+    // Gateway shape: catalog entry id and namespaced name.
+    await expect(svc.decide({
+      companyId: company.id,
+      actor,
+      request: { connectionId: connection.id, catalogEntryId: jiraEntry.id, toolName: jiraEntry.name },
+    })).resolves.toMatchObject(expected);
+    // policy/test shape: only the provider's tool name, in any case.
+    for (const toolName of ["editJiraIssue", "editjiraissue"]) {
+      await expect(svc.decide({
+        companyId: company.id,
+        actor,
+        request: { connectionId: connection.id, toolName },
+      })).resolves.toMatchObject(expected);
+    }
+  });
+
   it("rejects agent-supplied run context that belongs to another agent", async () => {
     const company = await createCompany(db);
     const actorAgent = await createAgent(db, company.id);

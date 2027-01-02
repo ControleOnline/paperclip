@@ -192,6 +192,7 @@ const catalogEntryContextColumns = {
   connectionId: toolCatalogEntries.connectionId,
   applicationId: toolCatalogEntries.applicationId,
   riskLevel: toolCatalogEntries.riskLevel,
+  name: toolCatalogEntries.name,
   toolName: toolCatalogEntries.toolName,
   status: toolCatalogEntries.status,
   versionHash: toolCatalogEntries.versionHash,
@@ -1162,6 +1163,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     let riskLevel = asToolRiskLevel(input.request.riskLevel);
     let connectionTransport: string | null = null;
     let applicationType: string | null = null;
+    let resolvedToolName = input.request.toolName;
 
     if (catalogEntryId) {
       const entry = await loadCatalogEntry(input.companyId, catalogEntryId, cache);
@@ -1182,7 +1184,30 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           .select(catalogEntryContextColumns)
           .from(toolCatalogEntries)
           .where(and(eq(toolCatalogEntries.companyId, input.companyId), eq(toolCatalogEntries.connectionId, entryConnectionId), eq(toolCatalogEntries.name, input.request.toolName))));
-      if (entry) {
+      let resolvedEntry = entry;
+      if (!resolvedEntry) {
+        // Callers such as policy/test often send the provider's tool name
+        // (`editJiraIssue`) while the gateway decides with the catalog entry
+        // (`mcp_..._editjiraissue`). Without this fallback the test decides
+        // without the entry's risk level and misses risk-scoped "Ask first"
+        // rules the gateway hits (ControleOnline/paperclip#42). Only a single
+        // case-insensitive match on the connection is accepted.
+        const requestedName = input.request.toolName.toLowerCase();
+        const candidates = await cachedRead(cache, `catalog-entry-upstream:${input.companyId}:${entryConnectionId}:${requestedName}`, async () =>
+          db
+            .select(catalogEntryContextColumns)
+            .from(toolCatalogEntries)
+            .where(and(
+              eq(toolCatalogEntries.companyId, input.companyId),
+              eq(toolCatalogEntries.connectionId, entryConnectionId),
+              sql`(lower(${toolCatalogEntries.toolName}) = ${requestedName} or lower(${toolCatalogEntries.name}) = ${requestedName})`,
+            ))
+            .limit(2));
+        if (candidates.length === 1) resolvedEntry = candidates[0];
+      }
+      if (resolvedEntry) {
+        const entry = resolvedEntry;
+        resolvedToolName = entry.name;
         catalogEntryId = entry.id;
         applicationId = entry.applicationId ?? applicationId;
         riskLevel = entry.riskLevel;
@@ -1269,7 +1294,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         connectionTransport,
         applicationKey,
         upstreamToolName,
-        toolName: input.request.toolName,
+        toolName: resolvedToolName,
         riskLevel,
         argumentsHash: input.request.sideEffecting
           ? toolRequestIdentityHash(input.request.arguments, options.toolActionSigningSecret)
@@ -1649,9 +1674,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const matchingPolicies = policyMatch.matching;
     const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
     for (const { policy, conditionEvaluation } of matchingPolicies) {
+      // Name where an "Ask first" came from, so policy/test and the approval
+      // card explain requirements that the policies listing hides, such as
+      // trust rules or connection controls (ControleOnline/paperclip#42).
+      const configSource = String(policy.config?.source ?? "");
       const policyExplanation = {
         policyId: policy.id,
+        policyName: policy.name,
         policyType: policy.policyType,
+        policySource: policy.policyType === "trust_rule"
+          ? "trust_rule"
+          : configSource === "connection_intent" || configSource === "app_gallery_finish" ? configSource : "tool_policy",
         selectorMatched: true,
         conditionsMatched: conditionEvaluation.matchedGroups,
       };
