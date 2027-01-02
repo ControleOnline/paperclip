@@ -56,7 +56,9 @@ describe("done before rc/production waits in In Review (#442)", () => {
   });
 
   it("product card published straight from Working -> Done is flagged done_without_in_review", async () => {
-    const { env, item, warnings } = await finished([...GATES, "rc/1.0.0-rc.1", "agent:devops:production"]);
+    // agent:devops stays on the card until production is confirmed, so the
+    // task still has a routing target when DevOps finishes it.
+    const { env, item, warnings } = await finished([...GATES, "agent:devops", "rc/1.0.0-rc.1", "agent:devops:production"]);
     expect(env.fake.columnMoves.at(-1)).toEqual({ itemId: item, optionId: "opt-Done" });
     expect((await warnings()).join(" ")).toContain("done_without_in_review: acme/app#1");
   });
