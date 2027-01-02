@@ -216,6 +216,8 @@ export interface ConnectorHealth {
   reconcileCursor: number;
   warnings: string[];
   errors: SyncError[];
+  /** paperclip#162: start of the last clean agent:manager marking pass. */
+  managerMarkCursor?: string | null;
   /** #595: last Deploy batch wake per agent (fingerprint of the card set woken). */
   deployBatches?: Record<string, { fingerprint: string; leadIssueId?: string; issueIds: string[]; wokenAt: string }>;
   /**
