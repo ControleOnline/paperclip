@@ -1,5 +1,6 @@
 import { OPEN_ISSUE_KEY, normalizeName, type GitHubConnectorConfig } from "./config.js";
 import type { GitHubRawComment, GitHubRawIssue, GitHubRawUser, ProjectItemState } from "./github-client.js";
+import { portugueseFlowLabels, toEnglishLabels } from "./english-labels.js";
 import { PROVIDER_KEY, type ExternalActor, type ExternalComment, type ExternalTask, type StateCategory } from "./types.js";
 
 const PRIORITY_LABELS: Record<string, number> = {
@@ -74,7 +75,11 @@ export function normalizeIssue(raw: GitHubRawIssue, repository: string, config: 
   const issueState = raw.state === "closed" ? "closed" : "open";
   const column = project?.column ?? null;
   const state = resolveStateCategory(config, { issueState, column });
-  const labels = labelNames(raw.labels);
+  // paperclip#454: the single read point of issue labels. A Portuguese flow
+  // label is read as its English name; the engine writes the fix back.
+  const read = labelNames(raw.labels);
+  const portuguese = portugueseFlowLabels(read);
+  const labels = toEnglishLabels(read);
   const body = typeof raw.body === "string" ? raw.body.trim() : "";
   return {
     providerKey: PROVIDER_KEY,
@@ -105,6 +110,7 @@ export function normalizeIssue(raw: GitHubRawIssue, repository: string, config: 
       milestone: raw.milestone?.title ?? null,
       stateMapped: state.mapped,
       parentKey: parentKeyOf(raw.parent_issue_url),
+      ...(portuguese.length > 0 ? { portugueseLabels: portuguese } : {}),
     },
   };
 }

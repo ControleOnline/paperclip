@@ -256,7 +256,7 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     const admitted = (state: BoardState, config = c) => decideBoard(state, config).transitions.filter((t) => t.name === "admit").map((t) => t.number);
     const plain = item(1);
     const gov = item(2, { repository: GOV_REPO, title: "[governanca] regra" });
-    const critical = item(3, { labels: ["servidor-fora"] });
+    const critical = item(3, { labels: ["server-down"] });
     const cto = item(4, { labels: ["agent:cto"] });
     expect(admitted(board([plain, gov, critical, cto]))).toEqual([3]);
     expect(admitted(board([plain, gov, cto]))).toEqual([2]);

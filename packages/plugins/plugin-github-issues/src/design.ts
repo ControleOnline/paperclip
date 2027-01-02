@@ -12,16 +12,21 @@ import type { ExternalTask } from "./types.js";
  * "sem tela", and Design/UX is the last admission stage, so those tasks waited
  * behind every other stage. When the plugin admits a task it now classifies it
  * deterministically. A task without UI gets the decision label
- * agent:design-ux:design-nao-aplicavel. The label satisfies the design gate, and it
+ * agent:design-ux:not-applicable. The label satisfies the design gate, and it
  * neither routes nor moves a column.
  *
  * Fail-safe: anything ambiguous needs UI. A UI signal always beats a no-UI
  * signal. A design label already on the issue means Design/UX is involved, so
  * the classifier stays out.
  */
-export const DESIGN_NOT_APPLICABLE_LABEL = "agent:design-ux:design-nao-aplicavel";
-/** Pre-rename label (#270): still satisfies the gate during migration, never re-applied. */
-export const LEGACY_DESIGN_NOT_APPLICABLE_LABEL = "agent:design-ux:not-applicable";
+export const DESIGN_NOT_APPLICABLE_LABEL = "agent:design-ux:not-applicable";
+/**
+ * paperclip#454 (reverses #270): flow labels are English only. The Portuguese
+ * name is a deviation: it still satisfies the gate while the issues are
+ * migrated (normalize.ts reads it as the English label and the engine writes
+ * the fix back), and it is never applied again.
+ */
+export const LEGACY_DESIGN_NOT_APPLICABLE_LABEL = "agent:design-ux:design-nao-aplicavel";
 
 export interface DesignPolicy {
   /** Off: no classification, no label; only a label someone added counts. */

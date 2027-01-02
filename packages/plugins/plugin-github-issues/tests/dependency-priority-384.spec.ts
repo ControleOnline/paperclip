@@ -28,7 +28,7 @@ const titles = async (env: Awaited<ReturnType<typeof createEnv>>) => (await env.
 
 describe("dependency priority (paperclip#384)", () => {
   it("admits the blocker of a waiting p0 before the cards without priority, and links it natively", async () => {
-    const env = await createEnv({ ...BOARD, admission: { maxOpenPerAgent: 1, priority: ["p0", "critico"] } });
+    const env = await createEnv({ ...BOARD, admission: { maxOpenPerAgent: 1, priority: ["p0", "critical"] } });
     await ready(env, 1, "Feature A");
     await ready(env, 2, "Feature B");
     await ready(env, 3, "Users API: organization selection");

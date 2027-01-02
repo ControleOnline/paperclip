@@ -70,6 +70,8 @@ export interface GitHubEnvelope {
   stateMapped: boolean;
   /** paperclip#385: "owner/repo#n" of the sub-issue parent, when there is one. */
   parentKey?: string | null;
+  /** paperclip#454: Portuguese flow labels found on the issue (read as English, corrected on GitHub). */
+  portugueseLabels?: string[];
 }
 
 export interface ExternalTask {

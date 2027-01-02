@@ -192,7 +192,7 @@ export interface GitHubConnectorConfig {
   governance: GovernanceSource | null;
   /**
    * Design/UX gate for tasks without UI (#268): the classifier that adds
-   * agent:design-ux:design-nao-aplicavel on admission. Optional: absent = defaults.
+   * agent:design-ux:not-applicable on admission. Optional: absent = defaults.
    */
   design?: DesignPolicy;
   /** DBA stage for database changes (paperclip#416). Optional: absent = defaults. */

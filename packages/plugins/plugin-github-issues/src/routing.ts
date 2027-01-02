@@ -280,7 +280,7 @@ export function resolveRoute(
   }
 
   // Delivery gates (#272): when every applicable gate is accepted
-  // (design prototype-accepted or design-nao-aplicavel, developer:done,
+  // (design prototype-accepted or not-applicable, developer:done,
   // qa:accepted, security:accepted) the next owner is DevOps, who builds
   // the frozen RC, promotes staging and only then moves the task to the
   // human In Review column. The plugin synthesises this hand-off from the
@@ -384,7 +384,7 @@ export function resolveRoute(
     const routeDesignUx = () => designUx && usable(designUx.id, "design-first design-ux") ? decide(designUx.id, "agent_label") : null;
     const prototypeRejected = has("agent:design-ux:prototype-rejected")
       || has("agent:design:prototype-rejected") || has("agent:ux:prototype-rejected");
-    // #268: agent:design-ux:design-nao-aplicavel (a task without UI, labelled by
+    // #268: agent:design-ux:not-applicable (a task without UI, labelled by
     // the plugin on admission) satisfies the gate like an accepted prototype.
     const notApplicable = has(designPolicyOf(config).label);
     const prototypeOk = !prototypeRejected && (notApplicable || has("agent:design-ux:prototype-accepted")
