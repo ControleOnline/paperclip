@@ -1,0 +1,31 @@
+{
+  "rc": "rc/306",
+  "repo": "ControleOnline/paperclip",
+  "base": "6b9d84f3850428692295a3b3472a04b7f2d18ca3",
+  "baseReason": "installed rc/436 tip-as-RC (install.json sha, 2027-01-02T14:45Z)",
+  "tasks": [
+    {
+      "issue": "ControleOnline/paperclip#306",
+      "pr": "ControleOnline/paperclip#446",
+      "head": "5e25606d96",
+      "merge": "1f3f8fe79a",
+      "gates": [
+        "agent:developer:done",
+        "agent:qa:accepted",
+        "agent:security:accepted",
+        "agent:design-ux:accepted"
+      ]
+    }
+  ],
+  "excluded": [
+    {
+      "issue": "ControleOnline/paperclip#435",
+      "merge": "e213a833e0",
+      "reason": "agent:security pending (no agent:security:accepted)"
+    }
+  ],
+  "stackedOn": {
+    "rc": "rc/436",
+    "sha": "6b9d84f3850428692295a3b3472a04b7f2d18ca3"
+  }
+}
