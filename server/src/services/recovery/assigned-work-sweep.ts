@@ -75,6 +75,16 @@ export const ASSIGNED_WORK_REPAIRS_PER_MINUTE = 10;
 export const ASSIGNED_WORK_REPORT_LIMIT = 2_000;
 export const UNCHANGED_REFUSAL_MAX_WAIT_MS = 6 * 60 * 60_000;
 const UNCHANGED_REFUSAL_CHAIN = 9;
+/**
+ * A quiet task (#275) still owes a way forward: its run ended leaving it open
+ * with no run, no wake and no monitor, often after "waiting" on CI or a deploy
+ * that never wakes it (agents-brain-community#726). It is woken once this long
+ * after that run finished, then at doubling intervals up to
+ * UNCHANGED_REFUSAL_MAX_WAIT_MS, counted over ORPHANED_NO_MONITOR_LOOKBACK_MS.
+ */
+export const ORPHANED_NO_MONITOR_WAIT_MS = 60 * 60_000;
+export const ORPHANED_NO_MONITOR_LOOKBACK_MS = 24 * 60 * 60_000;
+export const ORPHANED_NO_MONITOR_WAKE = "orphaned_no_monitor";
 
 const OPEN_STATUSES = ["todo", "in_progress", "blocked"] as const;
 const PENDING_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"];
@@ -116,7 +126,8 @@ export type AssignedWorkCheck = {
   outcome: "ok" | "settling" | "repaired" | "settled_lost_run" | "deferred_rate_limit" | "deferred_cap" | "deferred_reattach_phase" | "stale_reported" | "left_to_hold_owner" | "left_to_native_recovery" | "changed" | "enqueue_refused"
     | "waiting_on_recovery" | "started_saved_work_recovery" | "saved_work_recovery_busy"
     | "replaced_stalled_run" | "left_person_work" | "left_stalled_replacement" | "waiting_unchanged"
-    /** The latest run finished successfully and nothing changed for the task since it started (#275). */
+    /** The latest run finished successfully and nothing changed for the task since it started (#275).
+     * retryAt is when the orphan wait ends and the task is woken anyway (agents-brain-community#726). */
     | "waiting_no_change";
   retryAt: Date | null;
 };
@@ -715,9 +726,17 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       }
     }
     // The latest run finished fine and nobody but that agent touched the task
-    // since it started: another wake would only run empty (#275). The task
-    // waits for a change, which wakes it through the ordinary paths.
-    if (verdict.reason === "no_pending_path" && facts.unchangedSinceLatestRun) return { verdict, outcome: "waiting_no_change", retryAt: null };
+    // since it started: an immediate wake would only run empty (#275). The task
+    // waits for a change, which wakes it through the ordinary paths, but only
+    // for a bounded, doubling time: a run that ended without a monitor while
+    // "waiting" on CI would otherwise hold its task (and its board slot)
+    // forever (agents-brain-community#726).
+    let orphaned = false;
+    if (verdict.reason === "no_pending_path" && facts.unchangedSinceLatestRun) {
+      const dueAt = await orphanedNoMonitorDueAt(issue, facts, at);
+      if (!dueAt || dueAt.getTime() > at.getTime()) return { verdict, outcome: "waiting_no_change", retryAt: dueAt };
+      orphaned = true;
+    }
     const key = stateKey(facts, verdict);
     const refusals = await refusalsInState(issue, key, at);
     if (refusals.count && refusals.lastAt !== null) {
@@ -737,6 +756,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     if (claimed.kind !== "claimed") return { verdict, outcome: claimed.kind === "capped" ? "deferred_cap" : claimed.kind === "changed" ? "changed" : "deferred_rate_limit",
       retryAt: claimed.kind === "changed" ? null : claimed.retryAt };
     repairTimes.push(at.getTime());
+    const orphanMark: Record<string, string> = orphaned ? { wake: ORPHANED_NO_MONITOR_WAKE } : {};
     if (claimed.reason === "queued_run_stalled") return replaceStalledRun(issue, claimed, claimed.verdict.runId!, refusal);
     // A block that interrupted a review goes back to review; the review's own
     // recovery wakes its participant. No agent work starts from here.
@@ -746,7 +766,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     }
     const fresh = await continueFromSavedWork(issue, facts, at, claimed);
     if (fresh?.kind === "continued") {
-      await settleContinuationActivity(claimed, claimed.reason, "queued", { continuedFromSavedWork: "true" });
+      await settleContinuationActivity(claimed, claimed.reason, "queued", { continuedFromSavedWork: "true", ...orphanMark });
       return { verdict: claimed.verdict, outcome: "repaired", retryAt: claimed.nextCheckAt };
     }
     if (fresh?.kind === "backoff" || fresh?.kind === "exact_recovery_pending") {
@@ -771,6 +791,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       requestedByActorType: "system", requestedByActorId: null,
       contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",
         source: ASSIGNED_WORK_CONTINUATION_SOURCE, assignedWorkViolation: claimed.reason,
+        ...(orphaned ? { orphanedNoMonitor: true } : {}),
         ...(facts.latestRun ? { previousRunId: facts.latestRun.id } : {}) },
     }).catch(error => {
       logger.warn({ err: error, companyId: issue.companyId, issueId: issue.id }, "assigned-work continuation was not admitted");
@@ -782,9 +803,29 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     if (!run) await release();
     if (!run && !continued && claimed.restoredTo) await revertRestoredBlock(issue, claimed);
     await settleContinuationActivity(claimed, claimed.reason, run || continued ? "queued" : "not_started", continued
-      ? { continuedFromSavedWork: "true" }
-      : { ...(fresh?.kind === "person_owned" ? { waitingFor: fresh.reason } : {}), ...(run ? {} : refusal) });
+      ? { continuedFromSavedWork: "true", ...orphanMark }
+      : { ...(fresh?.kind === "person_owned" ? { waitingFor: fresh.reason } : {}), ...(run ? orphanMark : refusal) });
     return { verdict: claimed.verdict, outcome: run || continued ? "repaired" : "enqueue_refused", retryAt: claimed.nextCheckAt };
+  }
+
+  /**
+   * When a quiet task (#275) is woken anyway because it has no way forward
+   * (agents-brain-community#726): ORPHANED_NO_MONITOR_WAIT_MS after its latest
+   * run finished, doubled for each such wake already queued in the lookback,
+   * capped at UNCHANGED_REFUSAL_MAX_WAIT_MS. Null when there is no finish time.
+   */
+  async function orphanedNoMonitorDueAt(issue: IssueRow, facts: AssignedWorkFacts, at: Date): Promise<Date | null> {
+    const finishedAt = facts.latestRun?.finishedAt;
+    if (!finishedAt) return null;
+    const [row] = await db.select({ count: sql<number>`count(*)::int` }).from(activityLog).where(and(
+      eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
+      eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION),
+      gte(activityLog.createdAt, new Date(at.getTime() - ORPHANED_NO_MONITOR_LOOKBACK_MS)),
+      sql`${activityLog.details}->>'wake' = ${ORPHANED_NO_MONITOR_WAKE}`,
+      sql`${activityLog.details}->>'outcome' = 'queued'`));
+    const previous = Number(row?.count ?? 0);
+    const wait = Math.min(UNCHANGED_REFUSAL_MAX_WAIT_MS, ORPHANED_NO_MONITOR_WAIT_MS * 2 ** Math.min(previous, 16));
+    return new Date(new Date(finishedAt).getTime() + wait);
   }
 
   function stateKey(facts: AssignedWorkFacts, verdict: Extract<AssignedWorkVerdict, { kind: "violation" }>) {
