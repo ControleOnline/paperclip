@@ -41,7 +41,7 @@ export const BOARD_RULES = {
   "R05-working-stays-until-in-review": "Uma vez Working, fica Working até In Review; nunca volta a Ready entre gates.",
   "R06-pipeline-rejection-returns-to-developer": "Pipeline Design/UX -> Developer -> DBA (só com mudança de banco) -> QA -> Security -> DevOps; rejeição volta ao Developer limpando gates seguintes.",
   "R07-gates-complete-wake-devops-handoff-in-review": "Gates completos acordam o DevOps na mesma rodada; hand-off do DevOps move para In Review. DevOps não trabalha Ready/Working; monitor só depois do Deploy.",
-  "R08-ceiling-counts-whole-working-column": "Teto de tasks simultâneas configurável: admissão nunca passa do teto contando a coluna Working inteira; Deploy, SysAdmin e card de pessoa sem agente (R15) fora do teto; estacionado em monitor futuro não ocupa teto nem fila; abaixo do teto com Ready elegível, repõe.",
+  "R08-ceiling-counts-whole-working-column": "Teto de execuções simultâneas do Paperclip configurável (padrão 5), de papéis diferentes (paperclip#451): conta papéis com execução viva (Working ou reservada em Ready), nunca cards; um papel só recebe outra execução quando a dele termina; Deploy, SysAdmin e card sem execução de agente fora do teto; estacionado em monitor futuro não ocupa teto nem fila; abaixo do teto com Ready elegível de papel livre, repõe.",
   "R09-priority-governance-blocks-backlog-groups": "Prioridade SysAdmin > CTO > DevOps; governança Ready antes de tudo exceto servidor fora/crítico; blocos por módulo; Backlog promovido por grupo só quando Ready limpar.",
   "R10-human-columns-untouchable-in-review-frozen": "Backlog, Blocked e coluna humana intocáveis pelos automáticos; In Review nunca é reroteado para agente operacional nem volta a Ready.",
   "R11-publication-rule-from-config": "Publicação: regra temporária (In Review de hora em hora sem aprovação humana até Ready + Backlog promovido zerarem), depois aprovação humana + Deploy domingo 09:00; a regra vigente vem da configuração, com expiração explícita.",
@@ -550,10 +550,36 @@ function occupiesSlot(v: ItemView, config: BoardConfig): boolean {
   return false;
 }
 
-/** R08 occupancy of a whole state, exported for the invariants and the shadow log. */
-export function occupancy(state: BoardState, config: BoardConfig): number {
+/**
+ * paperclip#451 (Luiz, 02/01 15:06): the ceiling counts Paperclip executions
+ * of different roles, not cards. The role whose execution holds a slot, or
+ * null: a card without an agent execution (a person's card, a manual move, a
+ * task nobody is assigned) is not a Paperclip execution and holds nothing.
+ */
+function slotRole(v: ItemView, config: BoardConfig): string | null {
+  if (!occupiesSlot(v, config)) return null;
+  const role = v.item.task?.assigneeRole;
+  return role ? roleKey(role) : null;
+}
+
+function rolesOf(views: ItemView[], config: BoardConfig): Set<string> {
+  const roles = new Set<string>();
+  for (const v of views) {
+    const role = slotRole(v, config);
+    if (role) roles.add(role);
+  }
+  return roles;
+}
+
+/** R08 (paperclip#451): roles holding an execution slot in a whole state. */
+export function occupiedRoles(state: BoardState, config: BoardConfig): Set<string> {
   const nowMs = Date.parse(state.now);
-  return state.items.reduce((n, item) => n + (occupiesSlot(view(item, config, nowMs), config) ? 1 : 0), 0);
+  return rolesOf(state.items.map((item) => view(item, config, nowMs)), config);
+}
+
+/** R08 occupancy of a whole state (distinct roles executing), for the invariants and the shadow log. */
+export function occupancy(state: BoardState, config: BoardConfig): number {
+  return occupiedRoles(state, config).size;
 }
 
 /** A Ready card the admission may give to a worker now (R08/R09/R13). */
@@ -951,13 +977,12 @@ export function decideBoard(state: BoardState, config: BoardConfig): BoardDecisi
   // R08: occupancy once this round's own transitions land: a card handed off
   // to In Review frees its slot for a Ready card in the same round, a Ready
   // reassignment keeps its reserved slot and Working stays counted.
-  const occupiedBefore = views.reduce((n, v) => n + (occupiesSlot(v, config) ? 1 : 0), 0);
-  let occupied = 0;
-  for (let i = 0; i < views.length; i += 1) {
+  // paperclip#451: a slot is a role executing, so the ceiling counts roles.
+  const occupiedBefore = rolesOf(views, config).size;
+  const busyRoles = rolesOf(views.map((v, i) => {
     const t = transitions[i];
-    const projected = t && t.name !== "none" ? view(applyTransition(views[i]!.item, t, state.now, {}).item, config, nowMs) : views[i]!;
-    if (occupiesSlot(projected, config)) occupied += 1;
-  }
+    return t && t.name !== "none" ? view(applyTransition(v.item, t, state.now, {}).item, config, nowMs) : v;
+  }), config);
   const workingBlocks = new Set(views.filter((v) => v.open && v.column === BOARD_COLUMNS.working).map((v) => blockOf(v.item)));
 
   // R08/R09: admission of eligible Ready cards, best rank first, up to the ceiling.
@@ -970,13 +995,17 @@ export function decideBoard(state: BoardState, config: BoardConfig): BoardDecisi
   for (const { v, index } of candidates) {
     const role = v.owner.role!;
     const outside = config.outsideCeilingRoles.includes(role);
-    if (!outside && occupied >= config.maxWorking) {
-      transitions[index] = none(v, `ceiling ${config.maxWorking} reached (occupancy ${occupied})`, "R08-ceiling-counts-whole-working-column");
+    if (!outside && busyRoles.has(roleKey(role))) {
+      transitions[index] = none(v, `${role} already has an execution: one per role`, "R08-ceiling-counts-whole-working-column");
+      continue;
+    }
+    if (!outside && busyRoles.size >= config.maxWorking) {
+      transitions[index] = none(v, `ceiling ${config.maxWorking} reached (roles executing: ${[...busyRoles].join(", ")})`, "R08-ceiling-counts-whole-working-column");
       continue;
     }
     // R03: assigned waiting stays Ready; the hand-on moves it when the run starts.
     transitions[index] = assignTransition(v, "admit", role, "R08-ceiling-counts-whole-working-column", quota, ["R03-plugin-assigns-working-is-not-a-queue", "R09-priority-governance-blocks-backlog-groups"]);
-    if (!outside) occupied += 1;
+    if (!outside) busyRoles.add(roleKey(role));
     admitted += 1;
   }
   for (let i = 0; i < transitions.length; i += 1) {
@@ -1268,7 +1297,8 @@ export function checkInvariants(before: BoardState, after: BoardState, config: B
 
   // Whole-board checks on the after state.
   const views = after.items.map((item) => view(item, config, nowMs));
-  const occAfter = views.reduce((n, v) => n + (occupiesSlot(v, config) ? 1 : 0), 0);
+  const rolesAfter = rolesOf(views, config);
+  const occAfter = rolesAfter.size;
   // "Admission never passes the ceiling": a card newly given a slot from Ready
   // (or from outside the board) while the ceiling is exceeded. A card already
   // in Working changing hands, or a monitor that expired, is not an admission.
@@ -1281,12 +1311,20 @@ export function checkInvariants(before: BoardState, after: BoardState, config: B
     if (occupiesSlot(wasView, config) || wasView.column === BOARD_COLUMNS.working) return false;
     return !(was.task && LIVE.has(was.task.status));
   });
+  // paperclip#451: an admission never gives a role a second execution.
+  for (const v of admittedNow) {
+    const role = slotRole(v, config);
+    if (role && views.some((o) => o.key !== v.key && slotRole(o, config) === role)) {
+      violations.push({ ruleId: "R08-ceiling-counts-whole-working-column", key: v.key, message: `${role} admitted while it already has an execution` });
+    }
+  }
   if (occAfter > config.maxWorking && admittedNow.length > 0) {
     violations.push({ ruleId: "R08-ceiling-counts-whole-working-column", key: admittedNow[0]!.key, message: `occupancy ${occAfter} above ceiling ${config.maxWorking} after admitting ${admittedNow.length} card(s)` });
   }
   const quota = new Set((after.quotaExhaustedRoles ?? []).map(roleKey));
   // A card promoted from Backlog in this same pass is admitted on the next one.
   const eligible = views.filter((v) => eligibleForAdmission(v, quota) && !config.outsideCeilingRoles.includes(v.owner.role ?? "")
+    && !rolesAfter.has(roleKey(v.owner.role ?? ""))
     && normalizeName(prior.get(v.key)?.column ?? "") !== BOARD_COLUMNS.backlog);
   if (occAfter < config.maxWorking && eligible.length > 0) {
     violations.push({ ruleId: "R08-ceiling-counts-whole-working-column", key: null, message: `occupancy ${occAfter} below ceiling ${config.maxWorking} with ${eligible.length} eligible Ready card(s)` });

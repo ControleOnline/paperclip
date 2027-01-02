@@ -212,3 +212,13 @@ export function agentsStep(state: BoardState, r: () => number, minutes = 15): Bo
   });
   return { ...state, now: new Date(nowMs).toISOString(), items };
 }
+
+/**
+ * paperclip#451: the ceiling counts roles executing (one execution per role),
+ * so a test that fills the ceiling needs Ready cards of different roles.
+ */
+export const ROLES = ["cto", "security", "design-ux", "developer", "qa"] as const;
+
+export function roleItem(number: number, role: string, partial: Partial<BoardItem> = {}): BoardItem {
+  return item(number, { labels: [`agent:${role}`, NA], ...partial });
+}
