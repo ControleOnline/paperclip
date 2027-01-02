@@ -28,6 +28,7 @@ import { useToast } from "@/context/ToastContext";
 import { Link, Navigate, useSearchParams } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { cloudStackInviteUrl } from "@/lib/cloudLinks";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { usePluginSlots } from "@/plugins/slots";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { PageTabBar } from "@/components/PageTabBar";
@@ -563,7 +564,7 @@ export function CompanyAccess() {
               variant="outline"
               onClick={() => {
                 if (!passwordReset) return;
-                void navigator.clipboard?.writeText(passwordReset.result.resetUrl).then(
+                void copyTextToClipboard(passwordReset.result.resetUrl).then(
                   () => pushToast({ title: "Link copied", tone: "success" }),
                   () => pushToast({ title: "Copy failed; select the link and copy it", tone: "warn" }),
                 );
