@@ -1,14 +1,14 @@
 {
-  "rc": "rc/723-429",
+  "rc": "rc/732-287",
   "repo": "ControleOnline/paperclip",
-  "base": "4011b7ebcdac03cb92bab3d6d75bcc6c0f7165a0",
-  "baseReason": "installed production payload (install.json sha)",
+  "base": "4d0f04df1a554bc6d64c2f4fb995067d1633a291",
+  "baseReason": "installed production payload (install.json sha, rc/723-429)",
   "tasks": [
     {
-      "issue": "ControleOnline/agents-brain-community#723",
-      "pr": "ControleOnline/paperclip#426",
-      "head": "423707e264fd57e8bf07851a246383221dabcc4d",
-      "merge": "c1d9e8faf9286f367ec719236efc172710caf970",
+      "issue": "ControleOnline/agents-brain-community#732",
+      "pr": "ControleOnline/paperclip#432",
+      "head": "7cf722f0c0783fa3fb193f152964a9e993c55c3a",
+      "merge": "02456357ef9fd772c56c87c0337914680cadd265",
       "gates": [
         "agent:developer:done",
         "agent:qa:accepted",
@@ -17,10 +17,10 @@
       ]
     },
     {
-      "issue": "ControleOnline/paperclip#429",
-      "pr": "ControleOnline/paperclip#431",
-      "head": "53d90cdb84",
-      "merge": "d711366e60",
+      "issue": "ControleOnline/paperclip#287",
+      "pr": "ControleOnline/paperclip#433",
+      "head": "b948ebd3e8908c00f7d15869e0ceb99c287ad81c",
+      "merge": "8e34c32c7171502527c951553f155de5d3d3822c",
       "gates": [
         "agent:developer:done",
         "agent:qa:accepted",
@@ -34,10 +34,15 @@
       "pr": "ControleOnline/paperclip#424",
       "issue": "ControleOnline/paperclip#423",
       "reason": "not gated (agent:qa pending)"
+    },
+    {
+      "pr": "ControleOnline/paperclip#428",
+      "issue": "ControleOnline/paperclip#427",
+      "reason": "not gated (agent:qa pending)"
     }
   ],
   "stackedOn": {
-    "rc": "rc/723",
-    "sha": "64ebdedd125f6a5120307573654469f227bab1a2"
+    "rc": "rc/723-429",
+    "sha": "4d0f04df1a554bc6d64c2f4fb995067d1633a291"
   }
 }
