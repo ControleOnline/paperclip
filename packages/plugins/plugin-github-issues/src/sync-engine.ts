@@ -31,7 +31,7 @@ import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
 import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, shadowReport } from "./board-shadow.js";
 import { addEdge, inheritedRanks, parseDependencyRefs, refKey, type BlockingEdges, type IssueRef } from "./dependency-priority.js";
-import { BOARD_COLUMNS, decideBoard, gateReviewOfPerson, gatesComplete, inReviewWithoutGates, isDocumentationRole, machineColumnFor, occupiedRoles, parkedOnMonitor, roleKey, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
+import { BOARD_COLUMNS, decideBoard, gateReviewOfPerson, gatesComplete, inReviewWithoutGates, isDocumentationRole, laneExecuting, laneHeldRole, machineColumnFor, occupancy, outsideCeiling, parkedOnMonitor, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -200,7 +200,7 @@ export class SyncEngine {
    */
   /** paperclip#348: column moves the plugin issued in the current pass (shadow "after" state). */
   private readonly passMoves = new Map<string, string>();
-  private board: { state: BoardState; config: BoardConfig; roles: Map<string, string>; readAt: number; admitted: number; admittedRoles: Set<string> } | null = null;
+  private board: { state: BoardState; config: BoardConfig; roles: Map<string, string>; readAt: number; admitted: number; laneAdmitted?: boolean } | null = null;
   private workingSnapshotAt = 0;
   private projectCache = new Map<string, ProjectItemState>();
   private commentCache = new Map<string, ExternalComment[]>();
@@ -967,7 +967,7 @@ export class SyncEngine {
     try {
       const agents = await this.shadowAgents();
       const roles = agentRoles(agents);
-      this.board = { state, config: boardConfigFromConnector(this.deps.config, agents, roles), roles, readAt: this.deps.now().getTime(), admitted: 0, admittedRoles: new Set() };
+      this.board = { state, config: boardConfigFromConnector(this.deps.config, agents, roles), roles, readAt: this.deps.now().getTime(), admitted: 0 };
     } catch {
       this.board = null;
     }
@@ -1564,13 +1564,8 @@ export class SyncEngine {
       return "skipped";
     }
     const outcome = await this.importTask(task, designNa);
-    // paperclip#348/#451: an admission takes its role's slot until the next board read sees it.
-    if (this.board && (outcome === "created" || outcome === "linked_existing")) {
-      this.board.admitted += 1;
-      const route = resolveRoute(task, this.deps.config, await this.agentList());
-      const role = route.agentId ? this.board.roles.get(route.agentId) : undefined;
-      if (role) this.board.admittedRoles.add(roleKey(role));
-    }
+    // paperclip#348: an admission takes a slot until the next board read sees it.
+    if (this.board && (outcome === "created" || outcome === "linked_existing")) this.board.admitted += 1;
     return outcome;
   }
 
@@ -1857,17 +1852,14 @@ export class SyncEngine {
     // Working column, reserved Ready, monitors and SysAdmin out, R08) plus the
     // cards admitted since that read. Without a fresh read, the legacy count.
     const board = this.freshBoard();
-    // paperclip#451: with a fresh read the slots are roles executing (one
-    // execution per role, at most maxWorking roles), not cards.
-    if (board && maxWorking && route.agentId !== exclusive?.id) {
-      const role = board.roles.get(route.agentId);
-      if (role && !board.config.outsideCeilingRoles.includes(role) && this.roleSlotTaken(board, roleKey(role), null)) {
-        const stage = stages.length > 0 ? this.stageRank(route.agentId, agents) : Number.POSITIVE_INFINITY;
-        if (Number.isFinite(stage)) this.stageWaiting = Math.min(this.stageWaiting, stage);
-        return "working_limit";
-      }
-    }
-    if (!board && maxWorking && route.agentId !== exclusive?.id && (await this.workingOccupancy(agents, maxWorking)).total >= maxWorking) {
+    const occupied = async () => (board ? occupancy(board.state, board.config) + board.admitted : (await this.workingOccupancy(agents, maxWorking!)).total);
+    // paperclip#451: the priority lane (SysAdmin > Manager > CTO) is outside
+    // the ceiling and runs one execution at a time; its head is never held.
+    const boardRole = board ? board.roles.get(route.agentId) ?? null : null;
+    if (board && boardRole && outsideCeiling(boardRole, board.config)) {
+      if (laneHeldRole(boardRole, board.config) && (board.laneAdmitted || laneExecuting(board.state, board.config))) return "exclusive_agent_busy";
+      if (board.config.priorityLane.some((r) => r === boardRole)) board.laneAdmitted = true;
+    } else if (maxWorking && route.agentId !== exclusive?.id && (await occupied()) >= maxWorking) {
       const stage = stages.length > 0 ? this.stageRank(route.agentId, agents) : Number.POSITIVE_INFINITY;
       if (Number.isFinite(stage)) this.stageWaiting = Math.min(this.stageWaiting, stage);
       return "working_limit";
@@ -2829,19 +2821,6 @@ export class SyncEngine {
   }
 
   /**
-   * paperclip#451: whether `role` cannot take a new execution now: it already
-   * executes a card other than `exceptKey` (one per role), or the ceiling of
-   * roles executing is full. Roles admitted since the read count too.
-   */
-  private roleSlotTaken(board: NonNullable<SyncEngine["board"]>, role: string, exceptKey: string | null): boolean {
-    const items = exceptKey ? board.state.items.filter((item) => normalizeName(`${item.repository}#${item.number}`) !== exceptKey) : board.state.items;
-    const busy = new Set([...occupiedRoles({ ...board.state, items }, board.config), ...board.admittedRoles]);
-    if (busy.has(role)) return true;
-    const max = this.deps.config.admission.maxWorking;
-    return !!max && busy.size >= max;
-  }
-
-  /**
    * agents-brain-community#688 (R08): api-platform-integration#486 was handed
    * from Developer to QA while its card sat in Ready; the QA run started and
    * the hand-on took it to Working as the 6th card. A label hand-off on a
@@ -2859,18 +2838,21 @@ export class SyncEngine {
     const board = this.freshBoard();
     if (!board) return false;
     const role = board.roles.get(route.agentId) ?? null;
-    if (!role || role === "devops" || board.config.outsideCeilingRoles.includes(role)) return false;
     const key = normalizeName(`${link.repository}#${link.number}`);
-    // paperclip#451: held only while the target role already executes another
-    // card or maxWorking other roles execute; this card's own slot is left out.
+    // paperclip#451: a lane role (Manager, CTO) waits while the lane executes.
+    if (role && laneHeldRole(role, board.config) && laneExecuting(board.state, board.config, key)) {
+      this.defer("exclusive_agent_busy", link.externalKey ?? key);
+      this.deps.ctx.logger.info("github label hand-off held by the priority lane", { companyId: this.deps.companyId, externalKey: link.externalKey, toAgent: route.agentId, lane: board.config.priorityLane, ruleId: "R08-ceiling-counts-whole-working-column" });
+      return true;
+    }
+    if (!role || role === "devops" || outsideCeiling(role, board.config)) return false;
     const others = board.state.items.filter((item) => normalizeName(`${item.repository}#${item.number}`) !== key);
-    const occupiedByOthers = new Set([...occupiedRoles({ ...board.state, items: others }, board.config), ...board.admittedRoles]).size;
-    if (!this.roleSlotTaken(board, roleKey(role), key)) {
-      // The hand-off goes ahead: the role now holds a slot until the next read sees it.
-      if (this.board) {
-        this.board.admitted += 1;
-        this.board.admittedRoles.add(roleKey(role));
-      }
+    const occupiedByOthers = occupancy({ ...board.state, items: others }, board.config) + board.admitted;
+    if (occupiedByOthers < maxWorking) {
+      // The hand-off goes ahead: a card that held no slot now takes one until
+      // the next read sees it, so the other Ready hand-offs of this pass count it.
+      const own = occupancy(board.state, board.config) - occupancy({ ...board.state, items: others }, board.config);
+      if (own <= 0 && this.board) this.board.admitted += 1;
       return false;
     }
     this.defer("working_limit", link.externalKey ?? key);

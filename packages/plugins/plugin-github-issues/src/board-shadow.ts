@@ -46,6 +46,10 @@ export function boardConfigFromConnector(config: GitHubConnectorConfig, agents: 
   return boardConfig({
     maxWorking: config.admission.maxWorking ?? Number.POSITIVE_INFINITY,
     outsideCeilingRoles: [...new Set(["sysadmin", ...(exclusive ? [roles.get(exclusive.id) ?? "sysadmin"] : [])])],
+    // paperclip#451: configured lane (agent names resolve to their role); empty = default.
+    ...((config.admission.priorityLane ?? []).length > 0
+      ? { priorityLane: config.admission.priorityLane.map((name) => { const agent = findAgentByName(agents, name); return (agent && roles.get(agent.id)) ?? roleKey(name); }) }
+      : {}),
     governanceRepositories: config.backlogPromotion.firstRepositories,
     repositoryOwners: config.routingRules
       .filter((r) => r.enabled && r.kind === "repository")

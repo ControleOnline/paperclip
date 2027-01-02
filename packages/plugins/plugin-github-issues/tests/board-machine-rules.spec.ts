@@ -11,7 +11,7 @@ import {
   parsePublicationRule,
   type BoardState,
 } from "../src/board-machine.js";
-import { action, at, board, cfg, find, GATES, GOV_REPO, item, kinds, NA, roleItem, task, UI_REPO } from "./board-machine-fixtures.js";
+import { action, at, board, cfg, find, GATES, GOV_REPO, item, kinds, NA, task, UI_REPO } from "./board-machine-fixtures.js";
 
 // paperclip#348: one test per rule of the owner's list ("Regras do Luiz"),
 // named as the owner wrote it, so a regression names the broken rule.
@@ -26,8 +26,8 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
   it("R01: Paperclip andando = board do GitHub andando Ready → Working → In Review; métrica interna nunca é resultado", () => {
     const state = board([
       item(1, { task: task({ status: "done" }) }),
-      item(2, { labels: ["agent:cto"], task: task({ status: "done" }) }),
-      item(3, { column: working, labels: ["agent:qa", "agent:developer:done", NA], task: task({ status: "in_progress", assigneeRole: "qa", activeRun: true }) }),
+      item(2, { task: task({ status: "done" }) }),
+      item(3, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) }),
       item(4, { column: inReview, task: task({ status: "todo" }) }),
     ]);
     const decision = decideBoard(state, cfg());
@@ -166,15 +166,13 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
       item(2, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", assigneeRole: "qa", activeRun: true }) }),
       held(3), held(4), held(5),
       item(6, { labels: ["agent:developer", NA], task: task({ status: "todo" }) }),
-      roleItem(100, "cto"), roleItem(101, "security"), roleItem(102, "design-ux"), roleItem(103, "developer"), roleItem(104, "qa"),
+      ...Array.from({ length: 5 }, (_, i) => item(100 + i)),
     ]);
     const c = cfg({ maxWorking: 5 });
     const decision = decideBoard(state, c);
-    // paperclip#451: roles executing: developer (Working + reserved item 6) and
-    // qa; the three held CTO todos count nothing.
-    expect(decision.summary.occupancy).toBe(2);
-    expect(decision.summary.admitted).toBe(3);
-    expect([103, 104].map((n) => at(decision, n).name)).toEqual(["none", "none"]);
+    // 2 Working + 1 reserved Ready (item 6); the three held todos count nothing.
+    expect(decision.summary.occupancy).toBe(3);
+    expect(decision.summary.admitted).toBe(2);
     const after = applyDecision(state, decision);
     expect(occupancy(after, c)).toBe(5);
     expect(checkInvariants(state, after, c)).toEqual([]);
@@ -186,7 +184,7 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
       item(1, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) }),
       item(2, { column: working, labels: ["agent:qa", NA], task: task({ status: "in_progress", assigneeRole: "qa", activeRun: true }) }),
       orphan(3), orphan(4),
-      roleItem(100, "cto"), roleItem(101, "security"), roleItem(102, "design-ux"),
+      ...Array.from({ length: 5 }, (_, i) => item(100 + i)),
     ]);
     const c = cfg({ maxWorking: 5 });
     const decision = decideBoard(state, c);
@@ -203,7 +201,7 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     const state = board([
       item(1, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) }),
       human(2), human(3), human(4),
-      roleItem(100, "cto"), roleItem(101, "security"), roleItem(102, "design-ux"), roleItem(103, "qa"), roleItem(104, "developer"), roleItem(105, "cto"),
+      ...Array.from({ length: 6 }, (_, i) => item(100 + i)),
     ]);
     const c = cfg({ maxWorking: 5 });
     const decision = decideBoard(state, c);
@@ -236,15 +234,12 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
       item(4, { column: working, labels: ["agent:sysadmin"], task: task({ status: "in_progress", assigneeRole: "sysadmin", activeRun: true }) }),
       item(5, { column: deploy, labels: [...GATES], task: task({ status: "in_progress", assigneeRole: "devops", activeRun: true }) }),
       item(6, { column: deployHlg, labels: [...GATES], task: task({ status: "todo", assigneeRole: "devops" }) }),
-      roleItem(100, "cto"), roleItem(101, "security"), roleItem(102, "design-ux"), roleItem(103, "developer"), roleItem(104, "qa"),
-      ...Array.from({ length: 5 }, (_, i) => roleItem(105 + i, "cto")),
+      ...Array.from({ length: 10 }, (_, i) => item(100 + i)),
       item(200, { labels: ["agent:sysadmin"] }),
     ]);
     const c = cfg({ maxWorking: 5 });
     const decision = decideBoard(state, c);
     // Card 1 é de pessoa sem agente (R15): fora do teto, que conta execuções de agente.
-    // paperclip#451: o teto conta papéis executando; o QA (card 2) já ocupa o dele,
-    // então o card 104 (QA) espera e os 105+ (CTO, já admitido no 100) também.
     expect(decision.summary.occupancy).toBe(1);
     expect(decision.summary.admitted).toBe(5);
     expect(at(decision, 200).name).toBe("admit");
@@ -424,7 +419,7 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
       item(2, { column: deploy, labels: [...GATES], task: task({ status: "in_progress", assigneeRole: "developer", activeRun: true }) }),
       item(3, { column: deployHlg, labels: [...GATES] }),
       item(4, { state: "closed", column: inReview, labels: [...GATES, "agent:devops:production"] }),
-      roleItem(10, "cto"), roleItem(11, "security"), roleItem(12, "design-ux"), roleItem(13, "developer"), roleItem(14, "qa"),
+      ...Array.from({ length: 5 }, (_, i) => item(10 + i)),
     ]), cfg({ maxWorking: 5 }));
     const toDevops = at(decision, 1);
     expect(action(toDevops, "assign")?.role).toBe("devops");
@@ -546,18 +541,17 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
       item(3, { column: working, labels: ["agent:qa", "agent:developer:done", NA], task: task({ status: "in_review", assigneeRole: "qa", monitorAt: "2026-12-27T14:00:00.000Z" }) }),
       item(4, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) }),
       item(5, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) }),
-      roleItem(100, "cto"),
-      roleItem(101, "security"),
+      item(100),
+      item(101),
     ]);
     const c = cfg({ maxWorking: 5 });
     const decision = decideBoard(state, c);
-    // paperclip#451: roles executing (developer, qa), not cards.
-    expect(decision.summary.occupancy).toBe(2);
+    expect(decision.summary.occupancy).toBe(4);
     expect(at(decision, 1).name).toBe("parkedToReady");
     expect(action(at(decision, 1), "moveColumn")).toMatchObject({ from: working, to: ready, ruleId: "R17-parked-in-review-frees-working" });
     expect(at(decision, 2).name).toBe("none");
     expect(at(decision, 3).name).not.toBe("parkedToReady");
-    expect(decision.summary.admitted).toBe(2);
+    expect(decision.summary.admitted).toBe(1);
     const after = applyDecision(state, decision);
     expect(find(after, 1).column).toBe(ready);
     expect(checkInvariants(state, after, c).filter((v) => v.ruleId === "R05-working-stays-until-in-review")).toEqual([]);

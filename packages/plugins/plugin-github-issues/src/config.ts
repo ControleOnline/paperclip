@@ -50,6 +50,12 @@ export interface AdmissionConfig {
    * move (#280). Default false.
    */
   dispatchOnPoll: boolean;
+  /**
+   * paperclip#451: priority lane outside maxWorking, highest first (agent
+   * names or role keys). One execution at a time; the first is never held.
+   * Empty = the default SysAdmin > Manager > CTO.
+   */
+  priorityLane: string[];
 }
 
 export interface RoutingRuleConfig {
@@ -255,6 +261,7 @@ function parseAdmission(value: unknown): AdmissionConfig {
     stages: strings(raw.stages),
     stageGate: raw.stageGate === "priority" ? "priority" : "pipeline",
     dispatchOnPoll: raw.dispatchOnPoll === true,
+    priorityLane: strings(raw.priorityLane),
   };
 }
 
