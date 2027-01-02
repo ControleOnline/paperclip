@@ -783,7 +783,16 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
   // homologated card in Working: ui-ppc#207 sat there with rc/1.0.150-rc.1 and
   // every gate accepted while CON-1877 waited unassigned.
   const unheld = !task || !LIVE.has(task.status) || !task.assigneeRole;
-  const homologation = frozenRc && !task?.activeRun && (task?.status === "done" || (gatesComplete(item.labels, config.design) && unheld));
+  // paperclip#429: DevOps holding the task (building or homologating the RC,
+  // running or not) does not keep the card in Working either: api-platform-products#26
+  // sat there with rc/1.0.32-rc.1 and every gate until production sent it
+  // Working -> Done, skipping In Review. Only the column moves; DevOps keeps
+  // the task (handOff without stopExecution). A holder of another stage still blocks.
+  const devopsHeld = !!task && task.assigneeRole === "devops" && (LIVE.has(task.status) || task.activeRun);
+  const homologation = frozenRc && (
+    (!task?.activeRun && (task?.status === "done" || (gatesComplete(item.labels, config.design) && unheld)))
+    || (devopsHeld && gatesComplete(item.labels, config.design))
+  );
   if (homologation && (column === BOARD_COLUMNS.working || column === BOARD_COLUMNS.ready || column === BOARD_COLUMNS.done)) {
     return transition(v, "rcToInReview", [{ kind: "handOff", from: column, to: BOARD_COLUMNS.inReview, toRole: null, ruleId: "R07-gates-complete-wake-devops-handoff-in-review" }]);
   }
