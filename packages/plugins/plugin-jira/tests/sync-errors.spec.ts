@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { ADF_COMMENT_MAX_CHARS, adfPlainText, sanitizeCommentText, textToAdf } from "../src/adf.js";
+import { ADF_COMMENT_FORMAT, ADF_COMMENT_MAX_CHARS, adfPlainText, sanitizeCommentText, textToAdf } from "../src/adf.js";
 import { JiraClient, JiraError, basicEndpoint } from "../src/jira-client.js";
+import { LINK_ENTITY_TYPE } from "../src/link-store.js";
 import { SYNC_JOB_KEY } from "../src/manifest.js";
 import { doc, para } from "./fake-jira.js";
 import { COMPANY, createEnv } from "./env.js";
@@ -71,6 +72,25 @@ describe("rejected write-back comments (#82)", () => {
     const health = await env.harness.getData<{ health: { lastError: unknown } }>("health", { companyId: COMPANY });
     expect(health.health.lastError).toBeNull();
     expect(env.harness.logs.filter((l) => l.level === "error")).toEqual([]);
+  });
+
+  it("records a rejected comment with the ADF format it was sent in, so a format fix can post it again (#112)", async () => {
+    const env = await createEnv({ syncMode: "bidirectional" });
+    env.fake.addIssue({ id: "10001", key: "TMS-1", summary: "Task", description: doc(para("scope")) });
+    await env.sync();
+    const issue = (await env.issues())[0]!;
+    await env.harness.ctx.issues.createComment(issue.id, "Feito.", COMPANY, { authorAgentId: "agent-dev" });
+    env.fake.commentRejection = { errorMessages: ["INVALID_INPUT"] };
+    await env.updateIssue(issue.id, { status: "in_review" });
+    expect(env.fake.postedComments("10001")).toHaveLength(0);
+
+    const rows = await env.harness.ctx.entities.list({ entityType: LINK_ENTITY_TYPE, scopeKind: "company", scopeId: COMPANY, limit: 10, offset: 0 });
+    const keys = rows.flatMap((r) => ((r.data as { outboundKeys?: string[] }).outboundKeys ?? []));
+    const rejected = keys.filter((k) => k.includes("#rejected@"));
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]!.endsWith(`#rejected@${ADF_COMMENT_FORMAT}`)).toBe(true);
+    // The plain key (meaning "posted") is not recorded for a rejected comment.
+    expect(keys).not.toContain(rejected[0]!.replace(/#rejected@\d+$/, ""));
   });
 
   it("does not fail the job for an issue that failed when the sync ran", async () => {
