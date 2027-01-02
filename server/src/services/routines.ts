@@ -76,6 +76,7 @@ import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { issueService } from "./issues.js";
+import { buildIssueMonitorClearedPatch, normalizeIssueExecutionPolicy } from "./issue-execution-policy.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { secretService } from "./secrets.js";
@@ -1708,11 +1709,7 @@ export function routineService(
       input.allowLegacyDefault,
     );
     const candidates = await db
-      .select({
-        id: issues.id,
-        executionRunId: issues.executionRunId,
-        checkoutRunId: issues.checkoutRunId,
-      })
+      .select()
       .from(issues)
       .where(
         and(
@@ -1739,7 +1736,14 @@ export function routineService(
     for (const candidate of candidates) {
       try {
         // The lock guard rejects the change if a run picked the copy up after the read.
+        // A plain status change keeps the monitor columns, so clear them here too.
+        const monitorCleared = buildIssueMonitorClearedPatch({
+          issue: candidate,
+          policy: normalizeIssueExecutionPolicy(candidate.executionPolicy),
+          clearReason: "cancelled",
+        });
         await issueSvc.update(candidate.id, {
+          ...monitorCleared,
           status: "cancelled",
           expectedExecutionLock: {
             executionRunId: candidate.executionRunId,
