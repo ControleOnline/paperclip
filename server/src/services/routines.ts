@@ -96,6 +96,7 @@ import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
 
 const OPEN_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review", "blocked"];
+const SUPERSEDABLE_EXECUTION_STATUSES = ["todo", "in_progress"];
 const LIVE_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
 const TERMINAL_ISSUE_STATUSES = new Set(["done", "cancelled"]);
 const MAX_CATCH_UP_RUNS = 25;
@@ -1683,6 +1684,86 @@ export function routineService(
       .then((rows) => rows[0]?.issues ?? null);
   }
 
+  /**
+   * Cancels older open executions of the same routine that no live run owns.
+   *
+   * `coalesce_if_active` / `skip_if_active` only look for an execution with a
+   * live run, so an execution left `todo`/`in_progress` between runs (for
+   * example one that parked itself on a monitor) does not stop the next tick
+   * from creating a new one. The old copy then keeps waking on its own monitor
+   * and repeats the whole routine next to the new one. Once the new execution
+   * exists, the idle older ones are superseded: cancelled, which also clears
+   * their monitor. `blocked`/`in_review` copies wait on someone and are kept.
+   */
+  async function supersedeIdleExecutionIssues(input: {
+    routine: typeof routines.$inferSelect;
+    keepIssueId: string;
+    originKind: string;
+    originId: string;
+    dispatchFingerprint: string;
+    allowLegacyDefault: boolean;
+  }) {
+    const fingerprintCondition = routineExecutionFingerprintCondition(
+      input.dispatchFingerprint,
+      input.allowLegacyDefault,
+    );
+    const candidates = await db
+      .select({
+        id: issues.id,
+        executionRunId: issues.executionRunId,
+        checkoutRunId: issues.checkoutRunId,
+      })
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, input.routine.companyId),
+          eq(issues.originKind, input.originKind),
+          eq(issues.originId, input.originId),
+          inArray(issues.status, SUPERSEDABLE_EXECUTION_STATUSES),
+          visibleIssueCondition(),
+          sql`${issues.id} <> ${input.keepIssueId}`,
+          ...(fingerprintCondition ? [fingerprintCondition] : []),
+          sql`not exists (
+            select 1 from ${heartbeatRuns}
+            where ${heartbeatRuns.companyId} = ${issues.companyId}
+              and ${inArray(heartbeatRuns.status, LIVE_HEARTBEAT_RUN_STATUSES)}
+              and (
+                ${heartbeatRuns.id} = ${issues.executionRunId}
+                or ${heartbeatRuns.contextSnapshot} ->> 'issueId' = cast(${issues.id} as text)
+              )
+          )`,
+        ),
+      );
+
+    const superseded: string[] = [];
+    for (const candidate of candidates) {
+      try {
+        // The lock guard rejects the change if a run picked the copy up after the read.
+        await issueSvc.update(candidate.id, {
+          status: "cancelled",
+          expectedExecutionLock: {
+            executionRunId: candidate.executionRunId,
+            checkoutRunId: candidate.checkoutRunId,
+          },
+        });
+        await issueSvc.addComment(
+          candidate.id,
+          "Superseded by a newer execution of this routine. This older execution had no live run, "
+            + "so it was cancelled and its monitor cleared to keep a single live execution.",
+          {},
+          { authorType: "system" },
+        );
+        superseded.push(candidate.id);
+      } catch (err) {
+        logger.warn(
+          { err, routineId: input.routine.id, issueId: candidate.id },
+          "failed to supersede idle routine execution",
+        );
+      }
+    }
+    return superseded;
+  }
+
   async function finalizeRun(runId: string, patch: Partial<typeof routineRuns.$inferInsert>, executor: Db = db) {
     return finalizeRoutineRun(executor, runId, patch);
   }
@@ -2122,6 +2203,22 @@ export function routineService(
         return failed ?? createdRun;
       }
     });
+
+    if (
+      !reusedExistingRun
+      && run.status === "issue_created"
+      && run.linkedIssueId
+      && input.routine.concurrencyPolicy !== "always_enqueue"
+    ) {
+      await supersedeIdleExecutionIssues({
+        routine: input.routine,
+        keepIssueId: run.linkedIssueId,
+        originKind: issueOriginKind,
+        originId: issueOriginId,
+        dispatchFingerprint,
+        allowLegacyDefault: !creationRunFingerprint,
+      });
+    }
 
     if (!reusedExistingRun && (input.source === "schedule" || input.source === "webhook")) {
       const actorId = input.source === "schedule" ? "routine-scheduler" : "routine-webhook";
