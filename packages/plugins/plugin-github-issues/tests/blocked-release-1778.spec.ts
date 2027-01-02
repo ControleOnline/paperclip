@@ -73,4 +73,13 @@ describe("a Blocked the App set is released once the agent task is unblocked (CO
     const { env, item } = await blockedCard({ setter: { login: "cto-controle-online", bot: true }, status: "todo", unassigned: true, labels: ["agent:developer:done"] });
     expect(env.fake.columnMoves).not.toContainEqual({ itemId: item, optionId: "opt-Ready" });
   });
+  it("releases a task that left blocked for in_review (abc#732, CON-1567)", async () => {
+    const { env, item } = await blockedCard({ setter: { login: "cto-controle-online", bot: true }, status: "in_review" });
+    expect(env.fake.columnMoves).toContainEqual({ itemId: item, optionId: "opt-Ready" });
+  });
+
+  it("leaves an in_review task in a frozen RC (rc/* label) in Blocked", async () => {
+    const { env, item } = await blockedCard({ setter: { login: "cto-controle-online", bot: true }, status: "in_review", labels: ["agent:devops", "rc/1.0.1-rc.1"] });
+    expect(env.fake.columnMoves).not.toContainEqual({ itemId: item, optionId: "opt-Ready" });
+  });
 });

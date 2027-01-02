@@ -1111,7 +1111,13 @@ export class SyncEngine {
       // CON-1778: an unassigned todo task with a stage label (agent:<role>) is
       // still agent work: admission assigns it only after the card leaves Blocked.
       if (!task.assigneeRole && stageRoles(item.labels).length === 0) continue;
-      if (task.status !== "todo" && task.status !== "in_progress") continue;
+      // abc#732: a task that left blocked for in_review (a stage parked
+      // on its own monitor, e.g. CON-1567 blocked -> in_review in 12 s) also
+      // leaves the card stranded in Blocked, and R10 then drops every later
+      // stage-label hand-off. It is released too, unless it is a frozen RC in
+      // homologation (rc/* label), which is never sent back to Ready.
+      const parkedInReview = task.status === "in_review" && !item.labels.some((l) => /^rc\//i.test(l));
+      if (task.status !== "todo" && task.status !== "in_progress" && !parkedInReview) continue;
       if ((item.humanAssignees ?? []).length > 0) continue;
       candidates.add(normalizeName(`${item.repository}#${item.number}`));
       if (candidates.size >= BLOCKED_RELEASE_LIMIT) break;
