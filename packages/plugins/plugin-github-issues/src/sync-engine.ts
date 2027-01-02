@@ -125,15 +125,18 @@ const BOARD_FRESH_MS = 45 * 60_000;
 const BLOCKED_RELEASE_LIMIT = 10;
 /** paperclip#399: open cards in Done (no production) restored per pass. */
 const STRANDED_DONE_LIMIT = 20;
-/** Machine transitions the sweep applies from the fresh board read (paperclip#348). */
-const SWEPT_TRANSITIONS = new Set(["parkedToReady", "productionToDone", "inReviewWithoutGatesToReady", "rcToInReview"]);
+/**
+ * Machine transitions the sweep applies from the fresh board read (paperclip#348).
+ * paperclip#414: parkedToReady is gone (zero Working -> Ready, R05/R17).
+ */
+const SWEPT_TRANSITIONS = new Set(["productionToDone", "inReviewWithoutGatesToReady", "rcToInReview"]);
 /**
  * paperclip#348: task statuses whose column the machine decides. Blocked
  * (external wait, agents-brain-community#591) stays config-driven. in_review
- * (the configured gate-checked hand-off) is decided only by R17: a parked card
- * leaves Working; any other in_review verdict is no opinion.
+ * (the configured gate-checked hand-off) is no opinion: paperclip#414 dropped
+ * the R17 parked card Working -> Ready, a stage task waiting stays in Working.
  */
-const MACHINE_STATUSES = new Set(["in_progress", "done", "in_review"]);
+const MACHINE_STATUSES = new Set(["in_progress", "done"]);
 /** paperclip#348: columns the machine drives; elsewhere "no transition" is no opinion. */
 const MACHINE_COLUMNS = new Set(["ready", "working", "done"]);
 
@@ -997,7 +1000,6 @@ export class SyncEngine {
       const verdict = machineColumnFor(board.state, `${link.repository}#${link.number}`, { column: link.baseSnapshot.stateName ?? null, task }, board.config);
       // A column the machine does not drive (Deploy HLG, Deploy, ...) with no
       // transition is no opinion: the configured move stays (#280 hand-on).
-      if (status === "in_review" && verdict?.transition !== "parkedToReady") return null;
       if (verdict && verdict.transition === "none" && !MACHINE_COLUMNS.has(verdict.column ?? "")) return null;
       return verdict;
     } catch (error) {
@@ -1007,11 +1009,10 @@ export class SyncEngine {
   }
 
   /**
-   * paperclip#348 R17 sweep: the in_review hand-off runs once per status
-   * change, so a card parked before R17 shipped (app-community#2255) kept its
-   * Working slot on GitHub. Each pass applies the machine's parkedToReady
-   * and productionToDone (R12, agents-brain-community#673) moves from the
-   * fresh board read; nothing else is moved here.
+   * paperclip#348 sweep: each pass applies the machine's productionToDone
+   * (R12, agents-brain-community#673), inReviewWithoutGatesToReady (R18) and
+   * rcToInReview moves from the fresh board read; nothing else is moved here.
+   * paperclip#414: no parkedToReady any more (zero Working -> Ready).
    */
   private async sweepParked(): Promise<void> {
     const board = this.freshBoard();
@@ -1023,7 +1024,7 @@ export class SyncEngine {
       for (const t of decideBoard(board.state, board.config).transitions) {
         // agents-brain-community#673: productionToDone (R12) was only logged in
         // enforce mode (api-platform-integration#586 sat in Ready with
-        // agent:devops:production): the sweep applies it like parkedToReady.
+        // agent:devops:production): the sweep applies it.
         // paperclip#348 (CON-1558): inReviewWithoutGatesToReady (R18, an ungated
         // card idle in In Review) and rcToInReview (paperclip#421, a homologated
         // card nobody holds) were decided but never applied.
@@ -1051,7 +1052,7 @@ export class SyncEngine {
           if (!moved) return;
           await this.links.save(link);
           const toDone = normalizeName(moved) === "done";
-          this.deps.ctx.logger.info(toDone ? "[plugin] board-machine production to done" : "[plugin] board-machine parked to ready", { companyId: this.deps.companyId, externalKey: link.externalKey, from, column: moved, ruleId: toDone ? "R12-deploy-only-devops-production-to-done" : "R17-parked-in-review-frees-working" });
+          this.deps.ctx.logger.info(toDone ? "[plugin] board-machine production to done" : "[plugin] board-machine swept move", { companyId: this.deps.companyId, externalKey: link.externalKey, from, column: moved, ruleId: toDone ? "R12-deploy-only-devops-production-to-done" : null });
         });
       }
     }
