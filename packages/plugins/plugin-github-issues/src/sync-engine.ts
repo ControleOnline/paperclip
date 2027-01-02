@@ -80,7 +80,10 @@ const FALLBACK_ROUTES = new Set(["default_route", "triage_fallback", "state", "p
 // Routes a label picked (#131).
 const LABEL_ROUTES = new Set(["label", "agent_label", "delivery_gates"]);
 // agents-brain-community#695: routes whose agent takes an ownerless task on a Working card.
-const ORPHAN_ROUTES = new Set([...LABEL_ROUTES, "state"]);
+// agents-brain-community#732 (api-monitor#65 / CON-1897): in a repository owned
+// by another agent the QA rejection (agent:developer) routes to the owner by the
+// repository rule, so that route takes an ownerless task too.
+const ORPHAN_ROUTES = new Set([...LABEL_ROUTES, "state", "repository"]);
 // Statuses a label route activates to todo; a finished round is reopened.
 const LABEL_ACTIVATES = new Set(["backlog", "blocked"]);
 /** Statuses a gates-complete task can be stranded in with the wrong agent (paperclip#348). */
@@ -2471,6 +2474,7 @@ export class SyncEngine {
       link.routing.fingerprint = route.fingerprint;
       return this.applyLabelRoute(link, issue, task, route);
     }
+    if (this.orphanedInReview(issue, task)) return this.parkOrphanedInReview(link, issue, task);
     if (NOT_WORKING_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? ""))) return issue;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     // Handled before the fingerprint check so tasks already looping when this
@@ -2643,6 +2647,13 @@ export class SyncEngine {
       const route = await this.documentationRoute(task);
       return Boolean(route && route.agentId !== link.routing.agentId);
     }
+    // #732: a task released with no owner on an In Review card (one read, only
+    // for links whose last synced Paperclip status is todo).
+    if (link.issueId && link.baseSnapshot.paperclipStatus === "todo"
+      && normalizeName(task.envelope.projectColumn ?? "") === "in review") {
+      const issue = await this.issue(link.issueId, true);
+      return Boolean(issue && this.orphanedInReview(issue, task));
+    }
     if (NOT_WORKING_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? ""))) return false;
     const route = resolveRoute(task, this.deps.config, await this.agentList());
     if (LABEL_ROUTES.has(route.ruleKind) && Boolean(route.agentId) && route.agentId !== link.routing.agentId) return true;
@@ -2664,7 +2675,8 @@ export class SyncEngine {
       if (!issue) return false;
       if (this.finishedStranded(link, issue, task, route)) return true;
       // #695: a reopened (state-route) card is also checked for an ownerless task.
-      return route.ruleKind === "state" && this.orphanedLabelRoute(issue, task, route);
+      // #732: so is a repository-route card (governance rejection to the owner).
+      return ORPHAN_ROUTES.has(route.ruleKind) && this.orphanedLabelRoute(issue, task, route);
     }
     // agents-brain-community#686: a stage-label card in Working whose task lost
     // its owner (one read, only for label-route cards in Working). #695: the
@@ -2701,6 +2713,27 @@ export class SyncEngine {
     // the board machine says, so the reopened fixer does not take it back.
     if (route.ruleKind === "state" && this.reopenedRoundDelivered(task)) return false;
     return issue.status === "todo" || issue.status === "backlog";
+  }
+
+  /**
+   * agents-brain-community#732 (api-platform-integration#604 / CON-1894): DevOps
+   * moved the card to In Review and released the checkout, which left the task
+   * todo with no owner. In Review is homologation (R10): nobody runs it, so the
+   * task waits there as in_review instead of reading as a lost hand-off. Only
+   * the status changes; no one is assigned or woken.
+   */
+  private orphanedInReview(issue: Issue, task: ExternalTask): boolean {
+    if (task.state.category === "terminal") return false;
+    if (normalizeName(task.envelope.projectColumn ?? "") !== "in review") return false;
+    if (issue.assigneeAgentId || issue.assigneeUserId || this.hasActiveRun(issue)) return false;
+    return issue.status === "todo";
+  }
+
+  private async parkOrphanedInReview(link: TaskLink, issue: Issue, task: ExternalTask): Promise<Issue> {
+    const updated = await this.updateIssue(issue.id, { status: "in_review" });
+    link.baseSnapshot.paperclipStatus = "in_review";
+    await this.comment(issue.id, `GitHub ${link.externalKey} is in "${task.envelope.projectColumn}" and the task was released with no owner, so it waits as in_review for the human homologation. No agent is assigned or woken.`);
+    return updated;
   }
 
   /** A reopened issue whose new round the Developer already delivered (#695). */
