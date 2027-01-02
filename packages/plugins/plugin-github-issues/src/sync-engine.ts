@@ -125,15 +125,18 @@ const BOARD_FRESH_MS = 45 * 60_000;
 const BLOCKED_RELEASE_LIMIT = 10;
 /** paperclip#399: open cards in Done (no production) restored per pass. */
 const STRANDED_DONE_LIMIT = 20;
-/** Machine transitions the sweep applies from the fresh board read (paperclip#348). */
-const SWEPT_TRANSITIONS = new Set(["parkedToReady", "productionToDone", "inReviewWithoutGatesToReady", "rcToInReview"]);
+/**
+ * Machine transitions the sweep applies from the fresh board read (paperclip#348).
+ * paperclip#414: parkedToReady is gone (zero Working -> Ready, R05/R17).
+ */
+const SWEPT_TRANSITIONS = new Set(["productionToDone", "inReviewWithoutGatesToReady", "rcToInReview"]);
 /**
  * paperclip#348: task statuses whose column the machine decides. Blocked
  * (external wait, agents-brain-community#591) stays config-driven. in_review
- * (the configured gate-checked hand-off) is decided only by R17: a parked card
- * leaves Working; any other in_review verdict is no opinion.
+ * (the configured gate-checked hand-off) is no opinion: paperclip#414 dropped
+ * the R17 parked card Working -> Ready, a stage task waiting stays in Working.
  */
-const MACHINE_STATUSES = new Set(["in_progress", "done", "in_review"]);
+const MACHINE_STATUSES = new Set(["in_progress", "done"]);
 /** paperclip#348: columns the machine drives; elsewhere "no transition" is no opinion. */
 const MACHINE_COLUMNS = new Set(["ready", "working", "done"]);
 
@@ -997,7 +1000,6 @@ export class SyncEngine {
       const verdict = machineColumnFor(board.state, `${link.repository}#${link.number}`, { column: link.baseSnapshot.stateName ?? null, task }, board.config);
       // A column the machine does not drive (Deploy HLG, Deploy, ...) with no
       // transition is no opinion: the configured move stays (#280 hand-on).
-      if (status === "in_review" && verdict?.transition !== "parkedToReady") return null;
       if (verdict && verdict.transition === "none" && !MACHINE_COLUMNS.has(verdict.column ?? "")) return null;
       return verdict;
     } catch (error) {
@@ -1007,11 +1009,10 @@ export class SyncEngine {
   }
 
   /**
-   * paperclip#348 R17 sweep: the in_review hand-off runs once per status
-   * change, so a card parked before R17 shipped (app-community#2255) kept its
-   * Working slot on GitHub. Each pass applies the machine's parkedToReady
-   * and productionToDone (R12, agents-brain-community#673) moves from the
-   * fresh board read; nothing else is moved here.
+   * paperclip#348 sweep: each pass applies the machine's productionToDone
+   * (R12, agents-brain-community#673), inReviewWithoutGatesToReady (R18) and
+   * rcToInReview moves from the fresh board read; nothing else is moved here.
+   * paperclip#414: no parkedToReady any more (zero Working -> Ready).
    */
   private async sweepParked(): Promise<void> {
     const board = this.freshBoard();
@@ -1023,7 +1024,7 @@ export class SyncEngine {
       for (const t of decideBoard(board.state, board.config).transitions) {
         // agents-brain-community#673: productionToDone (R12) was only logged in
         // enforce mode (api-platform-integration#586 sat in Ready with
-        // agent:devops:production): the sweep applies it like parkedToReady.
+        // agent:devops:production): the sweep applies it.
         // paperclip#348 (CON-1558): inReviewWithoutGatesToReady (R18, an ungated
         // card idle in In Review) and rcToInReview (paperclip#421, a homologated
         // card nobody holds) were decided but never applied.
@@ -1051,7 +1052,7 @@ export class SyncEngine {
           if (!moved) return;
           await this.links.save(link);
           const toDone = normalizeName(moved) === "done";
-          this.deps.ctx.logger.info(toDone ? "[plugin] board-machine production to done" : "[plugin] board-machine parked to ready", { companyId: this.deps.companyId, externalKey: link.externalKey, from, column: moved, ruleId: toDone ? "R12-deploy-only-devops-production-to-done" : "R17-parked-in-review-frees-working" });
+          this.deps.ctx.logger.info(toDone ? "[plugin] board-machine production to done" : "[plugin] board-machine swept move", { companyId: this.deps.companyId, externalKey: link.externalKey, from, column: moved, ruleId: toDone ? "R12-deploy-only-devops-production-to-done" : null });
         });
       }
     }
@@ -3182,6 +3183,7 @@ export class SyncEngine {
     }
 
     if (next.category === "terminal") {
+      if (await this.reopenClosedByMerge(link, issue, task, prev.stateName)) return issue;
       if (CLOSED.has(issue.status)) return issue;
       if (this.deps.config.allowAutoClose && (issue.status === "backlog" || issue.status === "todo")) {
         await this.comment(issue.id, `${move}. Auto-close is on and no work started, so the issue was closed.`);
@@ -3234,6 +3236,41 @@ export class SyncEngine {
     link.baseSnapshot.paperclipStatus = status;
     this.settleConflicts(link, "closure", status);
     return updated;
+  }
+
+  /**
+   * paperclip#450: a closing keyword (`Closes #N`) in a pull request merged
+   * into the integration branch closes the issue as completed before the
+   * QA/Security/DevOps gates (paperclip#421 by PR #422, paperclip#435 by PR
+   * #441): the card went from Working to Done. An issue outside the
+   * governance repository that just closed as completed without
+   * agent:devops:production, whose latest `closed` event carries a commit
+   * (a merge, not a person), is reopened on GitHub. Its labels are untouched,
+   * so the stage label routes the card again and R12 brings it back from
+   * Done. Only on the close transition (this pass or the issues.closed
+   * webhook), so the events read costs 1-2 REST calls per closed issue.
+   */
+  private async reopenClosedByMerge(link: TaskLink, issue: Issue, task: ExternalTask, previousState: string): Promise<boolean> {
+    if (!outboundAllowed(this.deps.config) || task.envelope.stateReason !== "completed") return false;
+    if (task.labels.some((l) => normalizeName(l) === PRODUCTION_LABEL) || this.isGovernanceRepository(link.repository)) return false;
+    let commit: string | null = null;
+    try {
+      commit = await this.deps.client.closingCommit(link.repository, link.number);
+      if (!commit) return false;
+      await this.deps.client.reopenIssue(link.repository, link.number);
+    } catch (error) {
+      recordError(this.health, { ...errorOf(error), message: `${link.externalKey}: reopen after merge close: ${errorOf(error).message}`, at: this.nowIso() });
+      return false;
+    }
+    // The reopened issue comes back in its previous state: not a move.
+    link.expectedExternalState = previousState;
+    const key = this.keyOf(link, task);
+    this.deps.ctx.logger.info("[plugin] reopened issue closed by merge", {
+      companyId: this.deps.companyId, externalKey: key, commit, labels: task.labels,
+      reason: `closed as completed by commit ${commit} without ${PRODUCTION_LABEL}`,
+    });
+    await this.comment(issue.id, `GitHub ${key} was closed as completed by commit ${commit.slice(0, 12)} (a merged pull request with a closing keyword) without \`${PRODUCTION_LABEL}\`, before the QA/Security/DevOps gates. It was reopened on GitHub and keeps its stage label, so the card follows its rule again (paperclip#450).`);
+    return true;
   }
 
   /** The repository that holds the governance board (direct publication, agents-brain-community#672). */
