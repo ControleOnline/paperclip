@@ -1,4 +1,4 @@
-import { normalizeName } from "./config.js";
+import { DEFAULT_STALL_MINUTES, normalizeName } from "./config.js";
 import {
   DEFAULT_DESIGN_POLICY,
   DESIGN_RELEASE_ACCEPTED_LABEL,
@@ -43,13 +43,14 @@ export const BOARD_RULES = {
   "R07-gates-complete-wake-devops-handoff-in-review": "Gates completos acordam o DevOps na mesma rodada; hand-off do DevOps move para In Review. DevOps não trabalha Ready/Working; monitor só depois do Deploy.",
   "R08-ceiling-counts-whole-working-column": "Teto de tasks simultâneas configurável: admissão nunca passa do teto contando a coluna Working inteira; Deploy, SysAdmin e card de pessoa sem agente (R15) fora do teto; estacionado em monitor futuro não ocupa teto nem fila; abaixo do teto com Ready elegível, repõe.",
   "R09-priority-governance-blocks-backlog-groups": "Prioridade SysAdmin > CTO > DevOps; governança Ready antes de tudo exceto servidor fora/crítico; blocos por módulo; Backlog promovido por grupo só quando Ready limpar.",
-  "R10-human-columns-untouchable-in-review-frozen": "Backlog, Blocked e coluna humana intocáveis pelos automáticos; In Review nunca é reroteado para agente operacional nem volta a Ready.",
+  "R10-human-columns-untouchable-in-review-frozen": "Backlog, Blocked e coluna humana intocáveis pelos automáticos (única exceção: a task parada da R19 entra em Blocked); In Review nunca é reroteado para agente operacional nem volta a Ready.",
   "R11-publication-rule-from-config": "Publicação: regra temporária (In Review de hora em hora sem aprovação humana até Ready + Backlog promovido zerarem), depois aprovação humana + Deploy domingo 09:00; a regra vigente vem da configuração, com expiração explícita.",
   "R12-deploy-only-devops-production-to-done": "Deploy só DevOps; plugin não captura Deploy para agente operacional; produção -> Done.",
   "R13-quota-stops-without-fallback": "Cota estourada: Developer/DevOps/CTO param sem fallback e retomam a mesma execução; SysAdmin usa a cadeia de reserva dele; retry não duplica.",
   "R14-new-issue-in-backlog-autoadd-never-resets": "Issue nova nasce em Backlog; auto-add nunca reseta coluna de item existente.",
   "R15-human-working-stop-and-notify": "Task humana em Working capturada pelo Paperclip: parar e avisar o dono.",
   "R16-org-app-only-personal-login-flagged": "Agente só com GitHub App da organização; login pessoal é desvio detectável.",
+  "R19-stalled-task-to-blocked": "Task em in_progress, in_review ou blocked, de qualquer papel, sem run vivo e sem atividade real (run, comentário, troca de status/label; escrita do próprio plugin não conta) há mais de stallMinutes (config, padrão 120) vai de Ready/Working para Blocked, com motivo nos dois lados, e libera a vaga; card que só espera a RC do DevOps (gates completos) não ocupa vaga no Working (paperclip#362).",
   "R18-in-review-without-gates-returns-to-stage": "In Review é só homologação com gate completo: card aberto em In Review sem produção, sem RC congelada, com gates incompletos e label de estágio volta para Working com o agente do estágio (gate vale para todos, inclusive entrega de pessoa).",
   "R17-stage-in-review-stays-working": "Zero Working -> Ready: task de estágio (QA, Security, Developer...) em in_review fora do DevOps, esperando CI ou serviço externo num monitor futuro, é tratada como in_progress com monitor: fica em Working e ocupa a vaga até In Review.",
 } as const;
@@ -111,6 +112,12 @@ export interface BoardTask {
    * cannot run until a person resolves the recovery action.
    */
   held?: boolean;
+  /**
+   * paperclip#362: ISO time of the task's last real activity (run, comment,
+   * status or label change; never the plugin's own writes). Absent = unknown:
+   * the task is never judged stalled.
+   */
+  lastActivityAt?: string | null;
 }
 
 export interface BoardItem {
@@ -182,6 +189,8 @@ export interface BoardConfig {
   /** GitHub App logins of the organization (R16). A "[bot]" login always passes. */
   appLogins: string[];
   design: DesignPolicy;
+  /** paperclip#362 (R19): minutes without real activity before a live task goes to Blocked. 0 = off. */
+  stallMinutes: number;
 }
 
 export const DEFAULT_PUBLICATION: PublicationRule = {
@@ -205,6 +214,7 @@ export function boardConfig(overrides: Partial<BoardConfig> = {}): BoardConfig {
     backlogPromotion: { enabled: false },
     appLogins: [],
     design: DEFAULT_DESIGN_POLICY,
+    stallMinutes: DEFAULT_STALL_MINUTES,
     ...overrides,
     publication: { ...DEFAULT_PUBLICATION, ...(overrides.publication ?? {}) },
   };
@@ -493,6 +503,7 @@ interface ItemView {
   /** paperclip#414 (R17): a stage task in_review on a future monitor in Working: stays, holds its slot. */
   waitingInReview: boolean;
   humanWorking: boolean;
+  nowMs: number;
 }
 
 function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
@@ -522,6 +533,7 @@ function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
     parked,
     waitingInReview,
     humanWorking,
+    nowMs,
   };
 }
 
@@ -538,6 +550,7 @@ function occupiesSlot(v: ItemView, config: BoardConfig): boolean {
   const task = v.item.task;
   if (task && config.outsideCeilingRoles.includes(task.assigneeRole ?? "")) return false;
   if (v.parked) return false;
+  if (awaitingRc(v)) return false;
   // paperclip#348 (29/12 20:35): a person works this Working card and no agent
   // runs it (R15). The ceiling counts agent executions; three cards a person
   // created and moved to Working held admission at 4/5 with one agent working.
@@ -557,6 +570,35 @@ function occupiesSlot(v: ItemView, config: BoardConfig): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * paperclip#362 (point 3, R19): every gate accepted, the card only waits for
+ * the DevOps RC. Ready already left it out (R07); Working counted it, so cards
+ * waiting for the next RC held the ceiling. A non-DevOps run still counts.
+ */
+function awaitingRc(v: ItemView): boolean {
+  if (v.column !== BOARD_COLUMNS.working || v.owner.role !== "devops") return false;
+  const task = v.item.task;
+  return !task || task.assigneeRole === "devops" || !task.activeRun;
+}
+
+/** paperclip#362 (R19): statuses a stalled task can hold. */
+const STALL_STATUSES = new Set(["in_progress", "in_review", "blocked"]);
+
+/**
+ * paperclip#362 (R19): a live task with no live run and no real activity for
+ * longer than stallMinutes. A task parked on a future monitor waits for it;
+ * an unknown last activity is never stalled.
+ */
+export function stalled(task: BoardTask | null, config: Pick<BoardConfig, "stallMinutes">, nowMs: number): boolean {
+  if (!task || !STALL_STATUSES.has(task.status) || task.activeRun || task.humanOwned) return false;
+  if (!(config.stallMinutes > 0)) return false;
+  const last = toMs(task.lastActivityAt ?? null);
+  if (last === null) return false;
+  const monitor = toMs(task.monitorAt);
+  if (monitor !== null && monitor > nowMs) return false;
+  return nowMs - last > config.stallMinutes * 60_000;
 }
 
 /** R08 occupancy of a whole state, exported for the invariants and the shadow log. */
@@ -828,6 +870,15 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
   }
 
   if (column !== BOARD_COLUMNS.ready && column !== BOARD_COLUMNS.working) return none(v, `column ${column} is not driven by the machine`, null);
+
+  // paperclip#362 (R19, owner's order over R10): a live task with no run and
+  // no real activity for longer than stallMinutes goes to Blocked and frees
+  // its slot, whatever the role. A card that only waits for the DevOps RC
+  // (gates complete) is not stalled: it holds no slot and enters the next RC.
+  if (v.owner.role !== "devops" && !(v.owner.role === null && v.owner.ruleIds.includes("R07-gates-complete-wake-devops-handoff-in-review"))
+    && stalled(task, config, v.nowMs)) {
+    return transition(v, "stalledToBlocked", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.blocked, ruleId: "R19-stalled-task-to-blocked" }]);
+  }
 
   // R07: gates complete -> DevOps homologates now; DevOps finished -> In Review.
   if (v.owner.ruleIds.includes("R07-gates-complete-wake-devops-handoff-in-review") && v.owner.role === null) {
