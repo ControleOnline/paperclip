@@ -1,8 +1,8 @@
 {
-  "rc": "rc/306-442",
+  "rc": "rc/306-442-448",
   "repo": "ControleOnline/paperclip",
   "base": "6b9d84f3850428692295a3b3472a04b7f2d18ca3",
-  "baseReason": "stacked on queued rc/306 (eb9908e5, gap-eb99 pending) over installed 6b9d84f3",
+  "baseReason": "stacked on queued rc/306-442 (82309690, gap-8230 pending) over installed eb9908e5",
   "tasks": [
     {
       "issue": "ControleOnline/paperclip#306",
@@ -27,6 +27,18 @@
         "agent:security:accepted",
         "agent:design-ux:accepted"
       ]
+    },
+    {
+      "issue": "ControleOnline/paperclip#448",
+      "pr": "ControleOnline/paperclip#449",
+      "head": "176bd3029c",
+      "merge": "f5b92a044f",
+      "gates": [
+        "agent:developer:done",
+        "agent:qa:accepted",
+        "agent:security:accepted",
+        "agent:design-ux:accepted"
+      ]
     }
   ],
   "excluded": [
@@ -34,10 +46,15 @@
       "issue": "ControleOnline/paperclip#435",
       "merge": "e213a833e0",
       "reason": "agent:security pending (no agent:security:accepted)"
+    },
+    {
+      "issue": "ControleOnline/paperclip#444",
+      "merge": "85d0bcd276",
+      "reason": "agent:qa pending (no agent:qa:accepted / agent:security:accepted)"
     }
   ],
   "stackedOn": {
-    "rc": "rc/306",
-    "sha": "eb9908e5894d222a547f4af4a855fa06ca9b674d"
+    "rc": "rc/306-442",
+    "sha": "82309690ea731e92dafdac9372f11d0eaefc4052"
   }
 }
