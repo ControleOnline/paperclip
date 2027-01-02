@@ -906,6 +906,41 @@ describe("plugin proactive company scope (LOOA-629)", () => {
       await handle.stop().catch(() => undefined);
     }
   });
+
+  it("keeps an inbound webhook's host calls admitted while an event invocation is active (paperclip#348)", async () => {
+    const companiesGet = vi.fn(async () => ({ id: "company-1", name: "Co" }));
+    const httpFetch = vi.fn(async () => ({ status: 200, statusText: "OK", headers: {}, body: "{}" }));
+    const hostHandlers = createHostClientHandlers({
+      pluginId: "test.plugin",
+      capabilities: ["companies.read", "http.outbound"],
+      services: { companies: { get: companiesGet }, http: { fetch: httpFetch } } as unknown as HostServices,
+    });
+    const handle = createPluginWorkerHandle("test.plugin", {
+      entrypointPath: INVOCATION_SCOPE_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1,
+      proactiveCompanyScopes: ["company-1"], hostHandlers,
+    });
+    const runJob = (mode: string, hostMethod: string, requestedCompanyId?: string) => handle.call("handleWebhook", {
+      endpointKey: "github", headers: {}, rawBody: "{}", requestId: "req-1",
+      parsedBody: { probe: { mode, hostMethod, requestedCompanyId } },
+    } as unknown as HostToWorkerMethods["handleWebhook"][0]);
+    try {
+      await handle.start();
+      // An event delivery leaves a company invocation active until its TTL ends.
+      handle.notify("onEvent", { event: { eventId: "e1", eventType: "issue.updated", companyId: "company-2", occurredAt: new Date(0).toISOString(), payload: {} } });
+      // Before paperclip#348 a webhook got no invocation id and was refused meanwhile.
+      await expect(runJob("omit", "http.fetch")).rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED });
+      // The webhook's own invocation id admits it, and resolves a configured company.
+      await expect(runJob("echo", "http.fetch")).resolves.toMatchObject({ status: 200 });
+      await expect(runJob("echo", "companies.get", "company-1")).resolves.toMatchObject({ id: "company-1" });
+      // It never reaches a company outside the configured set.
+      await expect(runJob("echo", "companies.get", "company-3")).rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED });
+      expect(httpFetch).toHaveBeenCalledTimes(1);
+      expect(companiesGet).toHaveBeenCalledTimes(1);
+    } finally {
+      await handle.stop().catch(() => undefined);
+    }
+  });
 });
 
 describe("plugin proactive events.subscribe: options-seeded scope + filter parity (LOOA-695)", () => {

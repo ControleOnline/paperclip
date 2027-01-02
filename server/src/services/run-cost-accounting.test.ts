@@ -9,10 +9,10 @@ import { currentProcessProbe } from "./owner-proof.js";
 import { proveRunProcessGone } from "./run-process-owner.js";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, applyPendingMigrations, closeRegisteredClients, environmentLeases, budgetReservations, budgetEvaluationWork, budgetPolicies, companies, costEvents, costAdjustments, createDb, heartbeatRuns, projects, promptInjectionInvocations, runUsageReceipts, type Db } from "@paperclipai/db";
+import { activityLog, agents, applyPendingMigrations, closeRegisteredClients, environmentLeases, budgetReservations, budgetEvaluationWork, budgetPolicies, companies, costEvents, costAdjustments, createDb, heartbeatRuns, projects, promptInjectionInvocations, runUsageReceipts, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-test-database.js";
-import { accountRunCost, createCostAccountingReconciler, readCostAccountingWork } from "./run-cost-accounting.js";
+import { accountRunCost, createCostAccountingReconciler, LEGACY_PARTIAL_RECEIPT_WAIT_MS, readCostAccountingWork } from "./run-cost-accounting.js";
 import { createRunUsageRecorder, persistUsageReceipt, type UsageReceiptEnvelope } from "./usage-receipts.js";
 import * as usageReceipts from "./usage-receipts.js";
 import * as budgetTracing from "./budget-tracing.js";
@@ -85,7 +85,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("normal legacy accounting joins the host-owned process receipt before settling unknown crash usage", async () => {
     const owner = await stoppedLegacy();
     expect(await accountRunCost(db, owner.runId)).toBe(false);
-    expect(await readCostAccountingWork(db, Date.now(), directory)).toEqual({ pending: false, nextRunAt: null });
+    // Only the bounded partial-receipt wake is scheduled while the proof is missing.
+    expect(await readCostAccountingWork(db, Date.now(), directory)).toEqual({ pending: false,
+      nextRunAt: owner.run.finishedAt!.getTime() + LEGACY_PARTIAL_RECEIPT_WAIT_MS + 1 });
     const wake = vi.fn(), unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.accounting, wake);
     try {
       expect(await recordLegacyProcessSettlement(db, owner.run, () => true)).toBe(true);
@@ -786,10 +788,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await db.select().from(costEvents)).toHaveLength(0);
   });
 
-  it("waits for a missing final receipt without scheduling unchanged debt", async () => {
+  it("waits for a missing final receipt, scheduling only the partial-receipt bound", async () => {
     const { runId } = await seed({ usageJson: { accountingReceiptReady: false, inputTokens: 5 } });
-    expect(await readCostAccountingWork(db, Date.now(), directory)).toEqual({ pending: false, nextRunAt: null });
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(await readCostAccountingWork(db, Date.now(), directory)).toEqual({ pending: false,
+      nextRunAt: run.finishedAt!.getTime() + LEGACY_PARTIAL_RECEIPT_WAIT_MS + 1 });
     expect(run.costAccountingPending).toBe(true);
     await db.update(heartbeatRuns).set({ usageJson: { accountingReceiptReady: true, costUsd: 0.01 } }).where(eq(heartbeatRuns.id, runId));
     expect((await readCostAccountingWork(db, Date.now(), directory)).pending).toBe(true);
@@ -827,5 +830,96 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(run.costAccountedAt).not.toBeNull();
     expect(run.costAccountingPending).toBe(false);
     expect(await db.select().from(costEvents)).toHaveLength(1);
+  });
+  describe("legacy partial receipt", () => {
+    // Priced checkpoint: only known money settles as "partial".
+    const legacyUsage = { accountingReceiptReady: false, provider: "openai", biller: "openai", model: "test",
+      billingType: "metered_api", inputTokens: 0, outputTokens: 0, costUsd: 0.02 };
+    const pastBound = () => new Date(Date.now() - LEGACY_PARTIAL_RECEIPT_WAIT_MS - 60_000);
+    const charges = (runId: string) => db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, runId));
+    const readRun = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0];
+
+    it("keeps a never-ready legacy receipt pending before the bound and wakes at it", async () => {
+      const finishedAt = new Date(Date.now() - LEGACY_PARTIAL_RECEIPT_WAIT_MS + 5 * 60_000);
+      const owner = await seed({ runtimeMode: "legacy", status: "failed", finishedAt, usageJson: legacyUsage });
+      expect(await accountRunCost(db, owner.runId)).toBe(false);
+      expect((await readRun(owner.runId)).costAccountingPending).toBe(true);
+      expect(await charges(owner.runId)).toHaveLength(0);
+      expect(await readCostAccountingWork(db, Date.now(), directory)).toEqual({ pending: false,
+        nextRunAt: finishedAt.getTime() + LEGACY_PARTIAL_RECEIPT_WAIT_MS + 1 });
+      // At the wake the run is actionable.
+      expect((await readCostAccountingWork(db, finishedAt.getTime() + LEGACY_PARTIAL_RECEIPT_WAIT_MS + 1, directory)).pending).toBe(true);
+    });
+
+    it("settles a legacy run past the bound from its last checkpoint as a partial receipt", async () => {
+      const owner = await seed({ runtimeMode: "legacy", status: "failed", finishedAt: pastBound(), usageJson: legacyUsage });
+      expect((await readCostAccountingWork(db, Date.now(), directory)).pending).toBe(true);
+      await createCostAccountingReconciler(db)();
+      const settled = await readRun(owner.runId);
+      expect(settled).toMatchObject({ costAccountingPending: false, costAccountedAt: expect.any(Date),
+        usageJson: { accountingReceiptReady: false, accountingReceiptUnavailable: true, accountingPartialReceipt: true, costStatus: "partial" } });
+      expect(settled.usageJson?.accountingClosureTimedOut).toBeUndefined();
+      const [charge, ...rest] = await charges(owner.runId);
+      expect(rest).toHaveLength(0);
+      expect(charge).toMatchObject({ costStatus: "partial", provider: "openai", billingType: "metered_api", costCents: 2 });
+      expect(charge.pricingProvenance?.evidence).toContain("partial receipt");
+      expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, owner.companyId),
+        eq(activityLog.action, "cost.accounting_partial_receipt"), eq(activityLog.entityId, owner.runId)))).toHaveLength(1);
+      expect(await readCostAccountingWork(db, Date.now(), directory)).toEqual({ pending: false, nextRunAt: null });
+    });
+
+    it("keeps waiting while a retry is still scheduled in the future", async () => {
+      const scheduledRetryAt = new Date(Date.now() + 10 * 60_000);
+      const owner = await seed({ runtimeMode: "legacy", status: "failed", finishedAt: pastBound(), scheduledRetryAt, usageJson: legacyUsage });
+      expect(await accountRunCost(db, owner.runId)).toBe(false);
+      expect((await readRun(owner.runId)).costAccountingPending).toBe(true);
+      expect(await charges(owner.runId)).toHaveLength(0);
+      expect(await readCostAccountingWork(db, Date.now(), directory)).toEqual({ pending: false, nextRunAt: scheduledRetryAt.getTime() + 1 });
+      await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.now() - 1000) }).where(eq(heartbeatRuns.id, owner.runId));
+      expect(await accountRunCost(db, owner.runId)).toBe(true);
+      expect((await charges(owner.runId)).map(row => row.costStatus)).toEqual(["partial"]);
+    });
+
+    it("prices a metered partial receipt with observed cost and still marks it partial", async () => {
+      const owner = await seed({ runtimeMode: "legacy", status: "interrupted", finishedAt: pastBound(),
+        usageJson: { ...legacyUsage, inputTokens: 10, outputTokens: 2, costUsd: 0.05 } });
+      expect(await accountRunCost(db, owner.runId)).toBe(true);
+      expect((await charges(owner.runId)).map(row => [row.costStatus, row.costCents])).toEqual([["partial", 5]]);
+    });
+
+    it("keeps billable metered usage without a price unpriced instead of a US$ 0 partial receipt", async () => {
+      const usageJson = { accountingReceiptReady: false, provider: "openai", biller: "openai", model: "unpriced-model",
+        billingType: "metered_api", inputTokens: 120, outputTokens: 40 };
+      const owner = await seed({ runtimeMode: "legacy", status: "failed", finishedAt: pastBound(), usageJson });
+      expect(await accountRunCost(db, owner.runId)).toBe(true);
+      const [charge, ...rest] = await charges(owner.runId);
+      expect(rest).toHaveLength(0);
+      expect(charge).toMatchObject({ costStatus: "unpriced", billingType: "metered_api", costCents: 0, inputTokens: 120, outputTokens: 40 });
+      expect(charge.pricingProvenance?.evidence).toContain("partial receipt");
+      expect((await readRun(owner.runId)).usageJson).toMatchObject({ accountingReceiptUnavailable: true,
+        accountingPartialReceipt: true, costStatus: "unpriced" });
+    });
+
+    it("infers subscription billing for a claude_local agent without an AI connection", async () => {
+      const owner = await seed({ runtimeMode: "legacy", status: "cancelled", finishedAt: pastBound(),
+        usageJson: { accountingReceiptReady: false, provider: "acpx", model: "claude-opus-5-5", inputTokens: 30, outputTokens: 4 } });
+      await db.update(agents).set({ adapterType: "claude_local" }).where(eq(agents.id, owner.agentId));
+      expect(await accountRunCost(db, owner.runId)).toBe(true);
+      const [charge] = await charges(owner.runId);
+      expect(charge).toMatchObject({ provider: "anthropic", biller: "anthropic", billingType: "subscription_included",
+        costStatus: "partial", costCents: 0, inputTokens: 30, outputTokens: 4 });
+      expect(charge.pricingProvenance?.evidence).toContain("billing inferred");
+      expect((await readRun(owner.runId)).usageJson).toMatchObject({ provider: "acpx", billingInferred: true,
+        billingInference: { provider: "anthropic", billingType: "subscription_included", adapterType: "claude_local" } });
+    });
+
+    it("leaves a ready receipt and a native run outside the legacy bound", async () => {
+      const ready = await seed({ runtimeMode: "legacy", finishedAt: pastBound() });
+      expect(await accountRunCost(db, ready.runId)).toBe(true);
+      expect((await charges(ready.runId)).map(row => row.costStatus)).toEqual(["reported"]);
+      const native = await seed({ runtimeMode: "native", status: "failed", finishedAt: pastBound(), usageJson: legacyUsage });
+      expect(await accountRunCost(db, native.runId)).toBe(false);
+      expect(await charges(native.runId)).toHaveLength(0);
+    });
   });
 });

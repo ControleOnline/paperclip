@@ -75,6 +75,16 @@ export const ASSIGNED_WORK_REPAIRS_PER_MINUTE = 10;
 export const ASSIGNED_WORK_REPORT_LIMIT = 2_000;
 export const UNCHANGED_REFUSAL_MAX_WAIT_MS = 6 * 60 * 60_000;
 const UNCHANGED_REFUSAL_CHAIN = 9;
+/**
+ * A quiet task (#275) still owes a way forward: its run ended leaving it open
+ * with no run, no wake and no monitor, often after "waiting" on CI or a deploy
+ * that never wakes it (agents-brain-community#726). It is woken once this long
+ * after that run finished, then at doubling intervals up to
+ * UNCHANGED_REFUSAL_MAX_WAIT_MS, counted over ORPHANED_NO_MONITOR_LOOKBACK_MS.
+ */
+export const ORPHANED_NO_MONITOR_WAIT_MS = 60 * 60_000;
+export const ORPHANED_NO_MONITOR_LOOKBACK_MS = 24 * 60 * 60_000;
+export const ORPHANED_NO_MONITOR_WAKE = "orphaned_no_monitor";
 
 const OPEN_STATUSES = ["todo", "in_progress", "blocked"] as const;
 const PENDING_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"];
@@ -89,7 +99,8 @@ type IssueRow = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" |
   | "projectId" | "statusVersion" | "executionState" | "identifier" | "createdAt" | "blockedOwnerNotifiedAt">;
 
 type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "finishedAt"
-  | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string };
+  | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string;
+  startedAt?: Date | string | null };
 
 export type AssignedWorkDeps = {
   enqueueWakeup: (agentId: string, opts: {
@@ -114,7 +125,10 @@ export type AssignedWorkCheck = {
   verdict: AssignedWorkVerdict;
   outcome: "ok" | "settling" | "repaired" | "settled_lost_run" | "deferred_rate_limit" | "deferred_cap" | "deferred_reattach_phase" | "stale_reported" | "left_to_hold_owner" | "left_to_native_recovery" | "changed" | "enqueue_refused"
     | "waiting_on_recovery" | "started_saved_work_recovery" | "saved_work_recovery_busy"
-    | "replaced_stalled_run" | "left_person_work" | "left_stalled_replacement" | "waiting_unchanged";
+    | "replaced_stalled_run" | "left_person_work" | "left_stalled_replacement" | "waiting_unchanged"
+    /** The latest run finished successfully and nothing changed for the task since it started (#275).
+     * retryAt is when the orphan wait ends and the task is woken anyway (agents-brain-community#726). */
+    | "waiting_no_change";
   retryAt: Date | null;
 };
 
@@ -220,7 +234,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         from unnest(${idParam}) as requested(id)
         cross join lateral (
           select r.id, r.status, r.agent_id as "agentId", r.runtime_mode as "runtimeMode", r.error_code as "errorCode",
-            r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
+            r.finished_at as "finishedAt",
+            -- A run can carry a started_at older than its own row (agents-brain-community#630: started 20:31:24,
+            -- created 20:31:31). The writes that created it land in that gap; anchoring on the later of the two
+            -- keeps them from reading as a change made after the run looked at the task.
+            greatest(r.started_at, r.created_at) as "startedAt", r.scheduled_retry_at as "scheduledRetryAt",
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType') as "resultJson"
@@ -399,6 +417,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const blockActivityByIssue = new Map(rowsOf<{ issueId: string; actorType: string; actorId: string; agentId: string | null; details: unknown }>(blockActivity)
       .map(row => [row.issueId, row]));
 
+    const unchangedIssueIds = await loadUnchangedSinceLatestRun(database, companyId, issueRows, latestByIssue, resolvedBlockerAt);
+
     const stalledQueuedIds = activeRuns.filter(row => row.stalledQueued).map(row => row.id);
     const personQueuedIds = new Set(stalledQueuedIds.length ? await listPersonOriginSourceRunIds(database, companyId, stalledQueuedIds) : []);
     const ownedRunsByIssue = new Map<string, AssignedWorkFacts["activeRuns"]>();
@@ -447,6 +467,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             [CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, "operator_interrupted"].includes(latest.errorCode ?? "")
             || (latest.status === "cancelled" && ["user", "board"].includes(String(json(latest.resultJson).cancelledByActorType)))),
         } : null,
+        unchangedSinceLatestRun: unchangedIssueIds.has(issue.id),
         pendingWakes: (wakeCounts.get(issue.id) ?? 0) + (chatWakeIds.has(issue.id) ? 1 : 0),
         nativeRecoveryPending: nativeIds.has(issue.id),
         pendingHandoff: handoffIds.has(issue.id),
@@ -595,6 +616,48 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     )).orderBy(issues.id).limit(limit);
   }
 
+  /**
+   * Tasks whose latest run succeeded and saw no change by anyone else since
+   * it started: no comment from another author, no activity by another actor
+   * (status, assignee or description edits), no blocker resolved. The run's
+   * own agent, the run itself and the system never count as a change.
+   */
+  async function loadUnchangedSinceLatestRun(database: Db, companyId: string, issueRows: IssueRow[],
+    latestByIssue: Map<string, RunRow>, resolvedBlockerAt: Map<string, Date>): Promise<Set<string>> {
+    const candidates: Array<{ id: string; since: string; run_id: string; agent_id: string }> = [];
+    for (const issue of issueRows) {
+      const latest = latestByIssue.get(issue.id);
+      if (!latest || latest.status !== "succeeded" || !latest.finishedAt || !latest.startedAt) continue;
+      if (!issue.assigneeAgentId || latest.agentId !== issue.assigneeAgentId) continue;
+      if (issue.status !== "todo" && issue.status !== "in_progress") continue;
+      const since = new Date(latest.startedAt);
+      const resolved = resolvedBlockerAt.get(issue.id);
+      if (resolved && resolved.getTime() >= since.getTime()) continue;
+      candidates.push({ id: issue.id, since: since.toISOString(), run_id: latest.id, agent_id: issue.assigneeAgentId });
+    }
+    if (!candidates.length) return new Set();
+    // A plugin's outbound sync records ("Projected Paperclip status ...", "Posted GitHub comment on ...")
+    // mirror the task to the outside and are not a change to it. Counting them kept the loop alive: the
+    // slot release moved the task to todo, the plugin projected that, and the sweep woke the agent again
+    // (agents-brain-community#590). Inbound plugin changes are logged as issue.* actions and still count.
+    // Activity that names the run itself in details.runId (the plugin's issue.assignment_wakeup_requested
+    // for this very run) is the wake that started it, not a change after it (agents-brain-community#630).
+    const changed =rowsOf<{ id: string }>(await database.execute(sql`
+      select c.id from jsonb_to_recordset(${JSON.stringify(candidates)}::jsonb) as c(id text, since timestamptz, run_id text, agent_id text)
+      where exists (
+          select 1 from issue_comments m
+          where m.company_id = ${companyId} and m.issue_id::text = c.id and m.created_at >= c.since
+            and coalesce(m.author_agent_id::text, '') <> c.agent_id and coalesce(m.created_by_run_id::text, '') <> c.run_id)
+        or exists (
+          select 1 from activity_log a
+          where a.company_id = ${companyId} and a.entity_type = 'issue' and a.entity_id = c.id and a.created_at >= c.since
+            and a.actor_type <> 'system' and coalesce(a.agent_id::text, '') <> c.agent_id and coalesce(a.run_id::text, '') <> c.run_id
+            and coalesce(a.details->>'runId', '') <> c.run_id
+            and not (a.actor_type = 'plugin' and a.action not like 'issue.%'))`));
+    const changedIds = new Set(changed.map(row => row.id));
+    return new Set(candidates.filter(row => !changedIds.has(row.id)).map(row => row.id));
+  }
+
   /** Evaluate one task, and repair it when it violates the invariant. */
   async function checkIssue(scope: { companyId: string; issueId: string;
     onDeferredDeadline?: (at: number, detail?: { unchanged: boolean }) => void }): Promise<AssignedWorkCheck | null> {
@@ -617,6 +680,14 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       return { verdict, outcome: "ok", retryAt: new Date(savedWorkRecoveryDueSince(facts.savedWorkRecovery) + SAVED_WORK_RECOVERY_START_BOUND_MS + 1_000) };
     if (verdict.kind === "not_applicable" || verdict.kind === "ok") return { verdict, outcome: "ok", retryAt: null };
     if (verdict.kind === "settling") return { verdict, outcome: "settling", retryAt: verdict.recheckAt };
+    // #319: the sweep is woken by the task row's commit, before the activity
+    // that names who moved it to `blocked` is written. A block set moments
+    // ago with no attribution yet (for example by the assignee's own live run,
+    // which then counted as "a live run behind the block") waits for that
+    // activity instead of being undone.
+    const blockedAt = facts.issue.status === "blocked" && facts.blockedBy === "unknown" ? facts.issue.blockedTransitionAt : null;
+    if (blockedAt && at.getTime() - blockedAt.getTime() < BLOCK_ATTRIBUTION_WINDOW_MS)
+      return { verdict, outcome: "settling", retryAt: new Date(blockedAt.getTime() + BLOCK_ATTRIBUTION_WINDOW_MS + 1_000) };
     if (verdict.stale) return { verdict, outcome: "stale_reported", retryAt: null };
     if (verdict.reason === "saved_work_recovery_overdue") return startSavedWorkRecovery(issue, facts, verdict, at);
     if (isReattachPhaseActive()) return { verdict, outcome: "deferred_reattach_phase", retryAt: reattachPhaseRecheckAt(at.getTime()) };
@@ -654,6 +725,18 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           retryAt: new Date(at.getTime() + CONTINUATION_CAP_WINDOW_MS) };
       }
     }
+    // The latest run finished fine and nobody but that agent touched the task
+    // since it started: an immediate wake would only run empty (#275). The task
+    // waits for a change, which wakes it through the ordinary paths, but only
+    // for a bounded, doubling time: a run that ended without a monitor while
+    // "waiting" on CI would otherwise hold its task (and its board slot)
+    // forever (agents-brain-community#726).
+    let orphaned = false;
+    if (verdict.reason === "no_pending_path" && facts.unchangedSinceLatestRun) {
+      const dueAt = await orphanedNoMonitorDueAt(issue, facts, at);
+      if (!dueAt || dueAt.getTime() > at.getTime()) return { verdict, outcome: "waiting_no_change", retryAt: dueAt };
+      orphaned = true;
+    }
     const key = stateKey(facts, verdict);
     const refusals = await refusalsInState(issue, key, at);
     if (refusals.count && refusals.lastAt !== null) {
@@ -673,6 +756,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     if (claimed.kind !== "claimed") return { verdict, outcome: claimed.kind === "capped" ? "deferred_cap" : claimed.kind === "changed" ? "changed" : "deferred_rate_limit",
       retryAt: claimed.kind === "changed" ? null : claimed.retryAt };
     repairTimes.push(at.getTime());
+    const orphanMark: Record<string, string> = orphaned ? { wake: ORPHANED_NO_MONITOR_WAKE } : {};
     if (claimed.reason === "queued_run_stalled") return replaceStalledRun(issue, claimed, claimed.verdict.runId!, refusal);
     // A block that interrupted a review goes back to review; the review's own
     // recovery wakes its participant. No agent work starts from here.
@@ -682,7 +766,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     }
     const fresh = await continueFromSavedWork(issue, facts, at, claimed);
     if (fresh?.kind === "continued") {
-      await settleContinuationActivity(claimed, claimed.reason, "queued", { continuedFromSavedWork: "true" });
+      await settleContinuationActivity(claimed, claimed.reason, "queued", { continuedFromSavedWork: "true", ...orphanMark });
       return { verdict: claimed.verdict, outcome: "repaired", retryAt: claimed.nextCheckAt };
     }
     if (fresh?.kind === "backoff" || fresh?.kind === "exact_recovery_pending") {
@@ -707,6 +791,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       requestedByActorType: "system", requestedByActorId: null,
       contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",
         source: ASSIGNED_WORK_CONTINUATION_SOURCE, assignedWorkViolation: claimed.reason,
+        ...(orphaned ? { orphanedNoMonitor: true } : {}),
         ...(facts.latestRun ? { previousRunId: facts.latestRun.id } : {}) },
     }).catch(error => {
       logger.warn({ err: error, companyId: issue.companyId, issueId: issue.id }, "assigned-work continuation was not admitted");
@@ -718,9 +803,29 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     if (!run) await release();
     if (!run && !continued && claimed.restoredTo) await revertRestoredBlock(issue, claimed);
     await settleContinuationActivity(claimed, claimed.reason, run || continued ? "queued" : "not_started", continued
-      ? { continuedFromSavedWork: "true" }
-      : { ...(fresh?.kind === "person_owned" ? { waitingFor: fresh.reason } : {}), ...(run ? {} : refusal) });
+      ? { continuedFromSavedWork: "true", ...orphanMark }
+      : { ...(fresh?.kind === "person_owned" ? { waitingFor: fresh.reason } : {}), ...(run ? orphanMark : refusal) });
     return { verdict: claimed.verdict, outcome: run || continued ? "repaired" : "enqueue_refused", retryAt: claimed.nextCheckAt };
+  }
+
+  /**
+   * When a quiet task (#275) is woken anyway because it has no way forward
+   * (agents-brain-community#726): ORPHANED_NO_MONITOR_WAIT_MS after its latest
+   * run finished, doubled for each such wake already queued in the lookback,
+   * capped at UNCHANGED_REFUSAL_MAX_WAIT_MS. Null when there is no finish time.
+   */
+  async function orphanedNoMonitorDueAt(issue: IssueRow, facts: AssignedWorkFacts, at: Date): Promise<Date | null> {
+    const finishedAt = facts.latestRun?.finishedAt;
+    if (!finishedAt) return null;
+    const [row] = await db.select({ count: sql<number>`count(*)::int` }).from(activityLog).where(and(
+      eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
+      eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION),
+      gte(activityLog.createdAt, new Date(at.getTime() - ORPHANED_NO_MONITOR_LOOKBACK_MS)),
+      sql`${activityLog.details}->>'wake' = ${ORPHANED_NO_MONITOR_WAKE}`,
+      sql`${activityLog.details}->>'outcome' = 'queued'`));
+    const previous = Number(row?.count ?? 0);
+    const wait = Math.min(UNCHANGED_REFUSAL_MAX_WAIT_MS, ORPHANED_NO_MONITOR_WAIT_MS * 2 ** Math.min(previous, 16));
+    return new Date(new Date(finishedAt).getTime() + wait);
   }
 
   function stateKey(facts: AssignedWorkFacts, verdict: Extract<AssignedWorkVerdict, { kind: "violation" }>) {

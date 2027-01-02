@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
 import nodeFs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { createOwnedTempDir } from "./owned-temp-dir.js";
 
 // Limits apply to one record and to SQLite's page cache, never to the list.
 export const WORKSPACE_PATH_MAX_BYTES = 64 * 1024;
@@ -124,7 +124,8 @@ export class WorkspaceManifestMap<T> {
 }
 
 export async function createWorkspaceManifest(prefix = "paperclip-workspace-manifest-"): Promise<WorkspaceManifestWriter> {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  // Owner-marked so the server can sweep it if the run dies before release (#209).
+  const directory = await createOwnedTempDir(prefix);
   try { return new WorkspaceManifestWriter(path.join(directory, "paths.sqlite")); }
   catch (error) { await fs.rm(directory, { recursive: true, force: true }); throw error; }
 }

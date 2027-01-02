@@ -66,6 +66,7 @@ import { isSecretProviderClientError } from "../secrets/types.js";
 import { authorizationDeniedDetails, authorizationService } from "./authorization.js";
 import { findActiveServerAdapter } from "../adapters/index.js";
 import { logActivity } from "./activity-log.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { retireTailscaleSecret } from "./connectors/tailscale/deletion.js";
 import { isTailscaleNodeState } from "./connectors/tailscale/network.js";
 // Only a `local_encrypted` secret can hold a literal directory path, so only a
@@ -3926,6 +3927,8 @@ export function secretService(db: Db | DbTransaction) {
       }
       const normalizedConfig = validateProviderConfigPayload(input.provider, input.config ?? {});
       return db.transaction(async (tx) => {
+        // ControleOnline fork (#89): a new TeamPass vault gets its version check scheduled.
+        if (input.provider === "teampass") await notifyDeliveryWork(tx, DELIVERY_QUEUES.teamPassVersionCheck);
         if (input.isDefault) {
           await tx
             .update(companySecretProviderConfigs)
@@ -3979,6 +3982,7 @@ export function secretService(db: Db | DbTransaction) {
           ? existing.config
           : validateProviderConfigPayload(provider, patch.config);
       return db.transaction(async (tx) => {
+        if (provider === "teampass") await notifyDeliveryWork(tx, DELIVERY_QUEUES.teamPassVersionCheck);
         if (patch.isDefault) {
           await tx
             .update(companySecretProviderConfigs)

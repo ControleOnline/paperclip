@@ -15,6 +15,11 @@ concurrency:
 
 jobs:
   refresh:
+    # Upstream-only automation: forks lack the lockfile-refresh environment, the
+    # lockfile bot app and the reviewed report-lock baseline, so the scheduled
+    # run on a fork's default branch always failed. Forks take lockfile changes
+    # through upstream merges (ControleOnline/paperclip#199).
+    if: github.repository == 'paperclipai/paperclip'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Holds the lockfile bot key. Restrict this environment to master so no

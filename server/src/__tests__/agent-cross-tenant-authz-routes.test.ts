@@ -82,6 +82,8 @@ const mockBudgetService = vi.hoisted(() => ({
 
 const mockHeartbeatService = vi.hoisted(() => ({
   cancelActiveForAgent: vi.fn(),
+  listAgentScheduledRetries: vi.fn(),
+  retryAgentScheduledRetriesNow: vi.fn(),
 }));
 
 const mockIssueApprovalService = vi.hoisted(() => ({
@@ -343,6 +345,9 @@ function resetMockDefaults() {
   mockAccessService.ensureMembership.mockImplementation(async () => undefined);
   mockAccessService.setPrincipalPermission.mockImplementation(async () => undefined);
   mockHeartbeatService.cancelActiveForAgent.mockImplementation(async () => undefined);
+  mockHeartbeatService.listAgentScheduledRetries.mockImplementation(async () => [
+    { runId: "run-retry-1", issueId: "issue-1" },
+  ]);
   mockLogActivity.mockImplementation(async () => undefined);
 }
 
@@ -795,6 +800,35 @@ describe("agent lifecycle retry authorization", () => {
     const res = await requestApp(app, base => request(base).post(`/api/agents/${agentId}/lifecycle/retry`).send({}));
     expect(res.status).toBe(status);
     expect(mockAgentService.retryLifecycle).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+  });
+});
+
+describe("agent scheduled retries authorization (paperclip#170)", () => {
+  beforeEach(resetMockDefaults);
+
+  it("lists scheduled retries for the board", async () => {
+    const app = await createApp({ type: "board", userId: "board", source: "local_implicit" });
+    const res = await requestApp(app, base => request(base).get(`/api/agents/${agentId}/scheduled-retries`));
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ total: 1, runs: [{ runId: "run-retry-1", issueId: "issue-1" }] });
+  });
+
+  it.each([
+    ["same agent", { type: "agent", agentId, companyId, runId: "run-1" }],
+    ["peer agent in the same company", { type: "agent", agentId: "44444444-4444-4444-8444-444444444444", companyId, runId: "run-2" }],
+  ])("refuses listing scheduled retries to an agent actor (%s)", async (_label, actor) => {
+    const app = await createApp(actor);
+    const res = await requestApp(app, base => request(base).get(`/api/agents/${agentId}/scheduled-retries`));
+    expect(res.status).toBe(403);
+    expect(mockHeartbeatService.listAgentScheduledRetries).not.toHaveBeenCalled();
+  });
+
+  it("refuses releasing scheduled retries to an agent actor", async () => {
+    const app = await createApp({ type: "agent", agentId, companyId, runId: "run-1" });
+    const res = await requestApp(app, base => request(base).post(`/api/agents/${agentId}/scheduled-retries/release`).send({}));
+    expect(res.status).toBe(403);
+    expect(mockHeartbeatService.retryAgentScheduledRetriesNow).not.toHaveBeenCalled();
     expect(mockLogActivity).not.toHaveBeenCalled();
   });
 });

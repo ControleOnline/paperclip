@@ -1,7 +1,7 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import {
-  applyModelFallbackAfterFailure, isBrokenOptionFailure, readModelFallbackPolicy, readModelFallbackState,
-  restorePrimaryModelIfDue, SHORT_LIMIT_MAX_MS,
+  applyModelFallbackAfterFailure, hasNextModelOption, isBrokenOptionFailure, readModelFallbackPolicy, readModelFallbackState,
+  restorePrimaryModelIfDue, runPredatesAdapterChange, SHORT_LIMIT_MAX_MS,
 } from "../model-fallback.js";
 import { classifyProviderLimitFailure, type ProviderLimitFailure } from "../provider-limit-failure.js";
 import { logAgentQuotaExhausted } from "../agent-quota-exhausted.js";
@@ -826,8 +826,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           ? readHeartbeatRunErrorFamily(finalizedRun) === "provider_quota"
           : runErrorCode === "provider_quota") ||
           isWorkspaceSyncConflictFailure(adapterResult.errorMessage) ||
-          // #91: a broken fallback option moves the agent on; it is not in error.
-          (Boolean(readModelFallbackState(agent)) &&
+          // #91: a broken model option (the primary included) moves the agent
+          // on when another option is left; it is not in error.
+          ((Boolean(readModelFallbackState(agent)) || hasNextModelOption(agent)) &&
             isBrokenOptionFailure({ errorCode: runErrorCode, errorMessage: runErrorMessage }))),
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
     });
@@ -1163,7 +1164,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     try {
       const current = await getAgent(finalizedRun.agentId);
       if (!current) return;
-      if (outcome === "failed") {
+      // agents-brain-community#722: a run that started before the agent's
+      // adapter/model changed (a reserve run still going when the primary was
+      // restored) must not move the agent back to its fallback.
+      const staleOption = outcome === "failed"
+        && await runPredatesAdapterChange(db, current.id, finalizedRun.startedAt ?? finalizedRun.createdAt);
+      if (outcome === "failed" && !staleOption) {
         // #106: record the quota stop with the adapter that hit it, before any
         // model fallback changes the agent's adapter.
         if (providerLimit) {
@@ -1178,6 +1184,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // #97: a quota the agent would wait out for longer than a rate limit
           // moves it to its next option instead of waiting.
           longLimit: providerLimit?.kind === "quota" && providerLimit.retryAt.getTime() - Date.now() > SHORT_LIMIT_MAX_MS,
+          resetAt: providerLimit?.reported ? providerLimit.retryAt : null,
         });
         if (switched && issueId) {
           await enqueueWakeup(current.id, {
@@ -1195,6 +1202,19 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           await wakeAfterProviderLimit(finalizedRun, current, issueId, providerLimit);
           return;
         }
+      }
+      if (staleOption && issueId) {
+        // The task retries on the agent's current configuration.
+        await enqueueWakeup(current.id, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: "model_fallback_retry",
+          payload: { issueId, previousRunId: finalizedRun.id, model: "current" },
+          idempotencyKey: `model_fallback:${finalizedRun.id}`,
+          requestedByActorType: "system",
+          contextSnapshot: { issueId, taskKey: issueId, wakeReason: "model_fallback_retry", forceFreshSession: true },
+        });
+        return;
       }
       await restorePrimaryModelIfDue(db, current);
     } catch (err) {

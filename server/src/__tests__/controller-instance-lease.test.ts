@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createServer, connect, type AddressInfo, type Socket } from "node:net";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, controllerInstanceLeaseDb, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
@@ -309,6 +310,92 @@ suite("controller instance lease: a replaced container's records are provable", 
     }
   }, 40_000);
 
+  /** A TCP proxy to the test database that can make its open connections stop answering,
+   * like a DBaaS connection dropped without RST/FIN. New connections keep working. */
+  async function blackholeProxy(target: string) {
+    const upstream = new URL(target);
+    const pairs: Array<{ client: Socket; server: Socket; dead: boolean }> = [];
+    const proxy = createServer(client => {
+      const server = connect(Number(upstream.port), upstream.hostname);
+      const pair = { client, server, dead: false };
+      pairs.push(pair);
+      client.on("data", chunk => { if (!pair.dead) server.write(chunk); });
+      server.on("data", chunk => { if (!pair.dead) client.write(chunk); });
+      const close = () => { client.destroy(); server.destroy(); };
+      client.on("error", close); server.on("error", close);
+      client.on("close", close); server.on("close", close);
+    });
+    await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
+    const url = new URL(target);
+    url.hostname = "127.0.0.1";
+    url.port = String((proxy.address() as AddressInfo).port);
+    return {
+      url: url.toString(),
+      silenceOpenConnections: () => { for (const pair of pairs) pair.dead = true; },
+      close: async () => {
+        for (const pair of pairs) { pair.client.destroy(); pair.server.destroy(); }
+        await new Promise<void>(resolve => proxy.close(() => resolve()));
+      },
+    };
+  }
+
+  it("renews on a fresh connection after the lease connection stops answering", async () => {
+    // 28/12 05:50: five renewals 15 s apart timed out on the client while statement_timeout never
+    // fired: the lease socket was dead, every renewal queued behind it, and the boot stopped.
+    const proxy = await blackholeProxy(temporary!.connectionString);
+    const proxied = createDb(proxy.url);
+    try {
+      registerControllerInstanceDb(proxied);
+      const lost = vi.fn();
+      registerControllerInstanceLeaseWork(proxied, coordinator, { onLost: lost });
+      currentControllerProcessStamp();
+      await tickControllerInstanceLease();
+      const [before] = await db.select({ renewedAt: controllerInstances.renewedAt }).from(controllerInstances)
+        .where(eq(controllerInstances.bootId, currentControllerBootId()));
+      expect(before?.renewedAt).toBeTruthy();
+
+      proxy.silenceOpenConnections();
+      currentControllerProcessStamp();
+      await tickControllerInstanceLease();
+      expect(readTaskDrain(new Date())).not.toBeNull();
+
+      currentControllerProcessStamp();
+      const next = Date.now();
+      await tickControllerInstanceLease();
+      expect(Date.now() - next).toBeLessThan(3_000);
+      expect(readTaskDrain(new Date())).toBeNull();
+      expect(lost).not.toHaveBeenCalled();
+      const [after] = await db.select({ renewedAt: controllerInstances.renewedAt }).from(controllerInstances)
+        .where(eq(controllerInstances.bootId, currentControllerBootId()));
+      expect(after!.renewedAt!.getTime()).toBeGreaterThan(before!.renewedAt!.getTime());
+    } finally {
+      await stopControllerInstanceLease(db);
+      await proxy.close();
+      await proxied.$client.end({ timeout: 0 }).catch(() => undefined);
+    }
+  }, 40_000);
+
+  it("drops the lease connection only when a renewal goes unanswered", async () => {
+    let now = 0;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const resetConnection = vi.fn();
+      let hang = true;
+      await startHere({ now: () => now, resetConnection,
+        renew: () => hang ? new Promise(() => {}) : Promise.reject(new Error("canceling statement due to statement timeout")) }, false);
+      currentControllerProcessStamp();
+      const attempt = tickControllerInstanceLease();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await attempt;
+      expect(resetConnection).toHaveBeenCalledTimes(1);
+      // The server answered (here with a statement_timeout cancel): its connection is alive and kept.
+      hang = false;
+      now = 5_000;
+      await tickControllerInstanceLease();
+      expect(resetConnection).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("proves a cleanly stopped boot gone at once", async () => {
     const stopped = await otherBoot({ liveForMs: 60_000 });
     await db.update(controllerInstances).set({ stoppedAt: sql`now()` }).where(eq(controllerInstances.bootId, stopped));
@@ -488,6 +575,55 @@ suite("controller instance lease: a replaced container's records are provable", 
       }
       expect(lost).toHaveBeenCalledWith("lease_lost");
     } finally { vi.useRealTimers(); }
+  });
+
+  it("waits for an answer already sent when the renewal timeout fires late after an event-loop stall (#183)", async () => {
+    let now = 0;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let answer!: (result: "holding") => void;
+      const renew = vi.fn(() => new Promise<"holding">(resolve => { answer = resolve; }));
+      const { lost } = await startHere({ now: () => now, renew }, false);
+      currentControllerProcessStamp();
+      const attempt = tickControllerInstanceLease();
+      // A 66 s GC stall: the 10 s timeout callback runs 56 s late, before the socket is read.
+      now = 66_000;
+      await vi.advanceTimersByTimeAsync(10_000);
+      answer("holding");
+      await attempt;
+      expect(lost).not.toHaveBeenCalled();
+      expect(readTaskDrain(new Date())).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("renews again after a renewal that failed across an event-loop stall, and stops if the responsive retry fails (#183)", async () => {
+    let now = 0, attempts = 0;
+    const renew = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) now += 70_000; // the attempt spans a 70 s stall
+      throw new Error("connection terminated");
+    });
+    const { lost } = await startHere({ now: () => now, renew }, false);
+    currentControllerProcessStamp();
+    await tickControllerInstanceLease();
+    expect(lost).not.toHaveBeenCalled();
+    expect(readTaskDrain(new Date())).not.toBeNull();
+    now += 1_000;
+    await tickControllerInstanceLease();
+    expect(renew).toHaveBeenCalledTimes(2);
+    expect(lost).toHaveBeenCalledWith("lease_lost");
+  });
+
+  it("never defers the self-fence past the lease TTL, even when every attempt spans a stall (#183)", async () => {
+    let now = 0;
+    const renew = vi.fn(async () => { now += 50_000; throw new Error("connection terminated"); });
+    const { lost } = await startHere({ now: () => now, renew }, false);
+    currentControllerProcessStamp();
+    await tickControllerInstanceLease();
+    expect(lost).not.toHaveBeenCalled();
+    await tickControllerInstanceLease();
+    expect(now).toBe(100_000);
+    expect(lost).toHaveBeenCalledWith("lease_lost");
   });
 
   it("stops after a 70 s outage while holding work, and the successor recovers its work exactly once", async () => {

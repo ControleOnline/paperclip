@@ -717,11 +717,12 @@ export function Costs({
             {subscriptions?.canRefresh && <Button variant="outline" size="sm" disabled={discoverSubscriptions.isPending}
               onClick={() => discoverSubscriptions.mutate(companyId)}>Retry account check</Button>}
           </div>}
-          {mainTab === "overview" && spendData && (spendData.summary.unpricedEventCount > 0 || spendData.summary.pendingRunCount > 0 || (spendData.summary.unknownBillingEventCount ?? 0) > 0) && (
+          {mainTab === "overview" && spendData && (spendData.summary.unpricedEventCount > 0 || spendData.summary.pendingRunCount > 0 || (spendData.summary.unknownBillingEventCount ?? 0) > 0 || (spendData.summary.inferredBillingEventCount ?? 0) > 0) && (
             <CostDataQualityNotice key={`${companyId}:${reportQueryFrom}:${reportQueryTo}`} companyId={companyId}
               from={from || undefined} to={to || undefined} reportKey={queryKeys.costs(companyId, reportQueryFrom, reportQueryTo)}
               unpricedCount={spendData.summary.unpricedEventCount} pendingCount={spendData.summary.pendingRunCount}
-              unknownBillingCount={spendData.summary.unknownBillingEventCount ?? 0} />
+              unknownBillingCount={spendData.summary.unknownBillingEventCount ?? 0}
+              inferredBillingCount={spendData.summary.inferredBillingEventCount ?? 0} />
           )}
         </div>
       ) : null}
@@ -755,7 +756,7 @@ export function Costs({
         ) : null}
 
         <TabsContent value="fast-responses" className="mt-4">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <FastResponseHistory companyId={companyId} from={from} to={to} />}</TabsContent>
-        <TabsContent value="issues" className="mt-4">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <CostByIssue companyId={companyId} from={from} to={to} />}</TabsContent>
+        <TabsContent value="issues" className="mt-4">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <CostByIssue companyId={companyId} from={from} to={to} subscriptionMonthlyTotals={subscriptions?.monthlyTotals} />}</TabsContent>
         <TabsContent value="decisions" className="mt-4">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <DecisionHistory companyId={companyId} from={from} to={to} />}</TabsContent>
         <TabsContent value="overview" className="mt-4 space-y-4">
           {showCustomPrompt ? (

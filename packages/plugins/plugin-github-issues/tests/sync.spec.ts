@@ -141,20 +141,20 @@ describe("inbound import", () => {
     expect((await env.issues())[0]!.description).toContain("changed in GitHub");
   });
 
-  it("routes agent:<role> labels and asks for a handoff while in progress", async () => {
+  it("routes agent:<role> labels and defers the handoff while a run is active", async () => {
     const env = await createEnv();
     env.fake.addIssue({ number: 1, title: "first", labels: ["paperclip"] });
     env.fake.addIssue({ number: 2, title: "second", labels: ["paperclip", "bug"] });
     await env.sync();
     const [first, second] = await env.issues();
-    await env.harness.ctx.issues.update(second!.id, { status: "in_progress" }, COMPANY);
+    await env.harness.ctx.issues.update(second!.id, { status: "in_progress", executionRunId: "run-1" } as never, COMPANY);
     env.fake.touch(1, { labels: ["paperclip", "agent:qa"] });
     env.fake.touch(2, { labels: ["paperclip", "agent:qa"] });
     await env.sync();
     const after = await env.issues();
     expect(after.find((i) => i.id === first!.id)!.assigneeAgentId).toBe("agent-qa");
     expect(after.find((i) => i.id === second!.id)!.assigneeAgentId).toBe("agent-dev");
-    expect((await env.comments(second!.id)).some((c) => c.body.includes("should hand off"))).toBe(true);
+    expect((await env.comments(second!.id)).some((c) => c.body.includes("automatically when the current run ends"))).toBe(true);
   });
 
   it("filters and routes by GitHub Project column (full body)", async () => {
@@ -257,6 +257,36 @@ describe("inbound import", () => {
     expect(await env.issues()).toHaveLength(1);
   });
 
+  it("does not hold a webhook behind a running sync; the sync applies the hint before it ends (paperclip#348)", async () => {
+    const env = await createEnv();
+    const original = env.fake.fetch.bind(env.fake);
+    let release!: () => void;
+    let reached!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const pollStarted = new Promise<void>((resolve) => { reached = resolve; });
+    let gated = true;
+    env.fake.fetch = (async (url: string, init?: unknown) => {
+      if (gated) {
+        gated = false;
+        reached();
+        await gate;
+      }
+      return original(url as never, init as never);
+    }) as typeof env.fake.fetch;
+    let syncDone = false;
+    const job = env.harness.runJob("github-issues-sync", { trigger: "schedule" }).then(() => { syncDone = true; });
+    await pollStarted;
+    // Before the fix the webhook waited for the lock and this await never returned.
+    seedIssue(env);
+    const payload = JSON.stringify({ action: "opened", issue: { number: 1 }, repository: { full_name: REPO, owner: { login: "acme" } } });
+    await env.plugin.definition.onWebhook!({ endpointKey: "github", headers: { "X-GitHub-Event": "issues" }, rawBody: payload, requestId: "during-sync" });
+    expect(syncDone).toBe(false);
+    expect(await env.issues()).toHaveLength(0);
+    release();
+    await job;
+    expect(await env.issues()).toHaveLength(1);
+  });
+
   it("resolves project item webhooks through the issue node id", async () => {
     const env = await createEnv({ labels: [], project: { number: 7, columns: ["Ready"] } });
     const gh = env.fake.addIssue({ number: 3, title: "moved" });
@@ -264,5 +294,38 @@ describe("inbound import", () => {
     const rawBody = JSON.stringify({ action: "edited", projects_v2_item: { content_node_id: gh.node_id, content_type: "Issue" }, organization: { login: "acme" } });
     await env.plugin.definition.onWebhook!({ endpointKey: "github", headers: { "X-GitHub-Event": "projects_v2_item" }, rawBody, requestId: "p" });
     expect(await env.issues()).toHaveLength(1);
+  });
+});
+
+describe("unchanged linked issues (#225)", () => {
+  const commentReads = (env: Awaited<ReturnType<typeof createEnv>>) =>
+    env.fake.requests.filter((r) => r.method === "GET" && /\/issues\/\d+\/comments/.test(r.url)).length;
+
+  it("skips linked issues GitHub did not change, leaving them to the reconcile window", async () => {
+    const env = await createEnv({ reconcileBatchSize: 1, importBody: "full" });
+    seedIssue(env, 1);
+    seedIssue(env, 2);
+    await env.sync();
+    expect(await env.issues()).toHaveLength(2);
+
+    env.fake.requests = [];
+    await env.sync();
+    // Only the one issue in the reconcile window is read again.
+    expect(commentReads(env)).toBe(1);
+
+    env.fake.addComment(1, "luiz", "Mais um detalhe.");
+    await env.sync();
+    const issue = (await env.issues()).find((i) => i.title.startsWith(`[${REPO}#1]`))!;
+    expect((await env.comments(issue.id)).some((c) => c.body.includes("Mais um detalhe."))).toBe(true);
+  });
+
+  it("still runs the full pass on every linked issue in a manual sync", async () => {
+    const env = await createEnv({ reconcileBatchSize: 1, importBody: "full" });
+    seedIssue(env, 1);
+    seedIssue(env, 2);
+    await env.sync();
+    env.fake.requests = [];
+    await env.harness.runJob("github-issues-sync", { trigger: "manual" });
+    expect(commentReads(env)).toBe(2);
   });
 });

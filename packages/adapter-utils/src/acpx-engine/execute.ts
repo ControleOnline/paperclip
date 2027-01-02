@@ -56,6 +56,8 @@ import { DUPLEX_CHANNEL_LOST_ERROR_CODE } from "../bridge-transport-contract.js"
 import {
   classifyToolDefinitionFailure,
   formatTerminalSessionFailure,
+  isInvalidProviderCredentialText,
+  classifyProviderCreditFailure,
   sanitizeTerminalSessionFailure,
   typedSessionFailureClientCapabilities,
   typedTerminalTurnResult,
@@ -153,6 +155,7 @@ import type {
 } from "./run-contracts.js";
 import { createRunResourceLedger } from "./run-resource-ledger.js";
 import { acpxAccountingModel } from "./accounting-model.js";
+import { createClaudeTranscriptUsageTracker, type ClaudeTranscriptUsageTracker } from "./claude-transcript-usage.js";
 import { settleAcpRun, type SettlementSteps } from "./settlement-sequence.js";
 import {
   runAttempt,
@@ -705,6 +708,33 @@ export function projectAcpxInheritedHostEnvironment(
     if (allowed) projected[key] = value;
   }
   return projected;
+}
+
+export const ACPX_MCP_TOKEN_ENV_PREFIX = "PAPERCLIP_ACPX_MCP_TOKEN_";
+
+/**
+ * Keep MCP bearer tokens out of the provider's argv (paperclip#177).
+ *
+ * claude-agent-acp forwards ACP `mcpServers` to the Claude CLI as an inline
+ * `--mcp-config <json>` argument. For a locally launched Claude agent, each
+ * header gets a `${PAPERCLIP_ACPX_MCP_TOKEN_<n>}` reference instead of the
+ * token; the CLI expands it from the launch environment, which only the owning
+ * user can read. The variable name matches the log redaction pattern ("token").
+ * Other agents and remote lanes receive the config over ACP stdio, so they keep
+ * the literal value.
+ */
+export function acpxMcpBearerEnvironment(
+  acpxAgent: string,
+  executionTargetIsRemote: boolean,
+  servers: readonly { token: string }[],
+): { env: Record<string, string>; headerToken: (index: number, token: string) => string } {
+  if (acpxAgent !== "claude" || executionTargetIsRemote) {
+    return { env: {}, headerToken: (_index, token) => token };
+  }
+  return {
+    env: Object.fromEntries(servers.map((server, index) => [`${ACPX_MCP_TOKEN_ENV_PREFIX}${index}`, server.token])),
+    headerToken: (index) => `\${${ACPX_MCP_TOKEN_ENV_PREFIX}${index}}`,
+  };
 }
 
 /**
@@ -2046,11 +2076,17 @@ async function buildRuntime(input: {
     url,
     connectionId,
   }));
-  const mcpServers: NonNullable<AcpRuntimeOptions["mcpServers"]> = runtimeMcpServers.map((server) => ({
+  // The Claude ACP bridge hands `mcpServers` to the Claude CLI as an inline
+  // `--mcp-config <json>` argument, so a literal bearer would be readable by
+  // every local user through `ps` / `/proc/<pid>/cmdline` (paperclip#177).
+  // On the local lane the header carries a `${VAR}` reference that the CLI
+  // expands from its own environment (owner-only `/proc/<pid>/environ`).
+  const mcpBearerEnvironment = acpxMcpBearerEnvironment(acpxAgent, executionTargetIsRemote, runtimeMcpServers);
+  const mcpServers: NonNullable<AcpRuntimeOptions["mcpServers"]> = runtimeMcpServers.map((server, index) => ({
     type: "http",
     name: server.name,
     url: server.url,
-    headers: [{ name: "Authorization", value: `Bearer ${server.token}` }],
+    headers: [{ name: "Authorization", value: `Bearer ${mcpBearerEnvironment.headerToken(index, server.token)}` }],
   }));
   // Resolve the wall-clock timeout through the shared execution-target
   // resolver so sandbox-backed runs pick up the 4h backstop default while
@@ -2157,6 +2193,8 @@ async function buildRuntime(input: {
   if (acpxAgent === "claude" && mcpServers.length > 0 && !env.MCP_TOOL_TIMEOUT) {
     env.MCP_TOOL_TIMEOUT = String(ACPX_CLAUDE_MCP_TOOL_TIMEOUT_MS);
   }
+  // Applied last so adapter config cannot shadow the run-scoped MCP bearers.
+  Object.assign(env, mcpBearerEnvironment.env);
   // Gemini CLI reads GEMINI_MODEL when creating each ACP session. Its ACP
   // implementation supports set_model, but not set_config_option; configure
   // the selected model before startup without changing the transport.
@@ -3503,6 +3541,12 @@ function usageBreakdownsEqual(
     asNumber(left.thoughtTokens, 0) === asNumber(right.thoughtTokens, 0) &&
     asNumber(left.totalTokens, 0) === asNumber(right.totalTokens, 0)
   );
+}
+
+function breakdownHasTokens(breakdown: AcpRuntimeUsageBreakdown | null): boolean {
+  if (!breakdown) return false;
+  return asNumber(breakdown.inputTokens, 0) > 0 || asNumber(breakdown.outputTokens, 0) > 0
+    || asNumber(breakdown.cachedReadTokens, 0) > 0 || asNumber(breakdown.cachedWriteTokens, 0) > 0;
 }
 
 function usdCostAmount(cost: AcpRuntimeUsageCost | null | undefined): number | null {
@@ -5140,6 +5184,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       };
       let eventBreakdown: AcpRuntimeUsageBreakdown | null = null;
       let eventCostUsd: number | null = null;
+      // claude-agent-acp's in-turn usage_update carries only context occupancy.
+      // The session transcript holds the billed usage of each provider call, so
+      // checkpoints stay non-zero when the run ends before the prompt response (#185).
+      let transcriptUsage: ClaudeTranscriptUsageTracker | null = null;
       // Receipt persistence is fallible; retain the provider evidence before
       // calling the sink so the failure result can still return it to the host.
       let observedUsage: Pick<AdapterExecutionResult, "usage" | "usageBasis" | "costUsd" | "usageComplete"> = { usageComplete: false };
@@ -5237,6 +5285,16 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // attributed to this run alone.
         preTurnStatus = await readRuntimeStatus(runtime, sessionHandle);
         accountingModel = acpxAccountingModel(prepared.requestedModel, preTurnStatus, null);
+        if (prepared.acpxAgent === "claude") {
+          const claudeHome = prepared.env.HOME || os.homedir();
+          transcriptUsage = createClaudeTranscriptUsageTracker({
+            configDir: prepared.env.CLAUDE_CONFIG_DIR || path.join(claudeHome, ".claude"),
+            cwd: prepared.cwd,
+            sessionId: () => sessionHandle.backendSessionId ?? null,
+            startedAtMs: Date.now(),
+          });
+          await transcriptUsage.prime();
+        }
         // The prepare phase (prompt build + usage snapshot) finished; the turn
         // phase starts next.
         await emitPhase("prepare_turn", preparePhaseStart, "ok");
@@ -5256,7 +5314,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // classifier. Redact before bounding so partial secrets cannot leak.
         activeTurnFailureHandler = (failure: AcpxTerminalSessionFailure) => {
           terminalFailureClassification = classifyToolDefinitionFailure(failure)
-            ?? deps.classifyTerminalSessionFailure?.(failure, new Date(now())) ?? null;
+            ?? deps.classifyTerminalSessionFailure?.(failure, new Date(now()))
+            ?? classifyProviderCreditFailure(failure) ?? null;
           terminalSessionFailure = sanitizeTerminalSessionFailure(
             failure, prepared.env, ctx.authToken, parseObject(ctx.config.env),
           );
@@ -5463,7 +5522,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             if (event.type === "status" && event.tag === "usage_update") {
               eventBreakdown = event.breakdown ?? eventBreakdown;
               eventCostUsd = usdCostAmount(event.cost) ?? eventCostUsd;
-              const checkpoint = summarizeAcpxTurnUsage({ preStatus: preTurnStatus, postStatus: null, eventBreakdown, eventCostUsd });
+              const transcriptBreakdown = transcriptUsage && !breakdownHasTokens(eventBreakdown)
+                ? await transcriptUsage.poll() : null;
+              const checkpoint = summarizeAcpxTurnUsage({ preStatus: preTurnStatus, postStatus: null,
+                eventBreakdown: transcriptBreakdown ?? eventBreakdown, eventCostUsd });
               observedUsage = { usage: checkpoint.usage ?? undefined, costUsd: checkpoint.costUsd, usageBasis: "per_run", usageComplete: false };
               await ctx.onUsage?.({ ...billingFields, usage: checkpoint.usage ?? undefined, costUsd: checkpoint.costUsd,
                 model: accountingModel, usageBasis: "per_run", complete: false });
@@ -5572,12 +5634,22 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // Read usage before the settlement can discard runtime state.
         const postTurnStatus = await readRuntimeStatus(runtime, sessionHandle);
         accountingModel = acpxAccountingModel(prepared.requestedModel, preTurnStatus, postTurnStatus);
-        const turnUsage = summarizeAcpxTurnUsage({
+        let turnUsage = summarizeAcpxTurnUsage({
           preStatus: preTurnStatus,
           postStatus: postTurnStatus,
           eventBreakdown,
           eventCostUsd,
         });
+        // No receipt reached the runtime (failed, cancelled, or lost turn):
+        // settle the billed usage the transcript recorded rather than zero.
+        if (!turnUsage.usage && transcriptUsage) {
+          const transcriptBreakdown = await transcriptUsage.poll({ force: true });
+          if (transcriptBreakdown) {
+            const recovered = summarizeAcpxTurnUsage({ preStatus: null, postStatus: null,
+              eventBreakdown: transcriptBreakdown, eventCostUsd: null });
+            turnUsage = { ...turnUsage, usage: recovered.usage, usageDetail: recovered.usageDetail };
+          }
+        }
         // An interrupted stream is provisional unless the runtime supplies its
         // post-terminal receipt. An in-stream usage_update alone cannot close it.
         const usageComplete = !channelLost && (turnSucceeded || postTurnStatus?.usage != null);
@@ -5663,7 +5735,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               : toolStalled
                 ? (stalledTool ? ACPX_TOOL_STALLED_ERROR_CODE : ACPX_TURN_STALLED_ERROR_CODE)
                 : terminal.status === "failed"
-                  ? classifiedFailure?.errorCode ?? "acpx_turn_failed"
+                  ? classifiedFailure?.errorCode
+                    ?? (isInvalidProviderCredentialText(errorMessage) ? "acpx_auth_required" : "acpx_turn_failed")
                   : null,
           ...(classifiedFailure?.errorFamily ? { errorFamily: classifiedFailure.errorFamily } : {}),
           ...(classifiedFailure?.retryNotBefore ? { retryNotBefore: classifiedFailure.retryNotBefore } : {}),

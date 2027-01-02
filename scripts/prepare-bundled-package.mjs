@@ -28,7 +28,13 @@ function workspaceVersions() {
   return workspaceVersionsCache;
 }
 
-export function materializePublishManifest(pkg) {
+// Staging verifiers (verify-grok/cursor-npm-install) give every staged package one
+// release version without rewriting source manifests, as release.sh does in place.
+// They set PAPERCLIP_PUBLISH_WORKSPACE_VERSION so "workspace:" specs resolve to the
+// version actually staged, not the dependency's untouched source version.
+export const PUBLISH_WORKSPACE_VERSION_ENV = "PAPERCLIP_PUBLISH_WORKSPACE_VERSION";
+
+export function materializePublishManifest(pkg, { workspaceVersion = process.env[PUBLISH_WORKSPACE_VERSION_ENV] || undefined } = {}) {
   const publishConfig = pkg.publishConfig ?? {};
   const publishManifest = { ...pkg };
 
@@ -43,7 +49,7 @@ export function materializePublishManifest(pkg) {
         if (typeof specifier !== "string" || !specifier.startsWith("workspace:")) return [name, specifier];
         const range = specifier.slice("workspace:".length);
         const prefix = range === "^" || range === "~" ? range : "";
-        return [name, `${prefix}${workspaceVersions().get(name) ?? pkg.version}`];
+        return [name, `${prefix}${workspaceVersion ?? workspaceVersions().get(name) ?? pkg.version}`];
       }),
     );
   }

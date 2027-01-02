@@ -5,6 +5,8 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type CommandRunner,
+  assertFreeDiskSpace,
+  assertSourceBuildToolchain,
   installCommand,
   installGitPayload,
   resolveGitHubRef,
@@ -42,6 +44,8 @@ describe("managed install commands", () => {
       PAPERCLIP_HOME: path.join(root, "home", ".paperclip"),
       PATH: "/usr/bin:/bin",
       SHELL: "/bin/bash",
+      // CI temp dirs can be small; the free-space gate has its own tests.
+      PAPERCLIP_UPDATE_MIN_FREE_GB: "0",
     };
     fs.mkdirSync(process.env.HOME!, { recursive: true });
     vi.spyOn(console, "log").mockImplementation(() => undefined);
@@ -248,6 +252,60 @@ describe("managed install commands", () => {
     }
     const uiPackCall = buildCalls.find(([file, , options]) => file === "corepack" && options?.env?.PAPERCLIP_RELEASE_REUSE_UI_DIST === "1");
     expect(uiPackCall).toBeDefined();
+  });
+
+  it("refuses to download a payload when the disk is nearly full (#199)", () => {
+    const statfs = () => ({ bavail: 1024, bsize: 1024 * 1024 }); // 1 GB free
+    expect(() => assertFreeDiskSpace(root, {}, statfs)).toThrow(/Not enough free disk space.*1\.0 GB free.*at least 6 GB/);
+    expect(() => assertFreeDiskSpace(root, { PAPERCLIP_UPDATE_MIN_FREE_GB: "0.5" }, statfs)).not.toThrow();
+    expect(() => assertFreeDiskSpace(root, { PAPERCLIP_UPDATE_MIN_FREE_GB: "0" }, () => ({ bavail: 0, bsize: 0 }))).not.toThrow();
+  });
+
+  it("checks free disk space before downloading a git payload (#199)", async () => {
+    process.env.PAPERCLIP_UPDATE_MIN_FREE_GB = String(Number.MAX_SAFE_INTEGER);
+    const runCommand = vi.fn();
+    const paths = resolveInstallStorePaths();
+    initializeInstallStore(paths);
+    await expect(installGitPayload("ControleOnline/paperclip", "f".repeat(40), runCommand, paths)).rejects.toThrow(/Not enough free disk space/);
+    expect(runCommand).not.toHaveBeenCalled();
+  });
+
+  it("fails a source build up front when the runner needs cargo and the host has none (#199)", () => {
+    const checkout = path.join(root, "checkout");
+    fs.mkdirSync(path.join(checkout, "packages", "paperclip-runner", "runner"), { recursive: true });
+    expect(() => assertSourceBuildToolchain(checkout, { PATH: "" }, "abc123")).not.toThrow();
+    fs.writeFileSync(path.join(checkout, "packages", "paperclip-runner", "runner", "Cargo.toml"), "[workspace]\n");
+    expect(() => assertSourceBuildToolchain(checkout, { PATH: "" }, "abc123")).toThrow(/payload-abc123.*cargo|cargo.*payload-abc123/s);
+    expect(() => assertSourceBuildToolchain(checkout, { PATH: "", PAPERCLIP_RELEASE_RUNNER_ARTIFACTS_DIR: "/artifacts" }, "abc123")).not.toThrow();
+    const bin = path.join(root, "bin");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "cargo"), "#!/bin/sh\n", { mode: 0o755 });
+    expect(() => assertSourceBuildToolchain(checkout, { PATH: bin }, "abc123")).not.toThrow();
+  });
+
+  it("keeps the full source build output and points the failure at it (#199)", async () => {
+    const sha = "9".repeat(40);
+    const base = createGitCheckoutRunCommand(sha);
+    const runCommand = vi.fn(async (file: string, args: string[], options?: Parameters<CommandRunner>[2]) => {
+      if (file === "bash") {
+        const error = new Error("Command failed: bash scripts/build-npm.sh (exited with code 1)") as Error & { stdout?: string; stderr?: string };
+        error.stdout = "building packages...\n";
+        error.stderr = "sh: 1: pnpm: not found\n";
+        throw error;
+      }
+      return base(file, args, options);
+    });
+    const paths = resolveInstallStorePaths();
+    initializeInstallStore(paths);
+    const failure = await installGitPayload("ControleOnline/paperclip", sha, runCommand, paths).catch((error: Error) => error);
+    expect(failure).toBeInstanceOf(Error);
+    const logPath = /Build log: (.+)$/m.exec((failure as Error).message)?.[1];
+    expect(logPath).toBeDefined();
+    const log = fs.readFileSync(logPath!, "utf8");
+    expect(log).toContain("$ corepack pnpm install --frozen-lockfile");
+    expect(log).toContain("$ bash scripts/build-npm.sh");
+    expect(log).toContain("building packages...");
+    expect(log).toContain("sh: 1: pnpm: not found");
   });
 
   it("resolves the complete server workspace dependency closure in dependency order", () => {

@@ -987,6 +987,8 @@ export interface Issue {
   executionPolicy?: IssueExecutionPolicy | null;
   executionState?: IssueExecutionState | null;
   monitorNextCheckAt?: Date | null;
+  /** agents-brain-community#678: set for plugins: a recovery action holds this task's execution. */
+  executionHeld?: boolean;
   monitorLastTriggeredAt?: Date | null;
   monitorAttemptCount?: number;
   monitorNotes?: string | null;

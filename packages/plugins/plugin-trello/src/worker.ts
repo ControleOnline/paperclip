@@ -3,6 +3,7 @@ import { createTrelloClient } from "./auth.js";
 import { connectorInstanceId, parseConfig, type TrelloConnectorConfig } from "./config.js";
 import { HealthStore, LinkStore, emptyHealth, recordError } from "./link-store.js";
 import { PLUGIN_ID, SYNC_JOB_KEY } from "./manifest.js";
+import { unusableRoutingTargets } from "./routing.js";
 import { SyncEngine } from "./sync-engine.js";
 import type { FetchLike, RateLimiter } from "./trello-client.js";
 
@@ -133,7 +134,10 @@ export function createTrelloPlugin(options: TrelloPluginOptions = {}) {
         const parsed = parseConfig(await ctx.config.get(companyId));
         const instanceId = connectorInstanceId(companyId, parsed.config);
         const health = parsed.config.board ? await new HealthStore(ctx, companyId, instanceId).read() : emptyHealth(instanceId);
-        return { enabled: parsed.config.enabled, configErrors: parsed.errors, configWarnings: parsed.warnings, health };
+        // #287: configured targets that cannot take work, read live so the panel shows them before the next poll.
+        const agents = (await ctx.agents.list({ companyId, limit: 500 })).map((a) => ({ id: a.id, name: a.name, urlKey: a.urlKey, status: a.status }));
+        const routingTargetWarnings = unusableRoutingTargets(parsed.config, agents);
+        return { enabled: parsed.config.enabled, configErrors: parsed.errors, configWarnings: parsed.warnings, routingTargetWarnings, health };
       });
 
       ctx.data.register("links", async (params) => {

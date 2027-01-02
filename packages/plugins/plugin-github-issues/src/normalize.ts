@@ -104,6 +104,7 @@ export function normalizeIssue(raw: GitHubRawIssue, repository: string, config: 
       projectItemId: project?.itemId ?? null,
       milestone: raw.milestone?.title ?? null,
       stateMapped: state.mapped,
+      parentKey: parentKeyOf(raw.parent_issue_url),
     },
   };
 }
@@ -120,6 +121,7 @@ export function normalizeComment(raw: GitHubRawComment, serviceAccountLogin: str
   return {
     externalCommentId: String(raw.id),
     actor,
+    authorAssociation: typeof raw.author_association === "string" ? raw.author_association.toUpperCase() : null,
     body: neutralizeMentions(typeof raw.body === "string" ? raw.body : ""),
     url: raw.html_url ?? null,
     createdAt: iso(raw.created_at),
@@ -133,4 +135,10 @@ export function toPaperclipPriority(priority: number | null): "critical" | "high
   if (priority === 1) return "high";
   if (priority === 2) return "medium";
   return "low";
+}
+
+/** paperclip#385: "owner/repo#n" of a REST parent_issue_url, or null. */
+export function parentKeyOf(url: string | null | undefined): string | null {
+  const match = url ? /\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(url) : null;
+  return match ? `${match[1]}#${match[2]}` : null;
 }

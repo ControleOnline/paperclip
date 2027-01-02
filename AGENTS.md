@@ -22,6 +22,8 @@ Read the doc that matches your change before you start:
 | Schema, migrations, DB clients | `doc/DATABASE.md` |
 | An Apps catalog connection | `doc/connections/CONNECTOR-PLAYBOOK.md` (the canonical connection authoring runbook) |
 | Anything under `ui/` | `DESIGN.md` |
+| GitHub Issues plugin human ownership / Working capture | [docs/technical/Human-Ownership-Working-Plugin.md](docs/technical/Human-Ownership-Working-Plugin.md) |
+| Local `claude-local` runs on the orchestrator host (build/test/install guard) | [docs/technical/Host-Command-Guard.md](docs/technical/Host-Command-Guard.md) |
 
 ### Scoped repository rules
 
@@ -65,6 +67,32 @@ Greptile setup.
 - `doc/`: operational and product docs
 - `doc/plans/`: dated repo plan docs, named `YYYY-MM-DD-slug.md`. A plan for a Paperclip issue goes in the issue's `plan` document instead.
 - `rules/`: scoped repository rules (see section 2)
+- `docs/technical/`: technical documentation of internal subsystems (e.g. plugin ownership rules)
+
+## Documentação (navegação humana)
+
+| Categoria | Destino |
+| --- | --- |
+| Home do módulo | https://github.com/ControleOnline/paperclip |
+| Documentação técnica interna | [docs/technical/](docs/technical/) |
+
+### Por categoria — Governança / Plugin
+
+| Página | O que documenta |
+| --- | --- |
+| [Human Ownership in Working](docs/technical/Human-Ownership-Working-Plugin.md) | Regras do plugin-github-issues para não capturar Working com humano, hand-on do orquestrador e handback explícito |
+
+### Por categoria — Execução local / Runtime
+
+| Página | O que documenta |
+| --- | --- |
+| [Host Command Guard](docs/technical/Host-Command-Guard.md) | Guard de `claude-local` que recusa install/build/typecheck/lint/testes no host do orquestrador (exit 126, validação no CI), setting `hostCommandGuard` fail-closed e limites conhecidos |
+
+### Módulos relacionados
+
+| Módulo | Entrada |
+| --- | --- |
+| agents-brain-community | https://github.com/ControleOnline/agents-brain-community |
 
 ## 4. Dev Setup
 

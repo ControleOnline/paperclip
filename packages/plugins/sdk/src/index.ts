@@ -269,6 +269,8 @@ export type {
   PluginSkillsClient,
   PluginCompaniesClient,
   PluginIssuesClient,
+  PluginPendingToolAction,
+  PluginToolActionApprovalResult,
   PluginIssueMutationActor,
   PluginIssueRelationsClient,
   PluginIssueRelationSummary,

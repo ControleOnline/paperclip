@@ -27,7 +27,10 @@ it.skipIf(pendingDependabotLock).each(['valid', 'unknown-lock', 'changed-patch',
         expect(createHash('sha256').update(await readFile(lock)).digest('hex')).toBe(policy.outputSha256);
         await writeFile(lock, committed);
       }
-      if (committedHash === policy.outputSha256) {
+      // A trusted lock admitted exactly (refreshReportLock's no-correction path)
+      // has inputSha256 === outputSha256 and an empty patch: nothing to reverse.
+      const corrects = policy.inputSha256 !== policy.outputSha256;
+      if (corrects && committedHash === policy.outputSha256) {
         execFileSync('git', ['apply', '--reverse', path.join(relative, 'report-lock.patch')], { cwd: root });
       }
       const input = await readFile(lock);
@@ -35,8 +38,10 @@ it.skipIf(pendingDependabotLock).each(['valid', 'unknown-lock', 'changed-patch',
       await writeFile(lock, variant === 'unknown-lock' ? 'unknown\n' : input);
       if (variant === 'changed-patch') await writeFile(path.join(relative, 'report-lock.patch'), 'changed');
       if (variant === 'wrong-output') { policy.outputSha256 = '0'.repeat(64); await writeFile(path.join(relative, 'report-lock.json'), JSON.stringify(policy)); }
-      if (variant === 'valid') {
-        expect(await prepareReportLock(root)).toBe('reviewed-correction');
+      if (variant === 'valid' || (!corrects && variant === 'changed-patch')) {
+        // Without a correction the patch is never consulted, so a changed patch
+        // cannot alter the already-reviewed lock.
+        expect(await prepareReportLock(root)).toBe(corrects ? 'reviewed-correction' : 'already-reviewed');
         expect(createHash('sha256').update(await readFile(lock)).digest('hex')).toBe(policy.outputSha256);
         expect(await prepareReportLock(root)).toBe('already-reviewed');
         const reviewed = parse(await readFile(lock, 'utf8'));
