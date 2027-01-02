@@ -19,7 +19,7 @@ const { working, ready, backlog, blocked, inReview, deploy, deployHlg, done } = 
 
 describe("board-machine: regras do Luiz (paperclip#348)", () => {
   it("every rule of the issue has a stable ruleId", () => {
-    expect(Object.keys(BOARD_RULES)).toHaveLength(18);
+    expect(Object.keys(BOARD_RULES)).toHaveLength(19);
     for (const id of Object.keys(BOARD_RULES)) expect(id).toMatch(/^R\d{2}-[a-z0-9-]+$/);
   });
 

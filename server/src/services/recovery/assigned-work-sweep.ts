@@ -81,8 +81,11 @@ const UNCHANGED_REFUSAL_CHAIN = 9;
  * that never wakes it (agents-brain-community#726). It is woken once this long
  * after that run finished, then at doubling intervals up to
  * UNCHANGED_REFUSAL_MAX_WAIT_MS, counted over ORPHANED_NO_MONITOR_LOOKBACK_MS.
+ * Ten minutes is about one CI run: at 60 the pipeline spent an hour idle per
+ * hand-off that ended on a CI wait (39 such gaps on 2027-01-02), while runs
+ * take 1-3 minutes. Doubling keeps a truly stuck task to ~6 wakes a day.
  */
-export const ORPHANED_NO_MONITOR_WAIT_MS = 60 * 60_000;
+export const ORPHANED_NO_MONITOR_WAIT_MS = 10 * 60_000;
 export const ORPHANED_NO_MONITOR_LOOKBACK_MS = 24 * 60 * 60_000;
 export const ORPHANED_NO_MONITOR_WAKE = "orphaned_no_monitor";
 

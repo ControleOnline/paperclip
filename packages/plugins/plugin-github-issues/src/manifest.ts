@@ -316,6 +316,14 @@ const manifest: PaperclipPluginManifestV1 = {
           statusDrift: { type: "string", enum: ["fix", "alert", "off"], default: "fix", title: "Status drift with GitHub", description: "fix: write the missed status to GitHub (or read GitHub back) and alert only what is left. alert: only alert. off: do not check." },
         },
       },
+      stallMinutes: {
+        type: "number",
+        default: 120,
+        minimum: 0,
+        title: "Stalled task to Blocked (minutes)",
+        description: "A task in progress, in review or blocked with no run, comment, status or label change for longer than this (the connector's own writes do not count) goes to Blocked on GitHub and in Paperclip with a comment on both sides, and frees its slot for the next Ready issue. Any role. 0 = off (paperclip#362).",
+        "x-paperclip-section": "import",
+      },
       packages: {
         type: "object",
         title: "Packages of sibling issues",

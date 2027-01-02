@@ -172,7 +172,7 @@ async function listCandidates(db: Db, scope: { companyId?: string }): Promise<Ca
  * yet. The last one keeps a readmission from a previous sweep holding its slot
  * until it starts, so a second task never opens beside it.
  */
-async function activeIssueIds(db: Db, companyId: string, agentId: string): Promise<Set<string>> {
+export async function activeIssueIds(db: Db, companyId: string, agentId: string): Promise<Set<string>> {
   const active = await listActiveIssueIdsForAgent(db, agentId);
   const rows = await db.execute(sql`
     select i.id from issues i

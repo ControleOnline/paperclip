@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { adfPlainText, adfToMarkdown, textToAdf, type AdfNode } from "../src/adf.js";
+import { adfCommentProblems } from "./adf-schema.js";
 
 const t = (text: string, marks?: AdfNode["marks"]): AdfNode => ({ type: "text", text, ...(marks ? { marks } : {}) });
 const p = (...content: AdfNode[]): AdfNode => ({ type: "paragraph", content });
@@ -85,5 +86,40 @@ describe("adfToMarkdown", () => {
     expect(adf.content).toHaveLength(2);
     expect(adf.content?.[0]?.content?.some((n) => n.marks?.[0]?.type === "link")).toBe(true);
     expect(adfPlainText(adf)).toContain("Second paragraph");
+  });
+});
+
+describe("textToAdf output against the ADF schema (#112)", () => {
+  it("puts version 1 on the doc root, never under attrs", () => {
+    const adf = textToAdf("Moved to review.\n\nPaperclip issue CON-1\n[pc-jira-sync:x]") as unknown as Record<string, unknown>;
+    expect(adf.type).toBe("doc");
+    expect(adf.version).toBe(1);
+    expect(adf.attrs).toBeUndefined();
+    expect(adfCommentProblems(adf)).toEqual([]);
+  });
+
+  it.each([
+    ["plain text", "done"],
+    ["links and line breaks", "Line one\nsee https://x.test/a\n\nSecond paragraph"],
+    ["whitespace-only lines inside and between paragraphs", "a\n   \nb\n\n \t \n\nc"],
+    ["only blank lines", "\n\n\n   \n\n"],
+    ["empty string", ""],
+    ["control characters only", "\u0001\u0002"],
+    ["a line that is only a URL", "https://x.test/only"],
+    ["CRLF line endings", "one\r\ntwo\r\n\r\nthree"],
+    ["a body over the size limit", `${"x".repeat(40_000)}\n\nfooter`],
+  ])("emits a valid document for %s", (_label, text) => {
+    const adf = textToAdf(text);
+    expect(adfCommentProblems(adf)).toEqual([]);
+    for (const block of adf.content ?? []) expect(block.content?.length ?? 0).toBeGreaterThan(0);
+  });
+
+  it("the schema check rejects the old shape Jira refused", () => {
+    const old = { type: "doc", attrs: { version: 1 }, content: [{ type: "paragraph", content: [] }] };
+    expect(adfCommentProblems(old)).toEqual(expect.arrayContaining([
+      'doc: unexpected property "attrs"',
+      "doc: version must be 1 on the root",
+      "doc.content[0]: paragraph must not be empty",
+    ]));
   });
 });

@@ -130,6 +130,26 @@ describe("issue validators", () => {
     });
   });
 
+  it("requires an audited note to close pending review cards with a decision", () => {
+    expect(
+      stalledReviewDecisionSchema.safeParse({
+        action: "approve",
+        closePendingInteractions: true,
+      }).success,
+    ).toBe(false);
+    expect(
+      stalledReviewDecisionSchema.parse({
+        action: "approve",
+        closePendingInteractions: true,
+        note: "Item 2 is out of scope.",
+      }),
+    ).toEqual({
+      action: "approve",
+      closePendingInteractions: true,
+      note: "Item 2 is out of scope.",
+    });
+  });
+
   it("passes real line breaks through unchanged", () => {
     const parsed = createIssueSchema.parse({
       title: "Follow up PR",

@@ -14326,6 +14326,7 @@ export function issueRoutes(
         companyId: issue.companyId,
         action: req.body.action,
         note: req.body.note,
+        closePendingInteractions: req.body.closePendingInteractions,
         actor: {
           userId: actor.actorId,
           runId: actor.runId,

@@ -10,6 +10,7 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
 import { InboxAgentPolicyControl } from "@/components/InboxAgentPolicyControl";
+import { ChangePasswordCard } from "@/components/ChangePasswordCard";
 import { ProductAnalyticsSetting } from "@/components/ProductAnalyticsSetting";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Card } from "@/components/ui/card";
@@ -288,6 +289,8 @@ export function ProfileSettings() {
             </Button>
           </div>
         </form>
+
+        <ChangePasswordCard />
 
         <InboxAgentPolicyControl companyId={selectedCompanyId} />
 

@@ -13,7 +13,7 @@ import {
   type RuleId,
   type TaskStatus,
 } from "./board-machine.js";
-import { normalizeName, type GitHubConnectorConfig } from "./config.js";
+import { DEFAULT_STALL_MINUTES, normalizeName, type GitHubConnectorConfig } from "./config.js";
 import { designPolicyOf } from "./design.js";
 import { assignedHumans } from "./human-ownership.js";
 import { findAgentByName, findAgentForLabelName, type RoutableAgent } from "./routing.js";
@@ -58,6 +58,7 @@ export function boardConfigFromConnector(config: GitHubConnectorConfig, agents: 
     publication: config.boardMachine?.publication ?? DEFAULT_PUBLICATION,
     backlogPromotion: { enabled: config.backlogPromotion.enabled },
     design: designPolicyOf(config),
+    stallMinutes: config.stallMinutes ?? DEFAULT_STALL_MINUTES,
   });
 }
 
@@ -72,9 +73,10 @@ export function isExecutionHeld(issue: Issue): boolean {
   return Boolean((issue as { executionHeld?: boolean }).executionHeld);
 }
 
-export function boardTask(issue: Issue, roles: Map<string, string>): BoardTask {
+export function boardTask(issue: Issue, roles: Map<string, string>, lastActivityAt?: string | null): BoardTask {
   const monitor = (issue as { monitorNextCheckAt?: Date | string | null }).monitorNextCheckAt;
   return {
+    ...(lastActivityAt ? { lastActivityAt } : {}),
     id: issue.id,
     status: issue.status as TaskStatus,
     assigneeRole: issue.assigneeAgentId ? roles.get(issue.assigneeAgentId) ?? issue.assigneeAgentId : null,
@@ -113,6 +115,8 @@ export interface ShadowRead {
    * reading it made the log report cards in columns they had left days ago.
    */
   pendingMoves?: ReadonlyMap<string, string>;
+  /** paperclip#362: issue id -> ISO time of its last real activity (activity clock). */
+  activity?: ReadonlyMap<string, string>;
 }
 
 export function boardStateFromRead(read: ShadowRead): BoardState {
@@ -133,10 +137,64 @@ export function boardStateFromRead(read: ShadowRead): BoardState {
       labels: task.labels.map(normalizeName),
       humanAssignees: cardHumans(read.config, task, link),
       parentKey: task.envelope.parentKey ?? null,
-      task: issue ? boardTask(issue, read.roles) : null,
+      task: issue ? boardTask(issue, read.roles, read.activity?.get(issue.id) ?? null) : null,
     };
   });
   return { now: read.now, items };
+}
+
+/**
+ * paperclip#362 activity clock: when the plugin last saw real activity on a
+ * task. The host's updatedAt/lastActivityAt move with the plugin's own writes
+ * (hand-offs, wakes, mirrored fields), so the clock only advances when what
+ * agents and people change moves: status, the card's agent:/rc labels, the person on the
+ * task, a run id, or a person's GitHub comment. Paperclip comments by an agent
+ * or a person (a run always leaves one) are checked for the stall candidates only.
+ */
+export interface ActivityClock {
+  fp: string;
+  at: string;
+}
+
+export function activityFingerprint(issue: Issue, task: ExternalTask | null, link: TaskLink | null): string {
+  const run = (issue as { activeRun?: { id?: string } | null }).activeRun?.id ?? null;
+  return JSON.stringify([
+    issue.status,
+    issue.assigneeUserId ?? null,
+    issue.executionRunId ?? null,
+    issue.checkoutRunId ?? null,
+    run,
+    task ? [...task.labels].map(normalizeName).filter(agentLabel).sort() : [],
+    link?.humanCommentCount ?? 0,
+  ]);
+}
+
+/**
+ * Labels agents and people decide (stage, gates, RC). The plugin's own labels
+ * (write-back status labels, design not applicable) follow a status or an
+ * admission and are left out.
+ */
+function agentLabel(label: string): boolean {
+  return (label.startsWith("agent:") || label.startsWith("rc/")) && !/nao-aplicavel|not-applicable/.test(label);
+}
+
+/** The clock after one read: kept while the fingerprint holds, now when it moved; first sight = the host's last activity. */
+export function advanceActivityClock(prev: ActivityClock | undefined, issue: Issue, fp: string, now: string): ActivityClock {
+  if (prev && prev.fp === fp) return prev;
+  if (prev) return { fp, at: now };
+  const host = (issue as { lastActivityAt?: Date | string | null }).lastActivityAt ?? (issue as { updatedAt?: Date | string | null }).updatedAt ?? null;
+  return { fp, at: iso(host) ?? now };
+}
+
+/** Latest Paperclip comment by an agent or a person (the plugin's own comments carry no author). */
+export function lastRealCommentAt(comments: Array<{ authorAgentId: string | null; authorUserId: string | null; createdAt: Date | string }>): string | null {
+  let best: string | null = null;
+  for (const c of comments) {
+    if (!c.authorAgentId && !c.authorUserId) continue;
+    const at = iso(c.createdAt);
+    if (at && (!best || at > best)) best = at;
+  }
+  return best;
 }
 
 export interface ShadowReport {
