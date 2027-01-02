@@ -2203,6 +2203,7 @@ export class SyncEngine {
     recordSeenHumans(this.deps.config, link, task);
     await this.links.save(link);
     if (designNa) await this.applyDesignNotApplicable(link, issue, task, designNa);
+    await this.applyRouteStageLabel(link, task, route);
     await this.reportRouting(link, issue, route);
     try {
       await this.outbound.postBacklink(link, issue);
@@ -2222,6 +2223,43 @@ export class SyncEngine {
       metadata: { connectorInstanceId: this.instanceId, providerKey: PROVIDER_KEY, linkId: link.id, externalTaskId: task.externalId, externalKey: task.externalKey, routedBy: route.ruleKind, idempotencyKey: this.originId(task.externalId) },
     });
     return existing ? "linked_existing" : "created";
+  }
+
+  /**
+   * paperclip#448: a card admitted by the repository rule (governance and
+   * internal software -> CTO) got the assignment and, at the hand-on, the
+   * Working column, but no stage label: label routing could not see it and
+   * column and label drifted apart (paperclip#306, #335, both [Pacote]
+   * trackers). The admission now writes the owner's stage label together with
+   * the assignment. A card that already has a stage label is left alone (no
+   * duplicate), DevOps is never labelled here (R07 clears a stray
+   * agent:devops without the gates) and human/deploy columns are not touched.
+   */
+  private async applyRouteStageLabel(link: TaskLink, task: ExternalTask, route: RoutingDecision): Promise<void> {
+    if (route.ruleKind !== "repository" || !route.agentId || !outboundAllowed(this.deps.config)) return;
+    if (task.state.category !== "active" || this.humanOwner(task)) return;
+    if (stageRoles(task.labels).length > 0) return;
+    const agents = await this.agentList();
+    const role = agentRoles(agents).get(route.agentId);
+    if (!role || role === "devops") return;
+    const key = `${link.id}:route-stage-label`;
+    if (link.outboundKeys.includes(key)) return;
+    const label = `agent:${role}`;
+    try {
+      await this.deps.client.addLabels(link.repository, link.number, [label]);
+    } catch (error) {
+      recordError(this.health, { ...errorOf(error), message: `stage label ${link.externalKey}: ${errorOf(error).message}`, at: this.nowIso() });
+      return;
+    }
+    link.outboundKeys.push(key);
+    // The label now routes the card to the same agent: record that decision,
+    // so the next poll sees no new routing (no second wake, no reassignment).
+    const labelled: ExternalTask = { ...task, labels: [...task.labels, label] };
+    const next = resolveRoute(labelled, this.deps.config, agents);
+    if (next.agentId === route.agentId) link.routing = { ruleKind: next.ruleKind, agentId: route.agentId, fingerprint: next.fingerprint };
+    link.signalFingerprint = signalFingerprint(labelled);
+    await this.links.save(link);
+    this.deps.ctx.logger.info("[plugin] github stage label on repository admission", { companyId: this.deps.companyId, externalKey: link.externalKey, label });
   }
 
   private async reportRouting(link: TaskLink, issue: Issue, route: RoutingDecision): Promise<void> {
