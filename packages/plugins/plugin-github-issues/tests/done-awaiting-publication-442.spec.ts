@@ -11,7 +11,9 @@ import { REPO } from "./fake-github.js";
 const COLUMNS = ["Ready", "Working", "In Review", "Deploy"];
 const GATES = ["agent:developer:done", "agent:qa:accepted", "agent:security:accepted", "agent:design-ux:accepted"];
 
-async function finished(labels: string[], governance: string[] = []) {
+const DEVOPS = { id: "agent-devops", name: "DevOps", urlKey: "devops", role: "devops", status: "idle" };
+
+async function finished(labels: string[], governance: string[] = [], extraAgents: typeof DEVOPS[] = []) {
   const env = await createEnv({
     syncMode: "bidirectional",
     labels: [],
@@ -25,7 +27,7 @@ async function finished(labels: string[], governance: string[] = []) {
       postBacklink: false, projectStatus: true, allowPaperclipClosure: true,
       transitions: [{ paperclipStatus: "in_progress", column: "Working" }, { paperclipStatus: "done", column: "Done" }],
     },
-  });
+  }, extraAgents);
   env.fake.projectOptions = [...COLUMNS, "Done", "Backlog", "Blocked"].map((name) => ({ id: `opt-${name}`, name }));
   env.fake.addIssue({ number: 1, title: "Task", labels });
   env.fake.setColumn(1, "Working");
@@ -56,9 +58,9 @@ describe("done before rc/production waits in In Review (#442)", () => {
   });
 
   it("product card published straight from Working -> Done is flagged done_without_in_review", async () => {
-    // agent:devops stays on the card until production is confirmed, so the
-    // task still has a routing target when DevOps finishes it.
-    const { env, item, warnings } = await finished([...GATES, "agent:devops", "rc/1.0.0-rc.1", "agent:devops:production"]);
+    // With rc/* and every gate accepted the release hold routes the task to
+    // DevOps, so the DevOps agent must exist for the import to find an owner.
+    const { env, item, warnings } = await finished([...GATES, "agent:devops", "rc/1.0.0-rc.1", "agent:devops:production"], [], [DEVOPS]);
     expect(env.fake.columnMoves.at(-1)).toEqual({ itemId: item, optionId: "opt-Done" });
     expect((await warnings()).join(" ")).toContain("done_without_in_review: acme/app#1");
   });
