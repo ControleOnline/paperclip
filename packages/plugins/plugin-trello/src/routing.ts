@@ -108,3 +108,30 @@ export function isAgentUnavailable(agents: RoutableAgent[], agentId: string | nu
   const agent = agents.find((a) => a.id === agentId);
   return !agent || UNAVAILABLE.has(agent.status);
 }
+
+/**
+ * #287: configured routing targets that cannot take work (missing, paused,
+ * terminated or pending approval), so the health panel names the dead target
+ * instead of leaving the operator to read the database.
+ */
+export function unusableRoutingTargets(config: TrelloConnectorConfig, agents: RoutableAgent[]): string[] {
+  const out: string[] = [];
+  const check = (source: string, agent: RoutableAgent | null | undefined, ref: string): void => {
+    if (!agent) out.push(`${source} targets missing agent ${ref}`);
+    else if (UNAVAILABLE.has(agent.status)) out.push(`${source} targets agent ${agent.name} in status ${agent.status}`);
+  };
+  const byId = (id: string) => agents.find((a) => a.id === id);
+  for (const rule of config.routingRules.filter((r) => r.enabled)) check(`${rule.kind} rule ${rule.match}`, byId(rule.agentId), rule.agentId);
+  if (config.deliveryAgent) check("delivery agent", findAgentByName(agents, config.deliveryAgent), `"${config.deliveryAgent}"`);
+  if (config.defaultAgentId) check("default agent", byId(config.defaultAgentId), config.defaultAgentId);
+  if (config.triageAgentId) check("triage agent", byId(config.triageAgentId), config.triageAgentId);
+  if (config.reviewerAgent) check("reviewer agent", findAgentByName(agents, config.reviewerAgent), `"${config.reviewerAgent}"`);
+  return out;
+}
+
+/** #287: the `no routing target` error carries the reasons resolveRoute collected. */
+export function noRouteMessage(cardKey: string, config: TrelloConnectorConfig, route: RoutingDecision): string {
+  const reasons = [...route.warnings];
+  if (!config.deliveryAgent && !config.defaultAgentId) reasons.push("configure routing.deliveryAgent");
+  return `no routing target for ${cardKey}: ${reasons.join("; ")}`;
+}
