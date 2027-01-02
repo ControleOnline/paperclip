@@ -21,6 +21,7 @@ import {
   issueAttachments,
   issueComments,
   issueDocuments,
+  issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
   issues,
@@ -359,6 +360,41 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
     await services.issues.update({ issueId: plain.id, companyId, patch: { reviewerAgentId: null } });
     const [cleared] = await db.select().from(issues).where(eq(issues.id, plain.id));
     expect(cleared?.executionPolicy ?? null).toBeNull();
+  });
+
+  it("keeps a running review: the same reviewer is a no-op, a different one still fails (#266)", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const reviewerId = randomUUID();
+    const otherId = randomUUID();
+    for (const [id, name] of [[reviewerId, "Manager"], [otherId, "QA"]] as const) {
+      await db.insert(agents).values({
+        id,
+        companyId,
+        name,
+        role: "general",
+        status: "idle",
+        adapterType: "process",
+        adapterConfig: { command: "true" },
+        runtimeConfig: {},
+        permissions: {},
+      });
+    }
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());
+    const issue = await services.issues.create({ companyId, title: "In review", assigneeAgentId: agentId, reviewerAgentId: reviewerId });
+    await db.update(issues).set({ status: "in_review", executionState: { status: "pending" } as never }).where(eq(issues.id, issue.id));
+
+    const updated = await services.issues.update({
+      issueId: issue.id,
+      companyId,
+      patch: { reviewerAgentId: reviewerId, externalUrl: "https://github.com/acme/renamed/issues/1" },
+    });
+    expect(updated.externalUrl).toBe("https://github.com/acme/renamed/issues/1");
+    const [kept] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(((kept?.executionPolicy as { stages: Array<{ participants: Array<{ agentId?: string }> }> }).stages).map((s) => s.participants[0]?.agentId))
+      .toEqual([reviewerId]);
+
+    await expect(services.issues.update({ issueId: issue.id, companyId, patch: { reviewerAgentId: otherId } }))
+      .rejects.toThrow("Cannot change the reviewer of an issue with a review in progress");
   });
 
   it("creates plugin operation issues with the generic operation origin", async () => {
@@ -1368,6 +1404,53 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
       const ids = listed.map((issue) => issue.id);
       expect(ids).toContain(openIssueId);
       expect(ids).not.toContain(privateIssueId);
+    });
+
+    it("flags issues whose execution a recovery action holds (agents-brain-community#678)", async () => {
+      const { companyId, openIssueId } = await seedOpenAndPrivate();
+      const resolvedIssueId = randomUUID();
+      await db.insert(issues).values({ id: resolvedIssueId, companyId, title: "Recovered", status: "todo", priority: "medium", visibility: "open" });
+      const hold = { companyId, kind: "active_run_watchdog", ownerType: "board", cause: "legacy_execution_requires_reconciliation",
+        nextAction: "Reconcile the legacy execution before running again.", evidence: {} };
+      await db.insert(issueRecoveryActions).values([
+        { ...hold, sourceIssueId: openIssueId, status: "active", fingerprint: randomUUID() },
+        { ...hold, sourceIssueId: resolvedIssueId, status: "resolved", outcome: "restored", fingerprint: randomUUID(), resolvedAt: new Date() },
+      ]);
+      const services = buildHostServices(db, "plugin-record-id", "paperclip.github-issues", createEventBusStub());
+      const listed = await services.issues.list({ companyId });
+      expect(listed.find((issue) => issue.id === openIssueId)?.executionHeld).toBe(true);
+      expect(listed.find((issue) => issue.id === resolvedIssueId)?.executionHeld).toBe(false);
+      await expect(services.issues.get({ issueId: openIssueId, companyId })).resolves.toMatchObject({ executionHeld: true });
+      await expect(services.issues.get({ issueId: resolvedIssueId, companyId })).resolves.toMatchObject({ executionHeld: false });
+    });
+
+    it("flags a todo blocked by an open blocker as held, like requestWakeup refuses it (paperclip#348)", async () => {
+      const { companyId } = await seedOpenAndPrivate();
+      const blockedId = randomUUID();
+      const freedId = randomUUID();
+      const openBlockerId = randomUUID();
+      const doneBlockerId = randomUUID();
+      const runningBlockedId = randomUUID();
+      await db.insert(issues).values([
+        { id: blockedId, companyId, title: "SSO 3/5", status: "todo", priority: "medium", visibility: "open" },
+        { id: freedId, companyId, title: "Blocker done", status: "todo", priority: "medium", visibility: "open" },
+        { id: runningBlockedId, companyId, title: "Already running", status: "in_progress", priority: "medium", visibility: "open" },
+        { id: openBlockerId, companyId, title: "SSO 2/5", status: "in_review", priority: "medium", visibility: "open" },
+        { id: doneBlockerId, companyId, title: "SSO 4/5", status: "done", priority: "medium", visibility: "open" },
+      ]);
+      await db.insert(issueRelations).values([
+        { companyId, issueId: openBlockerId, relatedIssueId: blockedId, type: "blocks" },
+        { companyId, issueId: doneBlockerId, relatedIssueId: blockedId, type: "blocks" },
+        { companyId, issueId: doneBlockerId, relatedIssueId: freedId, type: "blocks" },
+        { companyId, issueId: openBlockerId, relatedIssueId: runningBlockedId, type: "blocks" },
+      ]);
+      const services = buildHostServices(db, "plugin-record-id", "paperclip.github-issues", createEventBusStub());
+      const listed = await services.issues.list({ companyId });
+      expect(listed.find((issue) => issue.id === blockedId)?.executionHeld).toBe(true);
+      expect(listed.find((issue) => issue.id === freedId)?.executionHeld).toBe(false);
+      // Only a todo waits on its blocker; a Working card keeps its slot.
+      expect(listed.find((issue) => issue.id === runningBlockedId)?.executionHeld).toBe(false);
+      await expect(services.issues.get({ issueId: blockedId, companyId })).resolves.toMatchObject({ executionHeld: true });
     });
 
     it("returns null from issues.get for a private issue", async () => {

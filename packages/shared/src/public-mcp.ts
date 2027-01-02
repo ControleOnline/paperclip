@@ -6,7 +6,11 @@ export const PUBLIC_MCP_PATH = "/mcp/paperclip";
 export const PUBLIC_MCP_SCOPES = ["paperclip:read", "paperclip:write", "paperclip:configure", "offline_access"] as const;
 export const mcpConsentSchema = z.object({
   decision: z.enum(["approve", "deny"]),
+  /** Agent (Dot) connections, and older personal consent clients: exactly one company. */
   companyId: z.string().uuid().optional(),
+  /** Personal connections: every company the person explicitly selected. The
+   * server rejects an empty list or any company the person is not an active member of. */
+  companyIds: z.array(z.string().uuid()).max(200).optional(),
   allowWrites: z.boolean().default(false),
   allowConfiguration: z.boolean().default(false),
 }).strict();
@@ -44,6 +48,8 @@ export interface McpConnection {
   /** The signed-in person who authorized this connection; absent on older servers. */
   user?: { name: string; image: string | null } | null;
   scopes: string[];
+  /** Companies this connection was authorized for (selected at consent); absent on older servers. */
+  companies?: Array<{ id: string; name: string; issuePrefix: string | null }>;
   createdAt: string;
   revokedAt: string | null;
 }

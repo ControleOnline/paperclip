@@ -32,7 +32,7 @@ describe("actionable cost notices", () => {
     client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   });
   afterEach(() => { act(() => root.unmount()); client.clear(); container.remove(); });
-  async function render(counts: { unpricedCount?: number; pendingCount?: number; unknownBillingCount?: number } = {}) {
+  async function render(counts: { unpricedCount?: number; pendingCount?: number; unknownBillingCount?: number; inferredBillingCount?: number } = {}) {
     await act(async () => root.render(<MemoryRouter initialEntries={["/PAP/activity/costs"]}><QueryClientProvider client={client}><ToastProvider><ToastStatus />
       <CostDataQualityNotice companyId="company" from="2026-10-01" to="2026-10-09" reportKey={key} unpricedCount={12} pendingCount={4} unknownBillingCount={9} {...counts} />
     </ToastProvider></QueryClientProvider></MemoryRouter>));
@@ -121,6 +121,20 @@ describe("actionable cost notices", () => {
     expect(container.textContent).toContain("Billing category unknown");
     expect(container.textContent).not.toContain("Totals include known charges only.");
     expect(container.textContent).not.toContain("Includes 12 estimated charges.");
+  });
+
+  it("renders inferred billing alone and asks for an AI connection on the agent", async () => {
+    mocks.dataQuality.mockResolvedValue({ canRetry: true, hasMoreEvents: false, hasMoreRuns: false,
+      events: [{ ...item("inferred_billing"), provider: "acpx", model: "claude-opus-5-5" }], runs: [] });
+    await render({ unpricedCount: 0, pendingCount: 0, unknownBillingCount: 0, inferredBillingCount: 2 });
+    expect(container.textContent).toBe("2 billing types inferred — no AI connection");
+    await click("2 billing types inferred — no AI connection");
+    await act(async () => vi.waitFor(() => expect(container.textContent).toContain("Billing inferred — no AI connection")));
+    expect(mocks.dataQuality).toHaveBeenCalledExactlyOnceWith("company", "2026-10-01", "2026-10-09");
+    expect(container.textContent).toContain("inferred the provider and subscription billing from the agent’s adapter and model");
+    expect(container.textContent).toContain("Select an AI connection in the agent’s configuration");
+    expect(container.querySelector('a[href="/PAP/agents/codie/configuration"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("Retry cost recording");
   });
 
   it("records saved costs without rerunning work and refreshes every period for this company", async () => {

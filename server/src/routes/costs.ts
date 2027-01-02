@@ -67,6 +67,26 @@ export function parseCostLimit(query: Record<string, unknown>) {
   return limit;
 }
 
+// 200 UUIDs keep the request line well under Node's 16 KB header limit.
+const COST_BY_ISSUE_IDS_MAX = 200;
+
+/** Parse `ids` for the batch task-cost lookup: comma-separated and/or repeated
+ * UUIDs, de-duplicated, at most COST_BY_ISSUE_IDS_MAX. */
+export function parseCostIssueIds(query: Record<string, unknown>): string[] {
+  const raw = query.ids;
+  if (raw == null || raw === "") return [];
+  const parts = (Array.isArray(raw) ? raw : [raw]).flatMap((value) => {
+    if (typeof value !== "string") throw badRequest("invalid 'ids'");
+    return value.split(",").map((id) => id.trim()).filter(Boolean);
+  });
+  const ids = [...new Set(parts)];
+  if (ids.length > COST_BY_ISSUE_IDS_MAX) throw badRequest(`at most ${COST_BY_ISSUE_IDS_MAX} 'ids' per request`);
+  for (const id of ids) {
+    if (!z.string().uuid().safeParse(id).success) throw badRequest("invalid 'ids'");
+  }
+  return ids;
+}
+
 export function costRoutes(
   db: Db,
   options: { pluginWorkerManager?: PluginWorkerManager } = {},
@@ -263,6 +283,16 @@ export function costRoutes(
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     const range = parseCostDateRange(req.query);
     res.json(await costs.byIssue(companyId, range));
+  });
+
+  // Batch totals for the task list's visible rows: one lookup per page, not
+  // one per row. All-time, like the issue cost summary.
+  router.get("/companies/:companyId/costs/by-issue-ids", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
+    const ids = parseCostIssueIds(req.query);
+    res.json(ids.length ? await costs.byIssueIds(companyId, ids) : []);
   });
 
   router.get("/companies/:companyId/costs/by-agent-model", async (req, res) => {

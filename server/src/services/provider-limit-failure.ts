@@ -23,7 +23,7 @@ const RATE_LIMIT_DEFAULT_WAIT_MS = 60_000;
 const MAX_WAIT_MS = PROVIDER_LIMIT_MAX_WAIT_MS;
 
 const QUOTA_RE =
-  /exceeded your current quota|exhausted your (?:daily )?quota|quota (?:has been )?(?:exceeded|exhausted)|daily quota|RESOURCE_EXHAUSTED|insufficient[_\s](?:quota|credits?|balance)|out of credits|credit balance is too low|usage limit|free[\s_-]?tier|payment required|\b402\b/i;
+  /exceeded your current quota|exhausted your (?:daily )?quota|quota (?:has been )?(?:exceeded|exhausted)|daily quota|RESOURCE_EXHAUSTED|insufficient[_\s](?:quota|credits?|balance)|out of credits|credit balance is too low|exceeds? your (?:available |remaining )?credits?|usage limit|free[\s_-]?tier|payment required|\b402\b/i;
 /** A daily allowance. Google adds a seconds-long retry hint even to these (#15). */
 const DAILY_QUOTA_RE = /daily quota|per[s-]?day|rpd/i;
 const RATE_LIMIT_RE =

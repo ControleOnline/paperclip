@@ -1404,7 +1404,10 @@ export type {
   CostDataQualityReport,
   CostDataQualityReason,
   IssueCostSummary,
+  IssueCostAgentBreakdown,
+  IssueCostRunBreakdown,
   CostByIssue,
+  CostByIssueId,
   CostByAgent,
   CostByUser,
   CostByUserReport,
@@ -3023,7 +3026,7 @@ export {
 } from "./runtime-exposure/loopback-bind.js";
 export { ACCOUNT_HANDLE_MAX_LENGTH, toAccountHandle } from "./account-handle.js";
 export type { ExecutionContinuationEnvelope } from "./types/execution-continuation.js";
-export type { ExecutionAgentQueue, ExecutionProjection, ExecutionReconciliation, ExecutionBlocker, TaskInterruptionPresentation } from "./types/execution-projection.js";
+export type { ExecutionAgentQueue, ExecutionPausedBy, ExecutionProjection, ExecutionReconciliation, ExecutionBlocker, TaskInterruptionPresentation } from "./types/execution-projection.js";
 
 export { EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "./types/execution-projection.js";
 export * from "./types/voice-sessions.js";
@@ -3035,6 +3038,7 @@ export * from "./ai-connections.js";
 export * from "./ai-connection-router.js";
 export * from "./ai-connection-usage.js";
 export * from "./subscriptions.js";
+export * from "./subscription-allocation.js";
 export * from "./types/email.js";
 export * from "./validators/email.js";
 export { configureRailwaySshSchema, type ConfigureRailwaySsh, type RailwaySshSetup } from "./railway-connection.js";

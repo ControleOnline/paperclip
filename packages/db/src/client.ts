@@ -534,6 +534,9 @@ export function controllerLeaseDb(db: Db): Db {
 
 const controllerInstanceLeaseDbFactories = new WeakMap<object, (statementTimeoutMs: number | null) => Db>();
 const controllerInstanceLeaseDbs = new WeakMap<object, Db>();
+/** Owners whose lease connection fell back to no `statement_timeout`; a recreated connection keeps that choice. */
+const controllerInstanceLeaseOwnersWithoutStatementTimeout = new WeakSet<object>();
+const closedControllerInstanceLeaseOwners = new WeakSet<object>();
 
 /** One private connection for the server's controller-instance lease, so its
  * renewal never waits behind request or worker traffic on the main pool.
@@ -545,7 +548,7 @@ export function controllerInstanceLeaseDb(db: Db, options: { statementTimeoutMs?
   if (existing) return existing;
   const factory = controllerInstanceLeaseDbFactories.get(db);
   if (!factory) return db;
-  const created = factory(options.statementTimeoutMs ?? null);
+  const created = factory(controllerInstanceLeaseOwnersWithoutStatementTimeout.has(db) ? null : options.statementTimeoutMs ?? null);
   controllerInstanceLeaseDbs.set(db, created);
   return created;
 }
@@ -555,6 +558,7 @@ export function controllerInstanceLeaseDb(db: Db, options: { statementTimeoutMs?
 export function controllerInstanceLeaseDbWithoutStatementTimeout(db: Db): Db {
   const factory = controllerInstanceLeaseDbFactories.get(db);
   if (!factory) return db;
+  controllerInstanceLeaseOwnersWithoutStatementTimeout.add(db);
   const previous = controllerInstanceLeaseDbs.get(db);
   const created = factory(null);
   controllerInstanceLeaseDbs.set(db, created);
@@ -562,9 +566,25 @@ export function controllerInstanceLeaseDbWithoutStatementTimeout(db: Db): Db {
   return created;
 }
 
+/** Drops the lease connection after a renewal the database never answered.
+ * A statement the server received is cancelled by its `statement_timeout`; one
+ * that times out on the client sits on a socket that stopped answering (a
+ * silently dropped TCP connection), and every next renewal would queue behind
+ * it until the kernel gives up on the socket, which takes longer than the
+ * self-fence window. The next `controllerInstanceLeaseDb` call opens a fresh
+ * connection. Does nothing after `closeLivenessDb`. */
+export function resetControllerInstanceLeaseDb(db: Db): void {
+  if (closedControllerInstanceLeaseOwners.has(db)) return;
+  const previous = controllerInstanceLeaseDbs.get(db);
+  if (!previous) return;
+  controllerInstanceLeaseDbs.delete(db);
+  void previous.$client.end({ timeout: 0 }).catch(() => undefined);
+}
+
 /** Ends the liveness pool if one was created. The ended pool stays cached, so
  * a late renewal fails like a query on the ended primary pool. */
 export async function closeLivenessDb(db: Db, timeoutSeconds: number): Promise<void> {
+  closedControllerInstanceLeaseOwners.add(db);
   await Promise.all([livenessDbs.get(db)?.$client.end({ timeout: timeoutSeconds }),
     controllerLeaseDbs.get(db)?.$client.end({ timeout: timeoutSeconds }),
     controllerInstanceLeaseDbs.get(db)?.$client.end({ timeout: timeoutSeconds })]);

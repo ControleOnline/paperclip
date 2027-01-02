@@ -171,6 +171,24 @@ describeEmbeddedPostgres("heartbeat maxActiveIssues (ControleOnline #17)", () =>
     expect(logged.some((row) => (row.details as Record<string, unknown>)?.reason === "no_live_run_for_active_slot")).toBe(true);
   }, 60_000);
 
+  it("an in_progress task waiting on a scheduled monitor keeps in_progress and does not block the next one (#348)", async () => {
+    runsReleased = new Promise<void>((resolve) => { releaseRuns = resolve; });
+    const { companyId, agentIds: [agentId] } = await seedLimitedCompany(["CTO"]);
+    const parkedId = randomUUID();
+    const nextId = randomUUID();
+    await db.insert(issues).values([
+      { id: parkedId, companyId, title: "Parked on monitor", status: "in_progress", assigneeAgentId: agentId, startedAt: new Date(),
+        monitorNextCheckAt: new Date(Date.now() + 10 * 60 * 1000), monitorScheduledBy: "assignee" },
+      { id: nextId, companyId, title: "Next", status: "todo", assigneeAgentId: agentId },
+    ]);
+
+    await issueService(db).update(nextId, { status: "in_progress", actorAgentId: agentId });
+
+    expect(await statusOf(nextId)).toBe("in_progress");
+    // Still in_progress, so the monitor tick (in_progress/in_review only) can wake it.
+    expect(await statusOf(parkedId)).toBe("in_progress");
+  }, 60_000);
+
   it("a plugin transition into in_progress waits in todo while the agent is at its limit", async () => {
     runsReleased = new Promise<void>((resolve) => { releaseRuns = resolve; });
     const { companyId, agentIds: [agentId] } = await seedLimitedCompany(["Developer"]);

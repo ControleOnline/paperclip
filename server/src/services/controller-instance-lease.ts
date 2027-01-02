@@ -1,5 +1,7 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { controllerInstanceLeaseDb, controllerInstanceLeaseDbWithoutStatementTimeout, controllerInstances, type Db } from "@paperclipai/db";
+import {
+  controllerInstanceLeaseDb, controllerInstanceLeaseDbWithoutStatementTimeout, controllerInstances, resetControllerInstanceLeaseDb, type Db,
+} from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import {
   currentControllerBootId, currentProcessSpaceHash, onControllerStamp,
@@ -23,6 +25,14 @@ const RENEW_TIMEOUT_MS = 10_000;
 /** Server-side cancel for a renewal statement, below the client timeout. */
 export const RENEW_STATEMENT_TIMEOUT_MS = 8_000;
 const RETRY_MS = 5_000;
+/** A timer this late means this process's event loop stalled (GC, swap), not that the database was slow. */
+export const CONTROLLER_LEASE_STALL_TOLERANCE_MS = 2_000;
+/**
+ * paperclip#183: a failing streak whose last attempt ran across an event-loop stall renews again
+ * before stopping, but never past this bound: the lease row lapses here, and a newer boot may fence
+ * it after the grace.
+ */
+export const CONTROLLER_LEASE_STALL_DEFER_CAP_MS = CONTROLLER_LEASE_TTL_MS;
 
 export type ControllerInstanceState = "live" | "grace" | "expired" | "fenced" | "stopped";
 /** "holding" saw an in-progress record held by this boot; "holding_stamp" held only for a recent stamp. */
@@ -35,6 +45,8 @@ type LeaseState = {
   onLost: (reason: "fenced" | "lease_lost") => void;
   now: () => number;
   renew: (stampedRecently: boolean) => Promise<RenewResult>;
+  /** Drops the lease connection after a renewal the database never answered. */
+  resetConnection: () => void;
   lastStampAt: number;
   /** Start of the first renewal attempt in the current failing streak. */
   failingSince: number | null;
@@ -127,11 +139,48 @@ function renewInDatabase(db: Db): (stampedRecently: boolean) => Promise<RenewRes
   };
 }
 
-function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+class RenewalTimeoutError extends Error {
+  /** `stalled`: the timeout fired late because the event loop stalled, not because the database stayed silent. */
+  constructor(readonly stalled: boolean) {
+    super("controller instance lease renewal timed out");
+    this.name = "RenewalTimeoutError";
+  }
+}
+
+/**
+ * Bounds a renewal by `ms` of responsive time. After an event-loop stall the timers phase runs before
+ * the answer already waiting on the socket is read, so a timeout that fires late is re-armed once
+ * instead of declaring a renewal the database may have answered during the stall as failed.
+ */
+function withTimeout<T>(work: Promise<T>, ms: number, now: () => number = () => performance.now()): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([work, new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("controller instance lease renewal timed out")), ms);
+    let stalled = false;
+    const arm = () => {
+      const dueAt = now() + ms;
+      timer = setTimeout(() => {
+        const lateMs = now() - dueAt;
+        if (lateMs >= CONTROLLER_LEASE_STALL_TOLERANCE_MS && !stalled) { stalled = true; arm(); return; }
+        reject(new RenewalTimeoutError(stalled || lateMs >= CONTROLLER_LEASE_STALL_TOLERANCE_MS));
+      }, ms);
+    };
+    arm();
   })]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * One bounded renewal. The connection's statement_timeout fires before the client timeout, so a
+ * renewal still unanswered at the client timeout never reached the server or lost its answer: the
+ * socket stopped responding. Its connection is dropped, so the next renewal opens a fresh one
+ * instead of queueing behind the dead socket until the kernel gives up on it (past the self-fence).
+ */
+async function renewBounded(current: LeaseState, stampedRecently: boolean): Promise<RenewResult> {
+  try {
+    return await withTimeout(current.renew(stampedRecently), RENEW_TIMEOUT_MS, current.now);
+  } catch (error) {
+    if (error instanceof RenewalTimeoutError) current.resetConnection();
+    throw error;
+  }
 }
 
 /**
@@ -143,11 +192,13 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
     onLost?: (reason: "fenced" | "lease_lost") => void;
     now?: () => number;
     renew?: (stampedRecently: boolean) => Promise<RenewResult>;
+    resetConnection?: () => void;
   } = {}) {
   registeredDb = db;
   const current: LeaseState = {
     onLost: options.onLost ?? exitOnLostLease, now: options.now ?? (() => performance.now()),
-    renew: options.renew ?? renewInDatabase(db), lastStampAt: Number.NEGATIVE_INFINITY, failingSince: null,
+    renew: options.renew ?? renewInDatabase(db),
+    resetConnection: options.resetConnection ?? (() => resetControllerInstanceLeaseDb(db)), lastStampAt: Number.NEGATIVE_INFINITY, failingSince: null,
     active: false, epoch: null, stopped: false, unsubscribe: () => {}, wake: () => {},
     lastStampWallAt: Number.NEGATIVE_INFINITY, lastTickAt: Number.NEGATIVE_INFINITY, stampSeq: 0,
     unobservedStampSince: null,
@@ -207,8 +258,10 @@ export async function tickControllerInstanceLease(): Promise<void> {
   const stampedRecently = Date.now() - current.lastStampWallAt < STAMP_COMMIT_GRACE_MS
     || (current.unobservedStampSince !== null && Date.now() - current.unobservedStampSince < UNOBSERVED_STAMP_CAP_MS);
   let result: RenewResult | "failed";
-  try { result = await withTimeout(current.renew(stampedRecently), RENEW_TIMEOUT_MS); } catch (error) {
+  let stalledTimeout = false;
+  try { result = await renewBounded(current, stampedRecently); } catch (error) {
     logger.warn({ err: error }, "controller instance lease renewal failed");
+    stalledTimeout = error instanceof RenewalTimeoutError && error.stalled;
     result = "failed";
   }
   if (result === "holding" || result === "holding_stamp" || result === "idle") {
@@ -227,7 +280,19 @@ export async function tickControllerInstanceLease(): Promise<void> {
   setControllerLeaseQuiesce(true);
   if (result === "fenced") { current.stopped = true; current.onLost("fenced"); return; }
   current.failingSince ??= attemptStartedAt;
-  if (current.now() - current.failingSince >= CONTROLLER_LEASE_SELF_FENCE_MS && (current.active || stampedRecently)) {
+  const failingMs = current.now() - current.failingSince;
+  if (failingMs >= CONTROLLER_LEASE_SELF_FENCE_MS && (current.active || stampedRecently)) {
+    // paperclip#183: an attempt that outlived its own bound ran across an event-loop stall. The stall
+    // is this process's, not proof the database is gone: renew once more on a responsive loop before
+    // stopping. The renewal statement refuses a fenced boot, so a success proves nobody took over.
+    const attemptMs = current.now() - attemptStartedAt;
+    const stalled = stalledTimeout || attemptMs >= RENEW_TIMEOUT_MS + CONTROLLER_LEASE_STALL_TOLERANCE_MS;
+    if (stalled && failingMs < CONTROLLER_LEASE_STALL_DEFER_CAP_MS) {
+      logger.warn({ failingMs: Math.round(failingMs), attemptMs: Math.round(attemptMs) },
+        "controller instance lease renewal failed across an event-loop stall; renewing again before stopping");
+      current.wake();
+      return;
+    }
     current.stopped = true;
     current.onLost("lease_lost");
   }
@@ -290,7 +355,7 @@ async function ownEpoch(): Promise<number | null> {
   const current = state;
   if (!current || current.stopped) return null;
   if (current.epoch === null) {
-    const result = await withTimeout(current.renew(false), RENEW_TIMEOUT_MS).catch(() => null);
+    const result = await renewBounded(current, false).catch(() => null);
     if (result === "fenced") return null;
   }
   return current.epoch;

@@ -150,6 +150,17 @@ describe("parseGeminiJsonl", () => {
   });
 });
 
+describe("detectGeminiAuthRequired with a rejected API key (#305)", () => {
+  it("classifies Google's API key not valid response as auth required", () => {
+    const result = detectGeminiAuthRequired({
+      parsed: null,
+      stdout: "",
+      stderr: '{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}',
+    });
+    expect(result.requiresAuth).toBe(true);
+  });
+});
+
 describe("isGeminiSessionUnrecoverableError", () => {
   it("matches 'unknown session'", () => {
     expect(isGeminiSessionUnrecoverableError("", "Error: unknown session 'abc-123'")).toBe(true);

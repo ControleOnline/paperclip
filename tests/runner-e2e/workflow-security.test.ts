@@ -3,8 +3,6 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 const repositoryRoot = path.resolve(import.meta.dirname, "../..");
-// PR #13470 uses the code-owner-reviewed default branch for this first-party workflow.
-const ordinaryPrTrustedWorkflowRevision = "master";
 const fullStackTestNeeds =
   /needs:\s*\[\s*authorize,\s*target_lock,\s*catalog,\s*daytona_image,\s*build_runner_artifacts,\s*build_remote_provider_pack,?\s*\]/u;
 const buildRunnerNeeds =
@@ -62,24 +60,22 @@ describe("public repository paid workflow security", () => {
 
   });
 
-  it("uses the reviewed master branch for the first-party trusted PR workflow", async () => {
-    const ordinaryPrWorkflow = await readFile(
-      path.join(repositoryRoot, ".github/workflows/pr.yml"),
-      "utf8",
-    );
-    const trustedWorkflowCalls = [
-      ...ordinaryPrWorkflow.matchAll(
-        /^\s+uses:\s+(paperclipai\/paperclip\/\.github\/workflows\/pr-trusted\.yml)@([^\s#]+)$/gmu,
-      ),
-    ];
+  // Controle Online fork: pr.yml and pr-trusted.yml call this checkout's own
+  // reviewed workflows. A remote reusable workflow (upstream @master or any
+  // other repository/ref) would run a CI definition the fork never reviewed.
+  it("runs the trusted PR workflow chain from this checkout only", async () => {
+    const workflowsDirectory = path.join(repositoryRoot, ".github/workflows");
+    const ordinaryPrWorkflow = await readFile(path.join(workflowsDirectory, "pr.yml"), "utf8");
+    const trustedPrWorkflow = await readFile(path.join(workflowsDirectory, "pr-trusted.yml"), "utf8");
+    const reusableCalls = (workflow: string) =>
+      [...workflow.matchAll(/^\s+uses:\s+([^\s#]*\.github\/workflows\/[^\s#]+)/gmu)].map((match) => match[1]);
 
-    expect(trustedWorkflowCalls).toHaveLength(1);
-    expect(trustedWorkflowCalls[0]?.[1]).toBe(
-      "paperclipai/paperclip/.github/workflows/pr-trusted.yml",
-    );
-    expect(trustedWorkflowCalls[0]?.[2]).toBe(
-      ordinaryPrTrustedWorkflowRevision,
-    );
+    expect(reusableCalls(ordinaryPrWorkflow)).toEqual(["./.github/workflows/pr-trusted.yml"]);
+    expect(reusableCalls(trustedPrWorkflow)).toEqual(["./.github/workflows/ci-routing.yml"]);
+    // pr.yml must delegate everything to the local trusted workflow: no steps or
+    // actions of its own, local or remote.
+    expect([...ordinaryPrWorkflow.matchAll(/^\s+(?:-\s+)?uses:\s+(\S+)/gmu)].map((match) => match[1]))
+      .toEqual(["./.github/workflows/pr-trusted.yml"]);
   });
 
   // PR #18348 added the ninth pr-trusted bootstrap, in the Vitest selection job.

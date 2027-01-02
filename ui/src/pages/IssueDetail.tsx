@@ -356,6 +356,7 @@ import {
   buildIssueThreadInteractionSummary,
 } from "../lib/issue-thread-interactions";
 import { chatSidebarDocumentHash, resolveIssueDocumentDeepLink, sameIssueDocumentHash } from "../lib/issue-document-deep-link";
+import { IssueCostBreakdown } from "../components/costs/IssueCostBreakdown";
 import {
   buildIssueSiblingNavigation,
   shouldRenderRichSubIssuesSection,
@@ -3170,6 +3171,7 @@ function IssueDetailActivityTab({
                   ) : null}
                 </div>
               ) : null}
+              <IssueCostBreakdown summary={issueTreeCostSummary} />
             </div>
           )}
         </div>

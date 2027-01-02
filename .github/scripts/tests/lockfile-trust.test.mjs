@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   classifyPullRequest,
+  EMPTY_SHA256,
   findDependabotLockCommit,
   findMergedDependabotPull,
   isDependabotCommit,
@@ -372,5 +373,43 @@ test('the policy step fails when the loaded policy exits without reporting a wri
     assert.match(result.stdout, /did not report a lockfile writer/);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const forkRepo = 'ControleOnline/paperclip';
+const forkBase = { ...base, headRepo: forkRepo, baseRepo: forkRepo };
+const lockSha256 = 'a'.repeat(64);
+const admission = { lockSha256, patchEmpty: true,
+  proof: { inputSha256: lockSha256, outputSha256: lockSha256, patchSha256: EMPTY_SHA256 } };
+
+test('fork: admits a proof that admits the base lock unchanged', () => {
+  const result = classifyPullRequest({ ...forkBase, changedPaths: ['tests/runner-e2e/report-lock.json'], forkProof: admission });
+  assert.equal(result.allowed, true);
+  assert.equal(result.writer, 'fork-proof');
+});
+
+test('fork: rejects a proof that comes with a lockfile edit', () => {
+  const result = classifyPullRequest({ ...forkBase, forkProof: admission,
+    changedPaths: ['tests/runner-e2e/report-lock.json', 'pnpm-lock.yaml'] });
+  assert.equal(result.allowed, false);
+});
+
+test('fork: rejects a proof whose hashes do not match the base lock or carry a correction', () => {
+  for (const forkProof of [
+    { ...admission, lockSha256: 'b'.repeat(64) },
+    { ...admission, patchEmpty: false },
+    { ...admission, proof: { ...admission.proof, outputSha256: 'c'.repeat(64) } },
+    { ...admission, proof: { ...admission.proof, patchSha256: 'd'.repeat(64) } },
+    undefined,
+  ]) {
+    const result = classifyPullRequest({ ...forkBase, changedPaths: ['tests/runner-e2e/report-lock.json'], forkProof });
+    assert.equal(result.allowed, false);
+  }
+});
+
+test('fork: rejects the admission from another repository or upstream', () => {
+  for (const repoPair of [{ headRepo: 'someone/paperclip' }, { headRepo: repo, baseRepo: repo }]) {
+    const result = classifyPullRequest({ ...forkBase, ...repoPair, changedPaths: ['tests/runner-e2e/report-lock.json'], forkProof: admission });
+    assert.equal(result.allowed, false);
   }
 });

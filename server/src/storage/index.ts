@@ -1,7 +1,7 @@
 import { loadConfig, type Config } from "../config.js";
 import { createStorageProviderFromConfig } from "./provider-registry.js";
 import { createStorageService } from "./service.js";
-import { createFallbackStorageProvider, getStorageRuntimeDb, getStorageRuntimeState } from "./runtime.js";
+import { createFallbackStorageProvider, getStorageRuntimeDb, getStorageRuntimeState, refreshStorageRuntimeStateIfStale } from "./runtime.js";
 import type { StorageService } from "./types.js";
 
 let cachedStorageService: StorageService | null = null;
@@ -40,6 +40,7 @@ export function createStorageServiceFromConfig(config: Config): StorageService {
 }
 
 export function getStorageService(): StorageService {
+  refreshStorageRuntimeStateIfStale();
   const config = loadConfig();
   const signature = signatureForConfig(config);
   if (!cachedStorageService || cachedSignature !== signature) {

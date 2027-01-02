@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { classifyToolDefinitionFailure, formatTerminalSessionFailure, sanitizeTerminalSessionFailure } from "./terminal-session-failure.js";
+import {
+  classifyProviderCreditFailure, classifyToolDefinitionFailure, formatTerminalSessionFailure, isInvalidProviderCredentialText, sanitizeTerminalSessionFailure,
+} from "./terminal-session-failure.js";
 
 describe("terminal session failure diagnostics", () => {
   it.each([
@@ -21,6 +23,21 @@ describe("terminal session failure diagnostics", () => {
     "tools.0.arguments.name: String should have at most 128 characters",
   ])("keeps unrelated errors on their existing recovery path: %s", (details) => {
     expect(classifyToolDefinitionFailure({ category: "service", details })).toBeNull();
+  });
+  it.each([
+    '{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}',
+    '"reason": "API_KEY_INVALID"',
+    "authentication_error: invalid x-api-key",
+    "Incorrect API key provided: sk-...",
+  ])("recognizes a rejected provider API key (#305): %s", (text) => {
+    expect(isInvalidProviderCredentialText(text)).toBe(true);
+  });
+  it.each([
+    "You've hit your weekly limit",
+    "HTTP 503 service unavailable",
+    "set the API key in the environment to continue",
+  ])("does not read other failures as a rejected API key: %s", (text) => {
+    expect(isInvalidProviderCredentialText(text)).toBe(false);
   });
   it("keeps the provider category, message, request id and stack", () => {
     const failure = {
@@ -163,5 +180,24 @@ describe("terminal session failure diagnostics", () => {
     expect(diagnostic.title).not.toMatch(/[\ud800-\udfff]/u);
     expect(diagnostic.details).not.toMatch(/[\ud800-\udfff]/u);
     expect(diagnostic.truncatedFields).toEqual(["title"]);
+  });
+  it.each([
+    "API Error: 402 This request would exceed your available credits given your current in-flight requests. Retry after in-flight requests settle, or add credits.",
+    "402 Payment Required",
+    "insufficient_credits: top up your balance",
+    "Your credit balance is too low to access the API",
+  ])("reads exhausted provider credit from raw text as a quota wait (#306): %s", (details) => {
+    const failure = { category: "service", title: "API Error", details };
+    expect(classifyProviderCreditFailure(failure)).toEqual({ errorCode: "provider_quota", errorFamily: "provider_quota" });
+    // The 2026-12-29 runs: a configured "0" redacted the status code, so only raw text can carry it.
+    expect(sanitizeTerminalSessionFailure(failure, {}, undefined, { SOME_SETTING: "0" }).details ?? "").not.toMatch(/\b402\b/);
+  });
+  it.each([
+    "HTTP 503 service unavailable",
+    "You've hit your 5-hour limit",
+    "prompt is too long: 402000 tokens",
+    "API key not valid. Please pass a valid API key.",
+  ])("does not read other failures as exhausted credit: %s", (details) => {
+    expect(classifyProviderCreditFailure({ category: "service", details })).toBeNull();
   });
 });

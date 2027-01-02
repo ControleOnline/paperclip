@@ -42,7 +42,7 @@ jobs:
     steps:
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version: 24 # policy: major only; same ABI as the servers' 24.x
 
       - name: Build the managed-install payload
         env:
@@ -72,9 +72,9 @@ jobs:
           dir=$(find "$root" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | head -1)
           cd src
           corepack enable
-          pnpm install --frozen-lockfile --filter @paperclipai/plugin-jira... --filter @paperclipai/plugin-github-issues... --filter @paperclipai/plugin-trello...
+          pnpm install --frozen-lockfile --filter @paperclipai/plugin-jira... --filter @paperclipai/plugin-github-issues... --filter @paperclipai/plugin-trello... --filter @paperclipai/plugin-tool-auto-approve...
           mkdir -p "$dir/fork-plugins"
-          for p in plugin-jira plugin-github-issues plugin-trello; do
+          for p in plugin-jira plugin-github-issues plugin-trello plugin-tool-auto-approve; do
             pnpm --filter "@paperclipai/$p" build
             mkdir -p "$dir/fork-plugins/$p"
             cp -r "packages/plugins/$p/package.json" "packages/plugins/$p/dist" "$dir/fork-plugins/$p/"

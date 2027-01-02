@@ -585,6 +585,29 @@ describePostgres("heartbeat retry module database wiring", () => {
     expect(await deps.getRun(foreign.run.id)).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: foreign.dueAt });
     expect(await retries.retryScheduledRetryNow({ issueId: selected.issue.id, now })).toMatchObject({ outcome: "already_promoted" });
   });
+
+  it("releases only the selected agent's scheduled retries and records the actor (paperclip#170)", async () => {
+    const selected = await fixture(), other = await fixture();
+    const { retries, deps } = boundRetries();
+    const scheduled = await retries.scheduleBoundedRetry(selected.run.id, { now, delayMs: 60_000 });
+    const foreign = await retries.scheduleBoundedRetry(other.run.id, { now, delayMs: 60_000 });
+    if (scheduled.outcome !== "scheduled" || foreign.outcome !== "scheduled") throw new Error("Expected retries");
+    const scope = { companyId: selected.companyId, agentId: selected.agent.id };
+    expect(await retries.listAgentScheduledRetries(scope)).toEqual([
+      expect.objectContaining({ runId: scheduled.run.id, issueId: selected.issue.id }),
+    ]);
+    expect(await retries.retryAgentScheduledRetriesNow({ ...scope, actor: { actorType: "user", actorId: "board-user" }, now })).toMatchObject({
+      total: 1, promoted: 1, waiting: 0, gateSuppressed: 0, alreadyPromoted: 0,
+      runs: [{ runId: scheduled.run.id, outcome: "promoted" }],
+    });
+    expect(await deps.getRun(scheduled.run.id)).toMatchObject({ status: "queued", contextSnapshot: {
+      retryNowRequestedByActorType: "user", retryNowRequestedByActorId: "board-user",
+    } });
+    expect(await deps.getRun(foreign.run.id)).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: foreign.dueAt });
+    // A second click is idempotent: nothing left to release and no duplicate runs.
+    expect(await retries.retryAgentScheduledRetriesNow({ ...scope, now })).toMatchObject({ total: 0, promoted: 0, runs: [] });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, selected.agent.id))).toHaveLength(2);
+  });
 });
 
 describe("interrupted preparation retry schedule", () => {

@@ -119,6 +119,11 @@ never in the URL. Webhooks are not used.
 Actions: `sync-now` (`full: true` rereads all board comments), `pause-link`, `resume-link`, `unlink` (by `cardId`).
 Data: `health`, `links`, `issue-link`.
 
+`health.routingTargetWarnings` lists configured routing targets (rules, delivery, default, triage and reviewer
+agents) that cannot take work because the agent is missing, paused, terminated or pending approval. Each poll
+also adds them to `health.warnings` as `routing: …`. When a card has no usable target, the `config_invalid`
+error names every target it tried and why it was skipped.
+
 ## Development
 
 ```bash

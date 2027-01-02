@@ -29,6 +29,7 @@ function costRow(agentId: string | null, costCents: number): CostByAgent {
     subscriptionCachedInputTokens: 0,
     subscriptionInputTokens: 0,
     subscriptionOutputTokens: 0,
+    wastedTokens: 0,
   };
 }
 

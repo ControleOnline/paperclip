@@ -29,6 +29,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async (importActual) => {
   };
 });
 import {
+  acpxMcpBearerEnvironment,
   buildAcpxRunSummary,
   buildSessionFingerprint,
   buildSessionKey,
@@ -3239,7 +3240,9 @@ describe("shared ACPX engine runtime behavior", () => {
     });
     expect(second.sessionInputs[0]?.resumeSessionId).toBe("backend-session");
     expect(second.result.sessionParams?.configFingerprint).toBe(first.result.sessionParams?.configFingerprint);
-    expect(second.runtimeOptions[0]?.mcpServers).toEqual([{ type: "http", name: "github", url: server.url, headers: [{ name: "Authorization", value: "Bearer current-token" }] }]);
+    // A local Claude bridge receives an env reference instead of the bearer (paperclip#177).
+    const expectedBearer = agent === "claude" ? "Bearer ${PAPERCLIP_ACPX_MCP_TOKEN_0}" : "Bearer current-token";
+    expect(second.runtimeOptions[0]?.mcpServers).toEqual([{ type: "http", name: "github", url: server.url, headers: [{ name: "Authorization", value: expectedBearer }] }]);
     expect(JSON.stringify(sessionCodec.serialize(second.result.sessionParams ?? null))).not.toContain("current-token");
     const third = await runExecutor(config, { runtime: { sessionParams: sessionCodec.deserialize(second.result.sessionParams) }, context: { refreshTools: true } });
     expect(third.sessionInputs[0]?.resumeSessionId).toBe("backend-session");
@@ -3262,6 +3265,41 @@ describe("shared ACPX engine runtime behavior", () => {
 
     const codex = await runExecutor({ agent: "codex" }, { runtimeMcp });
     expect(envOf(codex).MCP_TOOL_TIMEOUT).toBeUndefined();
+  });
+
+  it("keeps local Claude MCP bearer tokens out of the provider argv config (paperclip#177)", async () => {
+    const servers = [
+      { name: "paperclip-projects", url: "https://example.test/api/mcp/project-tools", connectionId: "projects", token: "runtime-jwt-canary" },
+      { name: "paperclip-assigned", url: "https://example.test/mcp/gateways/g", connectionId: "assignment:x", token: "pcgw_gateway-canary" },
+    ];
+    const run = await runExecutor({ agent: "claude" }, { runtimeMcp: { getServers: () => servers } });
+    const options = run.runtimeOptions[0] as { mcpServers?: unknown; agentEnvironment?: () => Record<string, string> };
+    // claude-agent-acp serializes `mcpServers` into `--mcp-config <json>` on the CLI command line.
+    const argvConfig = JSON.stringify(options.mcpServers);
+    expect(argvConfig).not.toContain("runtime-jwt-canary");
+    expect(argvConfig).not.toContain("pcgw_gateway-canary");
+    expect(options.mcpServers).toEqual([
+      { type: "http", name: "paperclip-projects", url: servers[0]!.url, headers: [{ name: "Authorization", value: "Bearer ${PAPERCLIP_ACPX_MCP_TOKEN_0}" }] },
+      { type: "http", name: "paperclip-assigned", url: servers[1]!.url, headers: [{ name: "Authorization", value: "Bearer ${PAPERCLIP_ACPX_MCP_TOKEN_1}" }] },
+    ]);
+    const launchEnv = options.agentEnvironment?.() ?? {};
+    expect(launchEnv.PAPERCLIP_ACPX_MCP_TOKEN_0).toBe("runtime-jwt-canary");
+    expect(launchEnv.PAPERCLIP_ACPX_MCP_TOKEN_1).toBe("pcgw_gateway-canary");
+    // Logged launch metadata stays redacted.
+    expect(JSON.stringify(run.meta)).not.toContain("runtime-jwt-canary");
+    expect(JSON.stringify(run.meta)).not.toContain("pcgw_gateway-canary");
+  });
+
+  it("maps MCP bearers to env references only for a local Claude agent", () => {
+    const servers = [{ token: "a" }, { token: "b" }];
+    const local = acpxMcpBearerEnvironment("claude", false, servers);
+    expect(local.env).toEqual({ PAPERCLIP_ACPX_MCP_TOKEN_0: "a", PAPERCLIP_ACPX_MCP_TOKEN_1: "b" });
+    expect(local.headerToken(1, "b")).toBe("${PAPERCLIP_ACPX_MCP_TOKEN_1}");
+    for (const [agent, remote] of [["claude", true], ["codex", false]] as const) {
+      const passthrough = acpxMcpBearerEnvironment(agent, remote, servers);
+      expect(passthrough.env).toEqual({});
+      expect(passthrough.headerToken(0, "a")).toBe("a");
+    }
   });
 
   it("injects runtime MCP servers and fingerprints their identity without persisting bearer tokens", async () => {

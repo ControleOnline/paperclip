@@ -11,6 +11,7 @@ import { AUTOMATIC_RETRY_REASONS, SHARED_CONTINUATION_WINDOW_MS, sharedContinuat
 import { SERVER_RESTART_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_REASON, SERVER_RESTART_RETRY_WINDOW_MS } from "../services/execution-recovery-attempt.js";
 import { FRESH_CONTINUATIONS_PER_HOUR } from "../services/fresh-continuation-fallback.js";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
+import { AUTOMATIC_CONTINUATION_CEILING_ACTION, AUTOMATIC_CONTINUATION_CEILING_REASON, AUTOMATIC_CONTINUATION_CHAIN_CEILING } from "../services/recovery/continuation-chain-ceiling.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -513,4 +514,68 @@ describePostgres("a continuation that fails before doing any work is continued a
     expect(await sharedContinuationAttempts(db, f.companyId, task.id, new Date())).toHaveLength(before + 1);
     expect(await transientRetryWithinTaskCap(db, f.companyId, task.id, new Date())).toBe(true);
   }, 60_000);
+
+  describe("automatic continuation ceiling across failure chains (#197)", () => {
+    const at = (minutesAgo: number) => new Date(Date.now() - minutesAgo * MINUTE);
+    // A task whose agent already went through three automatic failure-chain
+    // resets (fresh continuations) with no progress, and whose latest chain
+    // just ended in failure again.
+    async function loopingTask() {
+      resetBacklogContinuationPacingForTests(db);
+      const f = await seed();
+      const held = await heldRun(f, "setup_failed", recoveryContext, 20 * MINUTE);
+      for (const minutesAgo of [150, 100, 50]) await db.insert(issueRecoveryActions).values({ companyId: f.companyId,
+        sourceIssueId: held.task.id, kind: "active_run_watchdog", status: "resolved", outcome: "restored", ownerType: "system",
+        returnOwnerAgentId: f.agentId, cause: "fresh_continuation", fingerprint: `fresh-continuation:${randomUUID()}`,
+        nextAction: "Continuing.", resolvedAt: at(minutesAgo), evidence: { runId: randomUUID(), continuationDelivery: "delivered",
+          freshContinuation: { schema: FRESH_CONTINUATION_SCHEMA, trigger: "held_recovery", recordedAt: at(minutesAgo).toISOString() } } });
+      return { f, ...held };
+    }
+    const ceilingActivity = async (issueId: string) => db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
+      eq(activityLog.action, AUTOMATIC_CONTINUATION_CEILING_ACTION)));
+
+    it("refuses the next automatic continuation after the ceiling and leaves the task blocked for a person", async () => {
+      const { f, task, failed, hold } = await loopingTask();
+      expect(AUTOMATIC_CONTINUATION_CHAIN_CEILING).toBe(3);
+      expect(await continueHeldExecutions(db, new Date())).toMatchObject({ continued: 0 });
+      expect(await continuationsOf(failed.id)).toHaveLength(0);
+      expect((await taskRow(task.id)).status).toBe("blocked");
+      const [checked] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id));
+      expect(checked!.evidence.freshContinuationCheck).toMatchObject({ kind: "person_owned", reason: AUTOMATIC_CONTINUATION_CEILING_REASON });
+      const [announced, ...repeated] = await ceilingActivity(task.id);
+      expect(announced?.details).toMatchObject({ reason: AUTOMATIC_CONTINUATION_CEILING_REASON, failedResets: 3 });
+      expect(repeated).toHaveLength(0);
+      // Every other entry point gets the same answer, and the operator notice is not repeated.
+      expect(await ensureFreshContinuation(db, { companyId: f.companyId, runId: failed.id, trigger: "assigned_work" }))
+        .toEqual({ kind: "person_owned", reason: AUTOMATIC_CONTINUATION_CEILING_REASON });
+      expect(await ceilingActivity(task.id)).toHaveLength(1);
+    }, 60_000);
+
+    it("a person's comment starts the count again", async () => {
+      const { f, task, failed } = await loopingTask();
+      await db.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: "board-user",
+        action: "issue.comment_added", entityType: "issue", entityId: task.id, createdAt: at(10) });
+      expect(await ensureFreshContinuation(db, { companyId: f.companyId, runId: failed.id, trigger: "held_recovery" }))
+        .toMatchObject({ kind: "continued" });
+      expect(await ceilingActivity(task.id)).toHaveLength(0);
+    }, 60_000);
+
+    it("a person's explicit retry starts the count again", async () => {
+      const { f, task, failed } = await loopingTask();
+      await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand",
+        triggerDetail: "manual", reason: "task_retry", requestedByActorType: "user", requestedByActorId: "board-user",
+        payload: { issueId: task.id }, status: "completed", createdAt: at(10) });
+      expect(await ensureFreshContinuation(db, { companyId: f.companyId, runId: failed.id, trigger: "held_recovery" }))
+        .toMatchObject({ kind: "continued" });
+    }, 60_000);
+
+    it("a chain that left issue progress does not count toward the ceiling", async () => {
+      const { f, task, failed } = await loopingTask();
+      // The agent commented during the chain that the latest reset followed.
+      await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.agentId, agentId: f.agentId,
+        action: "issue.comment_added", entityType: "issue", entityId: task.id, createdAt: at(70) });
+      expect(await ensureFreshContinuation(db, { companyId: f.companyId, runId: failed.id, trigger: "held_recovery" }))
+        .toMatchObject({ kind: "continued" });
+    }, 60_000);
+  });
 });

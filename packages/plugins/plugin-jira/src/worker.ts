@@ -3,7 +3,11 @@ import { SecretCache, createJiraClient } from "./auth.js";
 import { parseConfig, type JiraConnectorConfig } from "./config.js";
 import type { FetchLike } from "./jira-client.js";
 import { HealthStore, LinkStore, emptyHealth, recordError } from "./link-store.js";
-import { PLUGIN_ID, SYNC_JOB_KEY } from "./manifest.js";
+import { DEPLOY_HLG_JOB_KEY, DEPLOY_PROD_JOB_KEY, PLUGIN_ID, SYNC_JOB_KEY } from "./manifest.js";
+import { parseDeployConfig } from "./deploy/config.js";
+import { defaultExec, type ExecFn } from "./deploy/exec.js";
+import { claimSlot, jobConfig, runDeployHlg, runDeployProd, type DeployKind } from "./deploy/jobs.js";
+import type { ProbeFn } from "./deploy/prod.js";
 import { SyncEngine } from "./sync-engine.js";
 import { parseWebhook, verifySignature } from "./webhook.js";
 
@@ -12,6 +16,10 @@ export interface JiraPluginOptions {
   now?: () => Date;
   /** Delay before the first retry of a failed outbound projection; it doubles per attempt. */
   outboundRetryBaseMs?: number;
+  /** Runs git/ssh/composer for the deploy jobs (#233); tests inject a fake. */
+  exec?: ExecFn;
+  /** HTTP status of the post-deploy validation URL; tests inject a fake. */
+  probe?: ProbeFn;
 }
 
 const OUTBOUND_RETRY_BASE_MS = 30_000;
@@ -212,6 +220,49 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
         if (failures.length > 0) throw new Error(`jira sync failed for ${failures.join("; ")}`);
       });
 
+      /**
+       * Deterministic deploy jobs (#233), no agent and no AI. The host ticks
+       * them every few minutes in UTC; each company runs its own schedule and
+       * time zone once per slot. A manual run executes immediately.
+       */
+      const exec = options.exec ?? defaultExec;
+      const probe: ProbeFn =
+        options.probe ??
+        (async (url) => (await ctx.http.fetch(url, { method: "GET", redirect: "manual" } as RequestInit)).status);
+      const runDeploy = async (kind: DeployKind, job: { trigger: string; companyIds?: readonly string[] }) => {
+        const label = kind === "hlg" ? "deploy HLG" : "deploy PROD";
+        const companies = await configuredCompanies(ctx, job.companyIds);
+        const failures: string[] = [];
+        for (const { companyId, config: parsed } of companies) {
+          const raw = await ctx.config.get(companyId);
+          const deploy = parseDeployConfig(raw);
+          const settings = jobConfig(deploy, kind);
+          if (!settings.enabled) continue;
+          if (deploy.errors.length > 0 || parsed.errors.length > 0) {
+            failures.push(`${companyId}: config invalid: ${[...parsed.errors, ...deploy.errors].join("; ")}`);
+            continue;
+          }
+          const at = now();
+          if (job.trigger === "schedule" && !(await claimSlot(ctx, companyId, kind, settings, at))) continue;
+          try {
+            const report = await serialize(`deploy:${companyId}`, async () => {
+              const fetchImpl: FetchLike = options.fetch ?? ((url, init) => ctx.http.fetch(url, init));
+              const client = await createJiraClient(ctx, companyId, parsed.config, fetchImpl, secrets);
+              const deps = { ctx, companyId, client, exec, probe, now: at };
+              return kind === "hlg" ? runDeployHlg(deps, deploy.hlg) : runDeployProd(deps, deploy.prod);
+            });
+            ctx.logger.info(`jira ${label} finished`, { companyId, ...report });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            ctx.logger.error(`jira ${label} failed`, { companyId, error: message });
+            failures.push(`${companyId}: ${message}`);
+          }
+        }
+        if (failures.length > 0) throw new Error(`jira ${label} failed for ${failures.join("; ")}`);
+      };
+      ctx.jobs.register(DEPLOY_HLG_JOB_KEY, (job) => runDeploy("hlg", job));
+      ctx.jobs.register(DEPLOY_PROD_JOB_KEY, (job) => runDeploy("prod", job));
+
       ctx.events.on("issue.updated", async (event) => {
         if (!event.entityId) return;
         await projectIssue(ctx, event.companyId, event.entityId);
@@ -322,7 +373,8 @@ export function createJiraPlugin(options: JiraPluginOptions = {}) {
 
     async onValidateConfig(config) {
       const parsed = parseConfig(config);
-      return { ok: parsed.errors.length === 0, errors: parsed.errors, warnings: parsed.warnings };
+      const errors = [...parsed.errors, ...parseDeployConfig(config ?? {}).errors];
+      return { ok: errors.length === 0, errors, warnings: parsed.warnings };
     },
 
     async onHealth() {

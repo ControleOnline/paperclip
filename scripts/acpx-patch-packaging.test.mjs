@@ -24,6 +24,7 @@ import {
   createBundledInstallManifest,
   configureBundledProviderOverrides,
   materializePublishManifest,
+  PUBLISH_WORKSPACE_VERSION_ENV,
   selectBundledDependencyPatches,
   stageBundledEsbuildOptionalDependencies,
   stageBundledProviderOptionalDependencies,
@@ -485,6 +486,28 @@ test("bundled package staging materializes workspace dependency versions", () =>
     caret: "^2026.723.0",
     tilde: "~2026.723.0",
   });
+});
+
+test("staging verifiers pin workspace dependencies to the one staged release version", () => {
+  // The verifiers stage every package at one release version without touching
+  // source manifests, so a known workspace package (adapter-utils) must not keep
+  // its source version: npm would look for a version nobody staged (ETARGET).
+  const pkg = {
+    name: "@paperclipai/adapter-grok-local",
+    version: "0.0.0-verify.abc",
+    dependencies: { "@paperclipai/adapter-utils": "workspace:*", "@paperclipai/shared": "workspace:^", picocolors: "^1.1.1" },
+  };
+  const expected = { "@paperclipai/adapter-utils": "0.0.0-verify.abc", "@paperclipai/shared": "^0.0.0-verify.abc", picocolors: "^1.1.1" };
+  assert.notEqual(materializePublishManifest(pkg).dependencies["@paperclipai/adapter-utils"], "0.0.0-verify.abc");
+  assert.deepEqual(materializePublishManifest(pkg, { workspaceVersion: pkg.version }).dependencies, expected);
+  const previous = process.env[PUBLISH_WORKSPACE_VERSION_ENV];
+  process.env[PUBLISH_WORKSPACE_VERSION_ENV] = pkg.version;
+  try {
+    assert.deepEqual(materializePublishManifest(pkg).dependencies, expected);
+  } finally {
+    if (previous === undefined) delete process.env[PUBLISH_WORKSPACE_VERSION_ENV];
+    else process.env[PUBLISH_WORKSPACE_VERSION_ENV] = previous;
+  }
 });
 
 test("bundled package staging installs only dependencies included in the tarball", () => {
