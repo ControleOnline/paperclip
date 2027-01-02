@@ -4,7 +4,7 @@ import { connectorInstanceId, type TrelloConnectorConfig } from "./config.js";
 import { HealthStore, LinkStore, STATE_NAMESPACE, recordError, transitionLink } from "./link-store.js";
 import { ListIndex, listMatches, normalizeCard, normalizeComment } from "./normalize.js";
 import { OutboundEngine, issueLabel } from "./outbound.js";
-import { isAgentUnavailable, resolveDeliveryAgent, resolveReviewer, resolveRoute, type RoutableAgent, type RoutingDecision } from "./routing.js";
+import { isAgentUnavailable, noRouteMessage, resolveDeliveryAgent, resolveReviewer, resolveRoute, unusableRoutingTargets, type RoutableAgent, type RoutingDecision } from "./routing.js";
 import { UNTRUSTED_NOTICE, hasSyncMarker, renderComment, renderNewComments, renderPacket, renderPointer, renderRejection, renderTitle } from "./task-packet.js";
 import { TrelloError, type TrelloClient } from "./trello-client.js";
 import type { CardLink, ConnectorHealth, ExternalCard, ExternalComment } from "./types.js";
@@ -243,6 +243,12 @@ export class SyncEngine {
     } catch (error) {
       this.health.warnings.push(`external link backfill failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    try {
+      // #287: a dead routing target shows in health on every poll, not only when a card fails to import.
+      for (const w of unusableRoutingTargets(this.deps.config, await this.agentList())) this.warn(`routing: ${w}`);
+    } catch (error) {
+      this.warn(`routing target check failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
     const stats: PollStats = { created: 0, updated: 0, reconciled: 0, errors: 0 };
     const startedAt = this.deps.now();
     const board = this.deps.config.board;
@@ -348,7 +354,7 @@ export class SyncEngine {
 
   async importCard(card: ExternalCard): Promise<ApplyOutcome> {
     const route = resolveRoute(card, this.deps.config, await this.agentList());
-    if (!route.agentId) throw new TrelloError("config_invalid", `no routing target for ${card.cardKey}; configure routing.deliveryAgent`);
+    if (!route.agentId) throw new TrelloError("config_invalid", noRouteMessage(card.cardKey, this.deps.config, route));
     const comments = await this.cardComments(card);
     const existing = await this.findExistingIssue(card);
     const issue = existing ?? await this.deps.ctx.issues.create({
