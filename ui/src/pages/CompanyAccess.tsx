@@ -5,8 +5,8 @@ import {
   hidesCompanyPage,
   type Agent,
 } from "@paperclipai/shared";
-import { Shield, ShieldCheck, Trash2, UserPlus } from "lucide-react";
-import { accessApi, type CompanyMember } from "@/api/access";
+import { KeyRound, Shield, ShieldCheck, Trash2, UserPlus } from "lucide-react";
+import { accessApi, type CompanyMember, type MemberPasswordResetResponse } from "@/api/access";
 import { agentsApi } from "@/api/agents";
 import { cloudApi } from "@/api/cloud";
 import { issuesApi } from "@/api/issues";
@@ -197,6 +197,21 @@ export function CompanyAccess() {
         status: reassignmentIssueStatuses,
       }),
     enabled: !!selectedCompanyId && !!removingMember,
+  });
+
+  // paperclip#169: admin-issued single-use reset link for a member who lost access.
+  const [passwordReset, setPasswordReset] = useState<
+    { member: CompanyMember; result: MemberPasswordResetResponse } | null
+  >(null);
+  const passwordResetMutation = useMutation({
+    mutationFn: async (member: CompanyMember) => ({
+      member,
+      result: await accessApi.issueMemberPasswordReset(selectedCompanyId!, member.id),
+    }),
+    onSuccess: (data) => setPasswordReset(data),
+    onError: (error) => {
+      pushToast({ title: "Could not create a reset link", body: describeError(error).body, tone: "error" });
+    },
   });
 
   const archiveMemberMutation = useMutation({
@@ -415,6 +430,18 @@ export function CompanyAccess() {
                         <Button size="sm" variant="outline" onClick={() => setEditingMemberId(member.id)}>
                           Edit
                         </Button>
+                        {member.principalType === "user" && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => passwordResetMutation.mutate(member)}
+                            disabled={passwordResetMutation.isPending}
+                            title="Create a single-use link so this person can choose a new password"
+                          >
+                            <KeyRound className="mr-1 h-3.5 w-3.5" />
+                            Reset password
+                          </Button>
+                        )}
                         <span
                           className="inline-flex"
                           title={!canArchive ? removalReason ?? undefined : undefined}
@@ -502,6 +529,49 @@ export function CompanyAccess() {
             >
               {updateMemberMutation.isPending ? "Saving…" : "Save member"}
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!passwordReset} onOpenChange={(open) => !open && setPasswordReset(null)}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle>Password reset link</DialogTitle>
+            <DialogDescription>
+              {passwordReset?.result.emailSent
+                ? `We emailed this link to ${passwordReset.member.user?.email ?? memberDisplayName(passwordReset.member)}. You can also copy it and send it yourself.`
+                : `Email is not configured on this instance, so nothing was sent. Copy the link and send it to ${memberDisplayName(passwordReset?.member ?? null)} privately.`}
+            </DialogDescription>
+          </DialogHeader>
+          {passwordReset && (
+            <div className="space-y-2">
+              <input
+                readOnly
+                aria-label="Password reset link"
+                className="w-full rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-xs"
+                value={passwordReset.result.resetUrl}
+                onFocus={(event) => event.currentTarget.select()}
+              />
+              <p className="text-xs text-muted-foreground">
+                The link works once and expires {new Date(passwordReset.result.expiresAt).toLocaleString()}. Creating a new
+                link does not cancel earlier ones until they expire or one is used.
+              </p>
+            </div>
+          )}
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => {
+                if (!passwordReset) return;
+                void navigator.clipboard?.writeText(passwordReset.result.resetUrl).then(
+                  () => pushToast({ title: "Link copied", tone: "success" }),
+                  () => pushToast({ title: "Copy failed; select the link and copy it", tone: "warn" }),
+                );
+              }}
+            >
+              Copy link
+            </Button>
+            <Button onClick={() => setPasswordReset(null)}>Done</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

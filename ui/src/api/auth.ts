@@ -190,6 +190,20 @@ export const authApi = {
     await authPost("/sign-up/email", input);
   },
 
+  // Better Auth answers the same way whether or not the email exists, so the UI
+  // can show a neutral confirmation (no account enumeration).
+  requestPasswordReset: async (input: { email: string }) => {
+    await authPost("/request-password-reset", input);
+  },
+
+  resetPassword: async (input: { token: string; newPassword: string }) => {
+    await authPost("/reset-password", input);
+  },
+
+  changePassword: async (input: { currentPassword: string; newPassword: string; revokeOtherSessions?: boolean }) => {
+    await authPost("/change-password", input);
+  },
+
   getProfile: async (): Promise<CurrentUserProfile> => {
     const res = await fetch("/api/auth/profile", {
       credentials: "include",
