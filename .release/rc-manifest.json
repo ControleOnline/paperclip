@@ -1,38 +1,14 @@
 {
-  "rc": "rc/423-437-427",
+  "rc": "rc/439",
   "repo": "ControleOnline/paperclip",
-  "base": "911c4f82b52726d845a9bbf20e0fc49052dee0e3",
-  "baseReason": "queued rc/423-437 tip (gap unit pc-deploy-gap-911c pending), itself on installed rc/423 318db616",
+  "base": "55b3af4c86d5c2a7fa579a8920bcc78740506abf",
+  "baseReason": "installed rc/423-437-427 (install.json sha, 2027-01-02T10:02Z)",
   "tasks": [
     {
-      "issue": "ControleOnline/paperclip#423",
-      "pr": "ControleOnline/paperclip#424",
-      "head": "e68ebbde4f",
-      "merge": "eb49c4c91c",
-      "gates": [
-        "agent:developer:done",
-        "agent:qa:accepted",
-        "agent:security:accepted",
-        "agent:design-ux:accepted"
-      ]
-    },
-    {
-      "issue": "ControleOnline/paperclip#437",
-      "pr": "ControleOnline/paperclip#438",
-      "head": "cf32e7b199",
-      "merge": "cf32e7b199",
-      "gates": [
-        "agent:developer:done",
-        "agent:qa:accepted",
-        "agent:security:accepted",
-        "agent:design-ux:accepted"
-      ]
-    },
-    {
-      "issue": "ControleOnline/paperclip#427",
-      "pr": "ControleOnline/paperclip#428",
-      "head": "1d62da43a6",
-      "merge": "c53dda0475",
+      "issue": "ControleOnline/paperclip#439",
+      "pr": "ControleOnline/paperclip#440",
+      "head": "e7a268cc30",
+      "merge": "1e4d54f817",
       "gates": [
         "agent:developer:done",
         "agent:qa:accepted",
@@ -43,7 +19,7 @@
   ],
   "excluded": [],
   "stackedOn": {
-    "rc": "rc/423-437",
-    "sha": "911c4f82b52726d845a9bbf20e0fc49052dee0e3"
+    "rc": "rc/423-437-427",
+    "sha": "55b3af4c86d5c2a7fa579a8920bcc78740506abf"
   }
 }
