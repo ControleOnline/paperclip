@@ -28,6 +28,14 @@ describe("classifyProviderLimitFailure", () => {
     expect(limit!.retryAt.getTime() - now.getTime()).toBe(360 * 60_000);
   });
 
+  it("reads exhausted credit as a quota even when redaction mangled the 402 (#306)", () => {
+    const limit = classifyProviderLimitFailure({
+      errorMessage: "ACP agent reported a terminal service failure.\nAPI Error: 4***REDACTED***2 This request would exceed your available credits given your current in-flight requests. Retry after in-flight requests settle, or add credits.",
+      errorCode: "acpx_turn_failed", now, fallbackWaitMs: 360 * 60_000,
+    });
+    expect(limit).toMatchObject({ kind: "quota", reported: false });
+  });
+
   it("waits a minute for a bare 429", () => {
     const limit = classifyProviderLimitFailure({ errorMessage: "HTTP 429 Too Many Requests", now });
     expect(limit).toMatchObject({ kind: "rate_limit", reported: false });

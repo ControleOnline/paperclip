@@ -43,6 +43,27 @@ export function isInvalidProviderCredentialText(text: string | null | undefined)
   return Boolean(text && INVALID_PROVIDER_CREDENTIAL_RE.test(text));
 }
 
+/**
+ * ControleOnline fork (#306): a provider that refuses the turn because the
+ * account has no credit left ("API Error: 402 ... exceed your available
+ * credits") is an allowance limit, not a service failure. It must be read from
+ * the raw provider text: redaction can mangle the status code (a configured
+ * env value "0" turned "402" into "4***REDACTED***2" on 2026-12-29), so the
+ * server-side quota classifier never saw it and recovery retried every minute
+ * until the agent went to `error`. Classified here as `provider_quota`, the run
+ * becomes a provider-limit wait and the model fallback moves to the next option.
+ */
+const PROVIDER_CREDIT_EXHAUSTED_RE =
+  /\b402\b[^\n]{0,80}\b(?:credits?|balance|payment|billing)\b|exceeds? your (?:available |remaining )?credits?|insufficient[_\s](?:credits?|balance|funds)|(?:out of|no (?:remaining )?)credits\b|credit balance is too low|payment required/i;
+
+export function classifyProviderCreditFailure(
+  failure: AcpxTerminalSessionFailure,
+): Pick<AdapterExecutionResult, "errorCode" | "errorFamily"> | null {
+  const text = `${failure.title ?? ""}\n${failure.details ?? ""}`;
+  if (!PROVIDER_CREDIT_EXHAUSTED_RE.test(text)) return null;
+  return { errorCode: "provider_quota", errorFamily: "provider_quota" };
+}
+
 // Leave room under the server's 64 KiB run-log chunk limit even when every
 // retained character needs JSON escaping. The transcript stores the text once.
 const FIELD_LIMITS = { title: 4096, details: 24576 } as const;
