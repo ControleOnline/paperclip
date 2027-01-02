@@ -440,7 +440,8 @@ export class SyncEngine {
    * check; an open issue of the owner they reference with no stage label
    * gets `project.mergedPrStageLabel` (agent:qa), so auto-add takes it to the
    * project and the same poll imports and routes it. Issues in a human column
-   * (Backlog, Blocked, In Review) are never touched (R10). Capped per poll.
+   * (Backlog, Blocked, In Review) are never touched (R10), nor umbrellas
+   * ([Pacote] title or with sub-issues, paperclip#430). Capped per poll.
    */
   private async labelMergedPrIssues(entries: RawEntry[]): Promise<number> {
     const project = this.deps.config.project;
@@ -474,6 +475,14 @@ export class SyncEngine {
         try {
           const raw = await this.deps.client.getIssue(ref.repository, ref.number);
           if (!raw || raw.pull_request || raw.state !== "open") continue;
+          // paperclip#430: an umbrella ([Pacote] title or native sub-issues) has no
+          // delivery of its own; agent:qa on it took a Working slot and QA rejected
+          // it (api-monitor#65, CON-1897). The work is checked on the sub-issues.
+          const subIssues = raw.sub_issues_summary?.total ?? 0;
+          if (/^\s*\[pacote\]/i.test(raw.title ?? "") || subIssues > 0) {
+            this.deps.ctx.logger.info("merged pull request skipped umbrella issue", { companyId: this.deps.companyId, repository: ref.repository, number: ref.number, pull: `${pullRepo}#${pull.number}`, reason: subIssues > 0 ? `has ${subIssues} sub-issues` : "[Pacote] title" });
+            continue;
+          }
           const names = (raw.labels ?? []).map((l) => normalizeName(typeof l === "string" ? l : l.name ?? ""));
           if (stageRoles(names).length > 0) continue;
           if (raw.node_id) {
