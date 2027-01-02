@@ -298,9 +298,20 @@ export function parkedOnMonitor(status: string, monitorAt: Date | string | null 
  * monitor with no run, is not live work either. Only "in_review": a todo uses
  * parkedOnMonitor (the legacy count shares it), DevOps is excluded by the caller.
  */
-export function parkedInReview(task: Pick<BoardTask, "status" | "monitorAt" | "activeRun" | "humanOwned">, nowMs: number): boolean {
+export function parkedInReview(
+  task: Pick<BoardTask, "status" | "monitorAt" | "activeRun" | "humanOwned"> & Partial<Pick<BoardTask, "assigneeRole">>,
+  nowMs: number,
+  labels?: Iterable<string>,
+): boolean {
   const at = toMs(task.monitorAt);
-  return task.status === "in_review" && !task.activeRun && !task.humanOwned && at !== null && at > nowMs;
+  if (!(task.status === "in_review" && !task.activeRun && !task.humanOwned && at !== null && at > nowMs)) return false;
+  // paperclip#423: "on its own stage" only. A stage label of another role is a
+  // pending hand-off (e.g. Developer done, QA full): the card stays in Working.
+  if (labels) {
+    const stages = stageRoles(labels);
+    if (stages.length > 0 && !stages.includes(task.assigneeRole ?? "")) return false;
+  }
+  return true;
 }
 
 /** Role key of a stage label name: legacy Design/UX names fold into design-ux. */
@@ -486,7 +497,7 @@ function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
   const task = item.task;
   // R07: DevOps never parks on a monitor before Deploy; its monitor does not exempt it.
   const devopsBeforeDeploy = task?.assigneeRole === "devops" && !DEPLOY_COLUMNS.has(column ?? "");
-  const parked = !!task && !devopsBeforeDeploy && (parkedOnMonitor(task.status, task.monitorAt, nowMs) || parkedInReview(task, nowMs));
+  const parked = !!task && !devopsBeforeDeploy && (parkedOnMonitor(task.status, task.monitorAt, nowMs) || parkedInReview(task, nowMs, item.labels));
   // R18: a gate review (QA, Security, DBA, Design/UX) of a person's delivery is
   // not a capture of the person's card; the person keeps the code.
   const humanWorking = column === BOARD_COLUMNS.working && (item.humanAssignees?.length ?? 0) > 0 && !gateReviewOfPerson(item);
@@ -1206,7 +1217,7 @@ export function checkInvariants(before: BoardState, after: BoardState, config: B
 
     // R05: Working never goes back to Ready (or Backlog) between gates.
     // R17: a card parked in_review is the one exception (it was not between gates).
-    const parkedOut = column === BOARD_COLUMNS.ready && !!was.task && parkedInReview(was.task, nowMs);
+    const parkedOut = column === BOARD_COLUMNS.ready && !!was.task && parkedInReview(was.task, nowMs, was.labels);
     if (wasColumn === BOARD_COLUMNS.working && (column === BOARD_COLUMNS.ready || column === BOARD_COLUMNS.backlog) && !parkedOut) {
       violations.push({ ruleId: "R05-working-stays-until-in-review", key, message: `Working -> ${column}` });
     }

@@ -561,4 +561,20 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     const human = board([item(1, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_review", humanOwned: true, monitorAt: later }) })]);
     expect(at(decideBoard(human, c), 1).name).not.toBe("parkedToReady");
   });
+
+  it("R17 (paperclip#423): hand-off pendente (label de outro estágio) não é estacionamento: o card fica em Working até o próximo agente pegar", () => {
+    const later = "2027-01-02T09:26:25.000Z";
+    // app-ia#2 on 2027-01-01 21:32Z: Developer delivered (agent:qa), QA queue full,
+    // the task stayed in_review with the Developer on a future monitor.
+    const pending = { column: working, labels: ["agent:qa", "agent:developer:done", NA], task: task({ status: "in_review", assigneeRole: "developer", monitorAt: later }) };
+    const state = board([item(1, pending)]);
+    const c = cfg({ maxWorking: 5 });
+    const decision = decideBoard(state, c);
+    expect(at(decision, 1).name).not.toBe("parkedToReady");
+    expect(decision.summary.occupancy).toBe(1);
+    expect(find(applyDecision(state, decision), 1).column).toBe(working);
+    // A forced Working -> Ready on that card is still an R05 violation.
+    const moved = board([item(1, { ...pending, column: ready })]);
+    expect(checkInvariants(state, moved, c).map((v) => v.ruleId)).toContain("R05-working-stays-until-in-review");
+  });
 });
