@@ -142,7 +142,9 @@ describe("maxWorking counts the Working column (#203)", () => {
   const byTitle = async (env: Awaited<ReturnType<typeof createEnv>>, title: string) =>
     (await env.issues()).find((i) => i.title.includes(title));
 
-  it("5 cards in Working, done/blocked included, defer a new admission", async () => {
+  // paperclip#451 (Luiz, 02/01): the cap counts executions, not cards. A
+  // Working card whose task is done is not an execution; a blocked one still is.
+  it("5 cards in Working: a done one frees its slot, a blocked one keeps it", async () => {
     const env = await createEnv({ ...BOARD, admission: CAP });
     await working(env, 1, 5);
     expect(await env.issues()).toHaveLength(5);
@@ -150,7 +152,10 @@ describe("maxWorking counts the Working column (#203)", () => {
     await env.updateIssue((await byTitle(env, "Working 2"))!.id, { status: "blocked" });
     await ready(env, 6, "New task");
     await env.sync();
-    expect(await byTitle(env, "New task")).toBeUndefined();
+    expect(await byTitle(env, "New task")).toBeTruthy();
+    await ready(env, 7, "Second new task");
+    await env.sync();
+    expect(await byTitle(env, "Second new task")).toBeUndefined();
   });
 
   // paperclip#348 rule: a todo parked on a future monitor occupies neither the

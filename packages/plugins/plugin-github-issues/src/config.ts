@@ -50,6 +50,12 @@ export interface AdmissionConfig {
    * move (#280). Default false.
    */
   dispatchOnPoll: boolean;
+  /**
+   * paperclip#451: priority lane outside maxWorking, highest first (agent
+   * names or role keys). One execution at a time; the first is never held.
+   * Empty = the default SysAdmin > Manager > CTO.
+   */
+  priorityLane: string[];
 }
 
 export interface RoutingRuleConfig {
@@ -215,6 +221,13 @@ export interface GitHubConnectorConfig {
    * (rollback switch).
    */
   boardMachine?: { publication: PublicationRule; mode: BoardMachineMode };
+  /**
+   * paperclip#362: minutes a live task (in_progress, in_review, blocked) may
+   * go without real activity (run, comment, status or label change; never the
+   * plugin's own writes) before its card goes to Blocked and frees its slot.
+   * 0 = off. Optional: absent = 120.
+   */
+  stallMinutes?: number;
 }
 
 export interface ParsedConfig {
@@ -255,12 +268,16 @@ function parseAdmission(value: unknown): AdmissionConfig {
     stages: strings(raw.stages),
     stageGate: raw.stageGate === "priority" ? "priority" : "pipeline",
     dispatchOnPoll: raw.dispatchOnPoll === true,
+    priorityLane: strings(raw.priorityLane),
   };
 }
 
 function bool(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
 }
+
+/** paperclip#362: default of stallMinutes (the owner's 2 hours). */
+export const DEFAULT_STALL_MINUTES = 120;
 
 function num(value: unknown, fallback: number, min: number, max: number): number {
   const n = typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : fallback;
@@ -488,6 +505,7 @@ export function parseConfig(raw: Record<string, unknown> | null | undefined): Pa
       publication: parsePublicationRule(obj(input.boardMachine).publication),
       mode: obj(input.boardMachine).mode === "shadow" ? "shadow" : "enforce",
     },
+    stallMinutes: num(input.stallMinutes, DEFAULT_STALL_MINUTES, 0, 7 * 24 * 60),
   };
 
   const rawAdmission = obj(input.admission);

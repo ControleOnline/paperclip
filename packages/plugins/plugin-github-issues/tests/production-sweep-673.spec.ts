@@ -5,7 +5,7 @@ import { REPO } from "./fake-github.js";
 // agents-brain-community#673 (R12): api-platform-integration#586 sat open in
 // Ready with agent:devops:production and a finished task. The machine logged
 // "productionToDone" on every pass in enforce mode but nothing applied it.
-// The pass now applies the move, like the R17 parked sweep.
+// The pass now applies the move, like the other board-machine sweeps.
 const COLUMNS = ["Ready", "Working", "In Review", "Deploy"];
 
 async function publishedIn(column: string, status: string) {

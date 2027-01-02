@@ -1,4 +1,5 @@
 import type { AdfNode } from "../src/adf.js";
+import { adfCommentProblems } from "./adf-schema.js";
 
 export const SITE = "https://example.atlassian.net";
 export const CLOUD_ID = "cloud-1";
@@ -200,6 +201,9 @@ export class FakeJira {
       }
       if (sub === "/comment" && method === "POST") {
         if (this.commentRejection) return json(this.commentRejection, 400);
+        // Like Jira Cloud (#112): a body outside the ADF schema fails the whole comment.
+        const problems = adfCommentProblems(body.body);
+        if (problems.length > 0) return json({ errorMessages: ["INVALID_INPUT"], errors: { comment: "INVALID_INPUT" }, problems }, 400);
         const comment = this.addComment(issue.id, { accountId: SERVICE_ACCOUNT, displayName: "Paperclip Bot" }, body.body);
         return json({ id: comment.id }, 201);
       }

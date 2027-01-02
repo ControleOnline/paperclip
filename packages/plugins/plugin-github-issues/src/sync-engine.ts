@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import { promoteBacklog, type PromotionHost } from "./backlog-promotion.js";
 import { completeAdmittedPackages, deliveredParentComplete } from "./package-completion.js";
-import { connectorInstanceId, inboundAllowed, normalizeName, outboundAllowed, type GitHubConnectorConfig, type ProjectConfig } from "./config.js";
+import { connectorInstanceId, DEFAULT_STALL_MINUTES, inboundAllowed, normalizeName, outboundAllowed, type GitHubConnectorConfig, type ProjectConfig } from "./config.js";
 import { GitHubError, type GitHubClient, type GitHubRawIssue, type ProjectItemState, type ProjectMeta } from "./github-client.js";
 import { humanOwner, linkedHumanOwner, recordSeenHumans, releaseToHuman, resumeFromHuman, type OwnershipPort } from "./human-ownership.js";
 import { HealthStore, LinkStore, recordError, transitionLink } from "./link-store.js";
@@ -29,10 +29,10 @@ import {
 } from "./database-review.js";
 import { entryKey, isLoose, siblingsOf } from "./packaging.js";
 import { englishFlowLabel } from "./english-labels.js";
-import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision } from "./design.js";
-import { agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, shadowReport } from "./board-shadow.js";
+import { deliveryGates, designPolicyOf, shouldLabelNotApplicable, withDesignLabel, type DesignDecision, LEGACY_DESIGN_NOT_APPLICABLE_LABEL } from "./design.js";
+import { activityFingerprint, advanceActivityClock, agentRoles, boardConfigFromConnector, boardStateFromRead, boardTask, isExecutionHeld, lastRealCommentAt, shadowReport, type ActivityClock } from "./board-shadow.js";
 import { addEdge, inheritedRanks, parseDependencyRefs, refKey, type BlockingEdges, type IssueRef } from "./dependency-priority.js";
-import { BOARD_COLUMNS, decideBoard, gateReviewOfPerson, gatesComplete, inReviewWithoutGates, isDocumentationRole, machineColumnFor, occupancy, parkedOnMonitor, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
+import { BOARD_COLUMNS, decideBoard, gateReviewOfPerson, gatesComplete, inReviewWithoutGates, isDocumentationRole, laneExecuting, laneHeldRole, machineColumnFor, occupancy, outsideCeiling, parkedOnMonitor, stageRoles, withColumn, type BoardConfig, type BoardState, type ColumnVerdict, type TaskStatus } from "./board-machine.js";
 
 export interface EngineDeps {
   ctx: PluginContext;
@@ -124,17 +124,29 @@ export const isParkedOnMonitor = (issue: Pick<Issue, "status" | "monitorNextChec
 const BOARD_FRESH_MS = 45 * 60_000;
 /** CON-1778: Blocked cards checked per pass for a release (one GraphQL read each). */
 const BLOCKED_RELEASE_LIMIT = 10;
+/** paperclip#362 (R19): the reason written on GitHub and in Paperclip when a stalled task goes to Blocked. */
+export function stallReason(since: string, minutes: number): string {
+  return `Impedimento automático (paperclip#362): nenhuma atividade real (run, comentário, troca de status ou label) desde ${since || "a última leitura"}, mais de ${minutes} min. O card foi para Blocked e a vaga foi liberada para a próxima issue de Ready. Para retomar, o agente ou uma pessoa tira a task de blocked.`;
+}
+
+/** paperclip#362: statuses and columns the activity clock follows (R19), and Paperclip comment reads per pass. */
+const STALL_STATUSES = new Set(["in_progress", "in_review", "blocked"]);
+const STALL_COLUMNS = new Set(["ready", "working"]);
+const STALL_COMMENT_READS = 20;
 /** paperclip#399: open cards in Done (no production) restored per pass. */
 const STRANDED_DONE_LIMIT = 20;
-/** Machine transitions the sweep applies from the fresh board read (paperclip#348). */
-const SWEPT_TRANSITIONS = new Set(["parkedToReady", "productionToDone", "inReviewWithoutGatesToReady", "rcToInReview"]);
+/**
+ * Machine transitions the sweep applies from the fresh board read (paperclip#348).
+ * paperclip#414: parkedToReady is gone (zero Working -> Ready, R05/R17).
+ */
+const SWEPT_TRANSITIONS = new Set(["productionToDone", "inReviewWithoutGatesToReady", "rcToInReview"]);
 /**
  * paperclip#348: task statuses whose column the machine decides. Blocked
  * (external wait, agents-brain-community#591) stays config-driven. in_review
- * (the configured gate-checked hand-off) is decided only by R17: a parked card
- * leaves Working; any other in_review verdict is no opinion.
+ * (the configured gate-checked hand-off) is no opinion: paperclip#414 dropped
+ * the R17 parked card Working -> Ready, a stage task waiting stays in Working.
  */
-const MACHINE_STATUSES = new Set(["in_progress", "done", "in_review"]);
+const MACHINE_STATUSES = new Set(["in_progress", "done"]);
 /** paperclip#348: columns the machine drives; elsewhere "no transition" is no opinion. */
 const MACHINE_COLUMNS = new Set(["ready", "working", "done"]);
 
@@ -201,7 +213,7 @@ export class SyncEngine {
    */
   /** paperclip#348: column moves the plugin issued in the current pass (shadow "after" state). */
   private readonly passMoves = new Map<string, string>();
-  private board: { state: BoardState; config: BoardConfig; roles: Map<string, string>; readAt: number; admitted: number } | null = null;
+  private board: { state: BoardState; config: BoardConfig; roles: Map<string, string>; readAt: number; admitted: number; laneAdmitted?: boolean } | null = null;
   private workingSnapshotAt = 0;
   private projectCache = new Map<string, ProjectItemState>();
   private commentCache = new Map<string, ExternalComment[]>();
@@ -429,7 +441,8 @@ export class SyncEngine {
    * check; an open issue of the owner they reference with no stage label
    * gets `project.mergedPrStageLabel` (agent:qa), so auto-add takes it to the
    * project and the same poll imports and routes it. Issues in a human column
-   * (Backlog, Blocked, In Review) are never touched (R10). Capped per poll.
+   * (Backlog, Blocked, In Review) are never touched (R10), nor umbrellas
+   * ([Pacote] title or with sub-issues, paperclip#430). Capped per poll.
    */
   private async labelMergedPrIssues(entries: RawEntry[]): Promise<number> {
     const project = this.deps.config.project;
@@ -463,6 +476,14 @@ export class SyncEngine {
         try {
           const raw = await this.deps.client.getIssue(ref.repository, ref.number);
           if (!raw || raw.pull_request || raw.state !== "open") continue;
+          // paperclip#430: an umbrella ([Pacote] title or native sub-issues) has no
+          // delivery of its own; agent:qa on it took a Working slot and QA rejected
+          // it (api-monitor#65, CON-1897). The work is checked on the sub-issues.
+          const subIssues = raw.sub_issues_summary?.total ?? 0;
+          if (/^\s*\[pacote\]/i.test(raw.title ?? "") || subIssues > 0) {
+            this.deps.ctx.logger.info("merged pull request skipped umbrella issue", { companyId: this.deps.companyId, repository: ref.repository, number: ref.number, pull: `${pullRepo}#${pull.number}`, reason: subIssues > 0 ? `has ${subIssues} sub-issues` : "[Pacote] title" });
+            continue;
+          }
           const names = (raw.labels ?? []).map((l) => normalizeName(typeof l === "string" ? l : l.name ?? ""));
           if (stageRoles(names).length > 0) continue;
           if (raw.node_id) {
@@ -875,6 +896,7 @@ export class SyncEngine {
     await this.sweepParked();
     await this.sweepReleasedBlocked();
     await this.sweepStrandedDone();
+    await this.sweepStalled();
     if (stats.errors === 0) {
       // A clean sync clears the error the last failure left behind, as the Jira connector does.
       this.health.lastError = null;
@@ -914,19 +936,72 @@ export class SyncEngine {
         if (issue) issues.set(issue.id, issue);
       }
       const agents = await this.shadowAgents();
+      const tasks = entries.map((entry) => this.normalize(entry));
       return boardStateFromRead({
         now: this.nowIso(),
         config: this.deps.config,
-        tasks: entries.map((entry) => this.normalize(entry)),
+        tasks,
         links,
         issues,
         roles: agentRoles(agents),
         pendingMoves: after ? this.passMoves : undefined,
+        // paperclip#362: the sweep decides from the after-pass read only.
+        activity: after ? await this.activityClocks(tasks, links, issues) : undefined,
       });
     } catch (error) {
       this.deps.ctx.logger.warn("[plugin] board-machine shadow read failed", { companyId: this.deps.companyId, error: errorOf(error).message });
       return null;
     }
+  }
+
+  /**
+   * paperclip#362 (R19): advances the activity clock of every live task on a
+   * Ready/Working card and returns issue id -> last real activity. The clock
+   * moves with what agents and people change, never with the plugin's own
+   * writes (see activityFingerprint). A candidate past stallMinutes has its
+   * Paperclip comments read (a run leaves one), STALL_COMMENT_READS per pass;
+   * one not read is not judged this pass. Any failure = no clock (nothing stalls).
+   */
+  private async activityClocks(tasks: ExternalTask[], links: Map<string, TaskLink>, issues: Map<string, Issue>): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    const minutes = this.deps.config.stallMinutes ?? DEFAULT_STALL_MINUTES;
+    if (!(minutes > 0)) return out;
+    try {
+      const key = { scopeKind: "company" as const, scopeId: this.deps.companyId, namespace: STATE_NAMESPACE, stateKey: `stall-clock:v1:${this.instanceId}` };
+      const stored = await this.deps.ctx.state.get(key);
+      const prev = stored && typeof stored === "object" && !Array.isArray(stored) ? (stored as Record<string, ActivityClock>) : {};
+      const next: Record<string, ActivityClock> = {};
+      // Host wall clock, like the fresh board's `now` and the host's own times.
+      const now = new Date().toISOString();
+      const nowMs = Date.parse(now);
+      let changed = false;
+      let reads = 0;
+      for (const task of tasks) {
+        const link = links.get(task.externalId);
+        const issue = link ? issues.get(link.issueId) : undefined;
+        if (!link || !issue || next[issue.id] || !STALL_STATUSES.has(issue.status)) continue;
+        if (!STALL_COLUMNS.has(normalizeName(task.envelope.projectColumn ?? ""))) continue;
+        let clock = advanceActivityClock(prev[issue.id], issue, activityFingerprint(issue, task, link), now);
+        let judged = true;
+        if (nowMs - Date.parse(clock.at) > minutes * 60_000 && !this.hasActiveRun(issue)) {
+          if (reads < STALL_COMMENT_READS) {
+            reads += 1;
+            const comment = lastRealCommentAt(await this.deps.ctx.issues.listComments(issue.id, this.deps.companyId));
+            if (comment && comment > clock.at) clock = { ...clock, at: comment };
+          } else {
+            judged = false;
+          }
+        }
+        next[issue.id] = clock;
+        if (prev[issue.id] !== clock) changed = true;
+        if (judged) out.set(issue.id, clock.at);
+      }
+      if (changed || Object.keys(prev).length !== Object.keys(next).length) await this.deps.ctx.state.set(key, next);
+    } catch (error) {
+      this.deps.ctx.logger.warn("[plugin] stall activity clock failed", { companyId: this.deps.companyId, error: errorOf(error).message });
+      return new Map();
+    }
+    return out;
   }
 
   /** Agents read for the shadow only: the engine's agent cache is left as the pass fills it. */
@@ -998,7 +1073,6 @@ export class SyncEngine {
       const verdict = machineColumnFor(board.state, `${link.repository}#${link.number}`, { column: link.baseSnapshot.stateName ?? null, task }, board.config);
       // A column the machine does not drive (Deploy HLG, Deploy, ...) with no
       // transition is no opinion: the configured move stays (#280 hand-on).
-      if (status === "in_review" && verdict?.transition !== "parkedToReady") return null;
       if (verdict && verdict.transition === "none" && !MACHINE_COLUMNS.has(verdict.column ?? "")) return null;
       return verdict;
     } catch (error) {
@@ -1008,11 +1082,10 @@ export class SyncEngine {
   }
 
   /**
-   * paperclip#348 R17 sweep: the in_review hand-off runs once per status
-   * change, so a card parked before R17 shipped (app-community#2255) kept its
-   * Working slot on GitHub. Each pass applies the machine's parkedToReady
-   * and productionToDone (R12, agents-brain-community#673) moves from the
-   * fresh board read; nothing else is moved here.
+   * paperclip#348 sweep: each pass applies the machine's productionToDone
+   * (R12, agents-brain-community#673), inReviewWithoutGatesToReady (R18) and
+   * rcToInReview moves from the fresh board read; nothing else is moved here.
+   * paperclip#414: no parkedToReady any more (zero Working -> Ready).
    */
   private async sweepParked(): Promise<void> {
     const board = this.freshBoard();
@@ -1024,7 +1097,7 @@ export class SyncEngine {
       for (const t of decideBoard(board.state, board.config).transitions) {
         // agents-brain-community#673: productionToDone (R12) was only logged in
         // enforce mode (api-platform-integration#586 sat in Ready with
-        // agent:devops:production): the sweep applies it like parkedToReady.
+        // agent:devops:production): the sweep applies it.
         // paperclip#348 (CON-1558): inReviewWithoutGatesToReady (R18, an ungated
         // card idle in In Review) and rcToInReview (paperclip#421, a homologated
         // card nobody holds) were decided but never applied.
@@ -1052,7 +1125,7 @@ export class SyncEngine {
           if (!moved) return;
           await this.links.save(link);
           const toDone = normalizeName(moved) === "done";
-          this.deps.ctx.logger.info(toDone ? "[plugin] board-machine production to done" : "[plugin] board-machine parked to ready", { companyId: this.deps.companyId, externalKey: link.externalKey, from, column: moved, ruleId: toDone ? "R12-deploy-only-devops-production-to-done" : "R17-parked-in-review-frees-working" });
+          this.deps.ctx.logger.info(toDone ? "[plugin] board-machine production to done" : "[plugin] board-machine swept move", { companyId: this.deps.companyId, externalKey: link.externalKey, from, column: moved, ruleId: toDone ? "R12-deploy-only-devops-production-to-done" : null });
         });
       }
     }
@@ -1065,6 +1138,56 @@ export class SyncEngine {
         const moved = await this.moveUnlinkedCard(ref, column);
         if (moved) this.deps.ctx.logger.info("[plugin] board-machine moved unlinked card", { companyId: this.deps.companyId, externalKey: key, column: moved });
       });
+    }
+  }
+
+  /**
+   * paperclip#362 (R19, owner's order over R10): a live task (in_progress,
+   * in_review, blocked) with no live run and no real activity for longer than
+   * stallMinutes goes to Blocked on GitHub and in Paperclip, with the reason on
+   * both sides, and its slot frees for the next Ready issue. Applied from the
+   * fresh board read like the other sweeps. The Paperclip task goes to blocked
+   * too, so sweepReleasedBlocked gives the card back only when the agent or a
+   * person takes the task out of blocked.
+   */
+  private async sweepStalled(): Promise<void> {
+    const board = this.freshBoard();
+    if (!board || !outboundAllowed(this.deps.config) || !this.deps.config.writeBack.projectStatus) return;
+    const wanted = new Map<string, string>();
+    try {
+      const since = new Map(board.state.items.map((i) => [normalizeName(`${i.repository}#${i.number}`), i.task?.lastActivityAt ?? ""] as const));
+      for (const t of decideBoard(board.state, board.config).transitions) {
+        if (t.name === "stalledToBlocked") wanted.set(t.key, since.get(t.key) ?? "");
+      }
+    } catch (error) {
+      this.deps.ctx.logger.warn("[plugin] board-machine stall sweep failed", { companyId: this.deps.companyId, error: errorOf(error).message });
+      return;
+    }
+    const minutes = board.config.stallMinutes;
+    for (let offset = 0, page = 0; wanted.size > 0 && page < 100; page += 1, offset += 1000) {
+      const batch = await this.links.list(1000, offset);
+      if (batch.length === 0) break;
+      for (const link of batch) {
+        const key = normalizeName(`${link.repository}#${link.number}`);
+        if (!wanted.has(key) || link.status === "unlinked") continue;
+        const since = wanted.get(key)!;
+        wanted.delete(key);
+        await this.safeOutbound(async () => {
+          const from = link.baseSnapshot.stateName ?? null;
+          const moved = await this.outbound.machineMove(link, BOARD_COLUMNS.blocked);
+          if (!moved) return;
+          await this.links.save(link);
+          const reason = stallReason(since, minutes);
+          const issue = await this.issue(link.issueId, true);
+          if (issue) {
+            if (issue.status !== "blocked") await this.updateIssue(issue.id, { status: "blocked" });
+            await this.comment(issue.id, reason);
+            await this.outbound.postComment(link, `stall:${since}`, reason, issue);
+            await this.links.save(link);
+          }
+          this.deps.ctx.logger.info("[plugin] board-machine stalled to blocked", { companyId: this.deps.companyId, externalKey: link.externalKey, from, column: moved, since, ruleId: "R19-stalled-task-to-blocked" });
+        });
+      }
     }
   }
 
@@ -1856,7 +1979,13 @@ export class SyncEngine {
     // cards admitted since that read. Without a fresh read, the legacy count.
     const board = this.freshBoard();
     const occupied = async () => (board ? occupancy(board.state, board.config) + board.admitted : (await this.workingOccupancy(agents, maxWorking!)).total);
-    if (maxWorking && route.agentId !== exclusive?.id && (await occupied()) >= maxWorking) {
+    // paperclip#451: the priority lane (SysAdmin > Manager > CTO) is outside
+    // the ceiling and runs one execution at a time; its head is never held.
+    const boardRole = board ? board.roles.get(route.agentId) ?? null : null;
+    if (board && boardRole && outsideCeiling(boardRole, board.config)) {
+      if (laneHeldRole(boardRole, board.config) && (board.laneAdmitted || laneExecuting(board.state, board.config))) return "exclusive_agent_busy";
+      if (board.config.priorityLane.some((r) => r === boardRole)) board.laneAdmitted = true;
+    } else if (maxWorking && route.agentId !== exclusive?.id && (await occupied()) >= maxWorking) {
       const stage = stages.length > 0 ? this.stageRank(route.agentId, agents) : Number.POSITIVE_INFINITY;
       if (Number.isFinite(stage)) this.stageWaiting = Math.min(this.stageWaiting, stage);
       return "working_limit";
@@ -2465,6 +2594,15 @@ export class SyncEngine {
     // agents-brain-community#571: a note on a closed issue (a production
     // report) is not a rejection. Only reopening the issue reopens the task.
     if (task.state.category === "terminal") return issue;
+    if (FINISHED.has(issue.status)) {
+      // paperclip#318 (#190, #225, #204): the agent posts its closing comment
+      // with the shared credential just before it marks the task done. A
+      // comment written at or before the task entered done/in_review is part
+      // of the delivery, never a rejection.
+      const since = this.finishedSince(link, issue);
+      if (since !== null) fresh = fresh.filter((c) => c.createdAt === null || Date.parse(c.createdAt) > since);
+      if (fresh.length === 0) return issue;
+    }
     const symphony = this.deps.config.runMode === "symphony_compatible";
     if (this.deps.config.reopenOnExternalComment && symphony && FINISHED.has(issue.status)) {
       return this.reopen(link, issue, task, fresh, `New GitHub comment on ${this.keyOf(link, task)}`);
@@ -2476,6 +2614,18 @@ export class SyncEngine {
     if (issue.status === "blocked") issue = await this.unblockOnAnswer(link, issue, fresh);
     if (this.deps.config.wakeOnExternalComment) await this.wake(link, issue, "github_external_comment");
     return issue;
+  }
+
+  /**
+   * paperclip#318: when the task entered done/in_review (epoch ms), or null.
+   * Paperclip's completedAt for done, and the moment the plugin saw the status
+   * event (link.finishedAt); the later one wins.
+   */
+  private finishedSince(link: TaskLink, issue: Issue): number | null {
+    const times = [issue.status === "done" ? issue.completedAt : null, link.finishedAt ?? null]
+      .map((t) => (t ? new Date(t).getTime() : NaN))
+      .filter((t) => Number.isFinite(t));
+    return times.length > 0 ? Math.max(...times) : null;
   }
 
   /**
@@ -2861,8 +3011,14 @@ export class SyncEngine {
     const board = this.freshBoard();
     if (!board) return false;
     const role = board.roles.get(route.agentId) ?? null;
-    if (!role || role === "devops" || board.config.outsideCeilingRoles.includes(role)) return false;
     const key = normalizeName(`${link.repository}#${link.number}`);
+    // paperclip#451: a lane role (Manager, CTO) waits while the lane executes.
+    if (role && laneHeldRole(role, board.config) && laneExecuting(board.state, board.config, key)) {
+      this.defer("exclusive_agent_busy", link.externalKey ?? key);
+      this.deps.ctx.logger.info("github label hand-off held by the priority lane", { companyId: this.deps.companyId, externalKey: link.externalKey, toAgent: route.agentId, lane: board.config.priorityLane, ruleId: "R08-ceiling-counts-whole-working-column" });
+      return true;
+    }
+    if (!role || role === "devops" || outsideCeiling(role, board.config)) return false;
     const others = board.state.items.filter((item) => normalizeName(`${item.repository}#${item.number}`) !== key);
     const occupiedByOthers = occupancy({ ...board.state, items: others }, board.config) + board.admitted;
     if (occupiedByOthers < maxWorking) {
@@ -3199,6 +3355,7 @@ export class SyncEngine {
     }
 
     if (next.category === "terminal") {
+      if (await this.reopenClosedByMerge(link, issue, task, prev.stateName)) return issue;
       if (CLOSED.has(issue.status)) return issue;
       if (this.deps.config.allowAutoClose && (issue.status === "backlog" || issue.status === "todo")) {
         await this.comment(issue.id, `${move}. Auto-close is on and no work started, so the issue was closed.`);
@@ -3251,6 +3408,41 @@ export class SyncEngine {
     link.baseSnapshot.paperclipStatus = status;
     this.settleConflicts(link, "closure", status);
     return updated;
+  }
+
+  /**
+   * paperclip#450: a closing keyword (`Closes #N`) in a pull request merged
+   * into the integration branch closes the issue as completed before the
+   * QA/Security/DevOps gates (paperclip#421 by PR #422, paperclip#435 by PR
+   * #441): the card went from Working to Done. An issue outside the
+   * governance repository that just closed as completed without
+   * agent:devops:production, whose latest `closed` event carries a commit
+   * (a merge, not a person), is reopened on GitHub. Its labels are untouched,
+   * so the stage label routes the card again and R12 brings it back from
+   * Done. Only on the close transition (this pass or the issues.closed
+   * webhook), so the events read costs 1-2 REST calls per closed issue.
+   */
+  private async reopenClosedByMerge(link: TaskLink, issue: Issue, task: ExternalTask, previousState: string): Promise<boolean> {
+    if (!outboundAllowed(this.deps.config) || task.envelope.stateReason !== "completed") return false;
+    if (task.labels.some((l) => normalizeName(l) === PRODUCTION_LABEL) || this.isGovernanceRepository(link.repository)) return false;
+    let commit: string | null = null;
+    try {
+      commit = await this.deps.client.closingCommit(link.repository, link.number);
+      if (!commit) return false;
+      await this.deps.client.reopenIssue(link.repository, link.number);
+    } catch (error) {
+      recordError(this.health, { ...errorOf(error), message: `${link.externalKey}: reopen after merge close: ${errorOf(error).message}`, at: this.nowIso() });
+      return false;
+    }
+    // The reopened issue comes back in its previous state: not a move.
+    link.expectedExternalState = previousState;
+    const key = this.keyOf(link, task);
+    this.deps.ctx.logger.info("[plugin] reopened issue closed by merge", {
+      companyId: this.deps.companyId, externalKey: key, commit, labels: task.labels,
+      reason: `closed as completed by commit ${commit} without ${PRODUCTION_LABEL}`,
+    });
+    await this.comment(issue.id, `GitHub ${key} was closed as completed by commit ${commit.slice(0, 12)} (a merged pull request with a closing keyword) without \`${PRODUCTION_LABEL}\`, before the QA/Security/DevOps gates. It was reopened on GitHub and keeps its stage label, so the card follows its rule again (paperclip#450).`);
+    return true;
   }
 
   /** The repository that holds the governance board (direct publication, agents-brain-community#672). */
@@ -3311,6 +3503,7 @@ export class SyncEngine {
     await this.comment(issue.id, this.pointer ? rejection : `${move}. The issue is reopened.${reasonText}`);
     const updated = await this.updateIssue(issue.id, { status: "todo" });
     link.baseSnapshot.paperclipStatus = "todo";
+    link.finishedAt = null;
     await this.wake(link, updated, "github_issue_reopened");
     return updated;
   }
@@ -3444,6 +3637,10 @@ export class SyncEngine {
     if (!link || link.status === "paused" || link.status === "unlinked") return false;
     const issue = await this.issue(issueId, true);
     if (!issue || issue.status === link.baseSnapshot.paperclipStatus) return false;
+    // paperclip#318: stamp when the task entered done/in_review, so comments
+    // written before it (the agent's closing comment) never reopen it.
+    const wasFinished = FINISHED.has(link.baseSnapshot.paperclipStatus);
+    link.finishedAt = !FINISHED.has(issue.status) ? null : wasFinished ? link.finishedAt ?? this.nowIso() : this.nowIso();
     link.baseSnapshot.paperclipStatus = issue.status;
     try {
       await this.outbound.projectStatus(link, issue);

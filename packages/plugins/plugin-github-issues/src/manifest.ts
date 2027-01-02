@@ -268,8 +268,9 @@ const manifest: PaperclipPluginManifestV1 = {
         "x-paperclip-section": "import",
         properties: {
           maxOpenPerAgent: { type: "integer", minimum: 1, title: "Open tasks per agent", description: "Most open (todo + in progress) imported tasks per agent. Empty = no limit." },
-          maxWorking: { type: "integer", minimum: 1, maximum: 50, default: 5, title: "Simultaneous tasks", description: "Most live imported tasks across all agents, and the instance run limit derived from this field. Deploy and the exclusive agent bypass the admission cap. Saving applies immediately on the next admission, with no restart and no code deploy. Empty = no global limit." },
+          maxWorking: { type: "integer", minimum: 1, maximum: 50, default: 5, title: "Simultaneous executions", description: "Most Paperclip executions at once (live agent tasks, not cards; paperclip#451), outside the priority lane, and the instance run limit derived from this field. A card moves to Working when its execution starts. Deploy and the exclusive agent bypass the admission cap. Saving applies immediately on the next admission, with no restart and no code deploy. Empty = no global limit." },
           priority: { type: "array", items: { type: "string" }, title: "Priority", description: "Labels or title words, highest first, e.g. agent:sysadmin, critical, governanca." },
+          priorityLane: { type: "array", items: { type: "string" }, title: "Priority lane", description: "Outside Simultaneous executions, one execution at a time, highest first (agent names or roles). The first is never held; the next runs only when none before it executes. Empty = SysAdmin, Manager, CTO." },
           exclusiveAgent: { type: "string", title: "Exclusive agent", description: "While this agent (name or ID) has a task in progress, no other agent receives a new task." },
           stages: { type: "array", items: { type: "string" }, title: "Stages", description: "Agents (names or IDs), highest priority first, e.g. SysAdmin, CTO, DevOps, Security, QA, Developer, Design/UX." },
           stageGate: { type: "string", title: "Stage gate", enum: ["pipeline", "priority"], default: "pipeline", description: "pipeline: an agent receives a new task only while no earlier stage has live work. priority: stages only order admission and dispatch; each agent holds its own task in parallel." },
@@ -314,6 +315,14 @@ const manifest: PaperclipPluginManifestV1 = {
           idleQueueHours: { type: "number", default: 2, minimum: 0, title: "No agent run with a waiting queue (hours)", description: "Alert when no agent ran for longer than this while tasks wait in todo, in progress, blocked or in review. 0 = off." },
           statusDrift: { type: "string", enum: ["fix", "alert", "off"], default: "fix", title: "Status drift with GitHub", description: "fix: write the missed status to GitHub (or read GitHub back) and alert only what is left. alert: only alert. off: do not check." },
         },
+      },
+      stallMinutes: {
+        type: "number",
+        default: 120,
+        minimum: 0,
+        title: "Stalled task to Blocked (minutes)",
+        description: "A task in progress, in review or blocked with no run, comment, status or label change for longer than this (the connector's own writes do not count) goes to Blocked on GitHub and in Paperclip with a comment on both sides, and frees its slot for the next Ready issue. Any role. 0 = off (paperclip#362).",
+        "x-paperclip-section": "import",
       },
       packages: {
         type: "object",

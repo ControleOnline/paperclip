@@ -11,6 +11,7 @@ export const AGENTS = [
   { id: "agent-qa", name: "QA", urlKey: "qa", status: "idle" },
   { id: "agent-triage", name: "Manager", urlKey: "manager", status: "idle" },
   { id: "agent-paused", name: "Sleeper", urlKey: "sleeper", status: "paused" },
+  { id: "agent-gone", name: "Retired", urlKey: "retired", status: "terminated" },
 ];
 
 export function baseConfig(overrides: Record<string, unknown> = {}): Record<string, unknown> {

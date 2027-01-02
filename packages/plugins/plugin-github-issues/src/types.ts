@@ -169,6 +169,8 @@ export interface TaskLink {
   blockedReactivatedAt?: string | null;
   /** paperclip#385: sub-issue total for which the parent already returned to todo once all were closed. */
   packageDoneAt?: string | null;
+  /** paperclip#318: when the plugin saw the task enter done/in_review (ISO); null once it leaves. */
+  finishedAt?: string | null;
   expectedExternalState: string | null;
   status: LinkStatus;
   statusBeforePause: LinkStatus | null;

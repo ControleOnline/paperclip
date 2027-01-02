@@ -19,7 +19,7 @@ const { working, ready, backlog, blocked, inReview, deploy, deployHlg, done } = 
 
 describe("board-machine: regras do Luiz (paperclip#348)", () => {
   it("every rule of the issue has a stable ruleId", () => {
-    expect(Object.keys(BOARD_RULES)).toHaveLength(18);
+    expect(Object.keys(BOARD_RULES)).toHaveLength(19);
     for (const id of Object.keys(BOARD_RULES)) expect(id).toMatch(/^R\d{2}-[a-z0-9-]+$/);
   });
 
@@ -258,9 +258,11 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     const gov = item(2, { repository: GOV_REPO, title: "[governanca] regra" });
     const critical = item(3, { labels: ["server-down"] });
     const cto = item(4, { labels: ["agent:cto"] });
-    expect(admitted(board([plain, gov, critical, cto]))).toEqual([3]);
-    expect(admitted(board([plain, gov, cto]))).toEqual([2]);
-    expect(admitted(board([plain, cto]))).toEqual([4]);
+    // paperclip#451: the CTO is in the priority lane (SysAdmin > Manager > CTO),
+    // outside the ceiling of 1, so it is admitted beside the best ranked card.
+    expect(admitted(board([plain, gov, critical, cto]))).toEqual([3, 4]);
+    expect(admitted(board([plain, gov, cto]))).toEqual([2, 4]);
+    expect(admitted(board([plain, cto]))).toEqual([1, 4]);
     // Same module as the work in Working goes first.
     const inOrders = item(10, { repository: "ControleOnline/api-platform-orders", column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) });
     expect(admitted(board([inOrders, item(11), item(12, { repository: "ControleOnline/api-platform-orders" })]), cfg({ maxWorking: 2 }))).toEqual([12]);
@@ -530,36 +532,50 @@ describe("board-machine: regras do Luiz (paperclip#348)", () => {
     expect(checkInvariants(state, state, c).filter((v) => v.ruleId === "R16-org-app-only-personal-login-flagged").map((v) => v.key)).toEqual(["controleonline/api-platform-common#1"]);
   });
 
-  it("R17: task in_review estacionada no próprio estágio não segura vaga: não ocupa o teto e sai de Working para Ready", () => {
+  it("R17: task de estágio em in_review fora do DevOps, esperando CI num monitor futuro, é in_progress com monitor: fica em Working e ocupa a vaga (paperclip#414)", () => {
     const later = "2027-01-26T15:00:00.000Z";
     const state = board([
-      // Parked in_review on a long monitor, no run, no person (app-community#2255 on 2026-12-28).
-      item(1, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_review", assigneeRole: "developer", monitorAt: later }) }),
-      // Same, but a run is active: live work, keeps its slot.
-      item(2, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_review", assigneeRole: "developer", monitorAt: later, activeRun: true }) }),
-      // Monitor already due: not parked.
-      item(3, { column: working, labels: ["agent:qa", "agent:developer:done", NA], task: task({ status: "in_review", assigneeRole: "qa", monitorAt: "2026-12-27T14:00:00.000Z" }) }),
+      // app-community#2393 on 2026-12-29 22:02Z: QA left in_review with a monitor waiting for Native Build Checks.
+      item(1, { column: working, labels: ["agent:qa", "agent:developer:done", NA], task: task({ status: "in_review", assigneeRole: "qa", monitorAt: later }) }),
+      // Same for a Developer waiting on CI in its own stage.
+      item(2, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_review", assigneeRole: "developer", monitorAt: later }) }),
+      item(3, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) }),
       item(4, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) }),
       item(5, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_progress", activeRun: true }) }),
       item(100),
-      item(101),
     ]);
     const c = cfg({ maxWorking: 5 });
     const decision = decideBoard(state, c);
-    expect(decision.summary.occupancy).toBe(4);
-    expect(at(decision, 1).name).toBe("parkedToReady");
-    expect(action(at(decision, 1), "moveColumn")).toMatchObject({ from: working, to: ready, ruleId: "R17-parked-in-review-frees-working" });
-    expect(at(decision, 2).name).toBe("none");
-    expect(at(decision, 3).name).not.toBe("parkedToReady");
-    expect(decision.summary.admitted).toBe(1);
+    // The waiting stage tasks hold their slots: the ceiling is full, nothing admitted.
+    expect(decision.summary.occupancy).toBe(5);
+    expect(decision.summary.admitted).toBe(0);
+    for (const n of [1, 2]) {
+      expect(at(decision, n).name).toBe("none");
+      expect(at(decision, n).ruleIds).toContain("R17-stage-in-review-stays-working");
+      expect(decision.transitions.some((t) => t.name === "parkedToReady")).toBe(false);
+    }
     const after = applyDecision(state, decision);
-    expect(find(after, 1).column).toBe(ready);
+    expect(find(after, 1).column).toBe(working);
+    expect(find(after, 2).column).toBe(working);
     expect(checkInvariants(state, after, c).filter((v) => v.ruleId === "R05-working-stays-until-in-review")).toEqual([]);
-    // Back in Ready while parked: never admitted again until the monitor is due.
-    expect(at(decideBoard(after, c), 1).name).toBe("none");
-    // A person holding the task is never parked out by the machine.
-    const human = board([item(1, { column: working, labels: ["agent:developer", NA], task: task({ status: "in_review", humanOwned: true, monitorAt: later }) })]);
-    expect(at(decideBoard(human, c), 1).name).not.toBe("parkedToReady");
+  });
+
+  it("R05 (paperclip#414): Working nunca volta a Ready para uma task de estágio esperando CI em in_review", () => {
+    const later = "2027-01-26T15:00:00.000Z";
+    const waiting = { column: working, labels: ["agent:qa", "agent:developer:done", NA], task: task({ status: "in_review", assigneeRole: "qa", monitorAt: later }) };
+    const state = board([item(1, waiting)]);
+    const c = cfg({ maxWorking: 5 });
+    // Pass after pass, the card stays in Working.
+    let current = state;
+    for (let i = 0; i < 3; i += 1) {
+      const decision = decideBoard(current, c);
+      expect(decision.transitions.flatMap((t) => t.actions).filter((a) => a.kind === "moveColumn" && a.to === ready)).toEqual([]);
+      current = applyDecision(current, decision);
+      expect(find(current, 1).column).toBe(working);
+    }
+    // A forced Working -> Ready on that card is an R05 violation: no R17 exception any more.
+    const moved = board([item(1, { ...waiting, column: ready })]);
+    expect(checkInvariants(state, moved, c).map((v) => v.ruleId)).toContain("R05-working-stays-until-in-review");
   });
 
   it("R17 (paperclip#423): hand-off pendente (label de outro estágio) não é estacionamento: o card fica em Working até o próximo agente pegar", () => {

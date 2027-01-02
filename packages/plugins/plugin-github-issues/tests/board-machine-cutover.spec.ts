@@ -56,7 +56,9 @@ describe("board-machine cut-over (paperclip#348)", () => {
   });
 
   it("R08: withColumn makes the cached board count the move toward the ceiling (ui-ppc#71)", () => {
-    const state = board([1, 2, 3, 4].map((n) => item(n, { column: working, labels: ["agent:developer"], task: task({ status: "in_progress", activeRun: true }) })).concat(item(5, { labels: ["agent:developer"] })));
+    const state = board([1, 2, 3, 4].map((n) => item(n, { column: working, labels: ["agent:developer"], task: task({ status: "in_progress", activeRun: true }) })).concat(item(5, { labels: ["agent:developer"], task: task({ status: "todo", held: true }) })));
+    // paperclip#451: a card counts when it carries an execution; the held Ready
+    // task reserves nothing until the card moves to Working.
     const config = cfg({ maxWorking: 5 });
     expect(occupancy(state, config)).toBe(4);
     const moved = withColumn(state, key(5), working);

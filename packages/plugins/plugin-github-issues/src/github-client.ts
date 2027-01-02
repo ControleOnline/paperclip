@@ -114,11 +114,11 @@ export function graphqlUrl(apiBaseUrl: string): string {
   return base.endsWith("/api/v3") ? `${base.slice(0, -3)}graphql` : `${base}/graphql`;
 }
 
-function nextLink(header: string | null): string | null {
+function nextLink(header: string | null, rel = "next"): string | null {
   if (!header) return null;
   for (const part of header.split(",")) {
-    const match = /<([^>]+)>\s*;\s*rel="next"/.exec(part);
-    if (match?.[1]) return match[1];
+    const match = /<([^>]+)>\s*;\s*rel="([^"]+)"/.exec(part);
+    if (match?.[1] && match[2] === rel) return match[1];
   }
   return null;
 }
@@ -504,6 +504,28 @@ export class GitHubClient {
   /** paperclip#384: marks the issue as blocked by another (REST id, not the number); it may live in another repository of the owner. */
   async addBlockedBy(repository: string, number: number, blockerId: number): Promise<void> {
     await this.request("POST", `${repoPath(repository)}/issues/${number}/dependencies/blocked_by`, { issue_id: blockerId });
+  }
+
+  /**
+   * paperclip#450: the commit that closed the issue (a merged pull request
+   * with a closing keyword, or a pushed commit), from its latest `closed`
+   * event; null when it was closed by hand or was never closed. Events are
+   * oldest first, so a long history jumps to the last page: at most 2 reads.
+   */
+  async closingCommit(repository: string, number: number): Promise<string | null> {
+    const path = `${repoPath(repository)}/issues/${number}/events?per_page=100`;
+    let response = await this.send("GET", `${this.base}${path}`);
+    const last = nextLink(response.headers.get("link"), "last");
+    if (last) response = await this.send("GET", last);
+    const page = await this.json<Array<{ event?: string; commit_id?: string | null }>>(response, path.split("?")[0] ?? path);
+    if (!Array.isArray(page)) throw new GitHubError("provider_payload", `GitHub ${path.split("?")[0]} did not return a list`);
+    const closed = page.filter((e) => e?.event === "closed").at(-1);
+    return closed?.commit_id ?? null;
+  }
+
+  /** paperclip#450: reopens an issue (state_reason "reopened"); its labels are kept. */
+  async reopenIssue(repository: string, number: number): Promise<void> {
+    await this.request("PATCH", `${repoPath(repository)}/issues/${number}`, { state: "open" });
   }
 
   async closeIssue(repository: string, number: number): Promise<void> {

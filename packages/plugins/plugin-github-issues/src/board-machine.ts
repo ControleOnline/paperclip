@@ -1,4 +1,4 @@
-import { normalizeName } from "./config.js";
+import { DEFAULT_STALL_MINUTES, normalizeName } from "./config.js";
 import {
   DEFAULT_DESIGN_POLICY,
   DESIGN_RELEASE_ACCEPTED_LABEL,
@@ -41,17 +41,18 @@ export const BOARD_RULES = {
   "R05-working-stays-until-in-review": "Uma vez Working, fica Working até In Review; nunca volta a Ready entre gates.",
   "R06-pipeline-rejection-returns-to-developer": "Pipeline Design/UX -> Developer -> DBA (só com mudança de banco) -> QA -> Security -> DevOps; rejeição volta ao Developer limpando gates seguintes.",
   "R07-gates-complete-wake-devops-handoff-in-review": "Gates completos acordam o DevOps na mesma rodada; hand-off do DevOps move para In Review. DevOps não trabalha Ready/Working; monitor só depois do Deploy.",
-  "R08-ceiling-counts-whole-working-column": "Teto de tasks simultâneas configurável: admissão nunca passa do teto contando a coluna Working inteira; Deploy, SysAdmin e card de pessoa sem agente (R15) fora do teto; estacionado em monitor futuro não ocupa teto nem fila; abaixo do teto com Ready elegível, repõe.",
+  "R08-ceiling-counts-whole-working-column": "Teto de execuções simultâneas do Paperclip configurável (padrão 5): conta execuções de agente (task viva em Working ou reservada em Ready), nunca cards sem execução; fila de prioridade separada fora do teto, uma execução por vez, SysAdmin > Manager > CTO (o Manager só quando o SysAdmin não executa, o CTO só quando nenhum dos dois executa; o SysAdmin sempre entra) (paperclip#451); Deploy e card de pessoa sem agente (R15) fora do teto; estacionado em monitor futuro não ocupa teto nem fila; abaixo do teto com Ready elegível, repõe.",
   "R09-priority-governance-blocks-backlog-groups": "Prioridade SysAdmin > CTO > DevOps; governança Ready antes de tudo exceto servidor fora/crítico; blocos por módulo; Backlog promovido por grupo só quando Ready limpar.",
-  "R10-human-columns-untouchable-in-review-frozen": "Backlog, Blocked e coluna humana intocáveis pelos automáticos; In Review nunca é reroteado para agente operacional nem volta a Ready.",
+  "R10-human-columns-untouchable-in-review-frozen": "Backlog, Blocked e coluna humana intocáveis pelos automáticos (única exceção: a task parada da R19 entra em Blocked); In Review nunca é reroteado para agente operacional nem volta a Ready.",
   "R11-publication-rule-from-config": "Publicação: regra temporária (In Review de hora em hora sem aprovação humana até Ready + Backlog promovido zerarem), depois aprovação humana + Deploy domingo 09:00; a regra vigente vem da configuração, com expiração explícita.",
   "R12-deploy-only-devops-production-to-done": "Deploy só DevOps; plugin não captura Deploy para agente operacional; produção -> Done.",
   "R13-quota-stops-without-fallback": "Cota estourada: Developer/DevOps/CTO param sem fallback e retomam a mesma execução; SysAdmin usa a cadeia de reserva dele; retry não duplica.",
   "R14-new-issue-in-backlog-autoadd-never-resets": "Issue nova nasce em Backlog; auto-add nunca reseta coluna de item existente.",
   "R15-human-working-stop-and-notify": "Task humana em Working capturada pelo Paperclip: parar e avisar o dono.",
   "R16-org-app-only-personal-login-flagged": "Agente só com GitHub App da organização; login pessoal é desvio detectável.",
+  "R19-stalled-task-to-blocked": "Task em in_progress, in_review ou blocked, de qualquer papel, sem run vivo e sem atividade real (run, comentário, troca de status/label; escrita do próprio plugin não conta) há mais de stallMinutes (config, padrão 120) vai de Ready/Working para Blocked, com motivo nos dois lados, e libera a vaga; card que só espera a RC do DevOps (gates completos) não ocupa vaga no Working (paperclip#362).",
   "R18-in-review-without-gates-returns-to-stage": "In Review é só homologação com gate completo: card aberto em In Review sem produção, sem RC congelada, com gates incompletos e label de estágio volta para Working com o agente do estágio (gate vale para todos, inclusive entrega de pessoa).",
-  "R17-parked-in-review-frees-working": "Task in_review estacionada no próprio estágio (monitor futuro, sem run e sem dono humano) não segura vaga: não ocupa o teto e sai de Working para Ready; volta pela admissão quando o monitor vence.",
+  "R17-stage-in-review-stays-working": "Zero Working -> Ready: task de estágio (QA, Security, Developer...) em in_review fora do DevOps, esperando CI ou serviço externo num monitor futuro, é tratada como in_progress com monitor: fica em Working e ocupa a vaga até In Review.",
 } as const;
 
 export type RuleId = keyof typeof BOARD_RULES;
@@ -87,6 +88,8 @@ const gatesAfterDeveloper = () => ["agent:developer:done", "agent:qa:accepted", 
 const own = (record: Record<string, string>, key: string): string | undefined => (Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined);
 const PROTOTYPE_REJECTED = ["agent:design-ux:prototype-rejected", "agent:design:prototype-rejected", "agent:ux:prototype-rejected"];
 const LIVE = new Set(["todo", "in_progress"]);
+/** paperclip#451: statuses where the agent execution is over (or never began). */
+const ENDED = new Set(["done", "cancelled", "backlog"]);
 /** paperclip#385: columns where a parent counts as admitted (its backlog children may join it). */
 const ADMITTED_PARENT_COLUMNS = new Set<string>(["ready", "working", "in review"]);
 const REOPENABLE = new Set(["backlog", "blocked", "done", "cancelled", "in_review"]);
@@ -111,6 +114,12 @@ export interface BoardTask {
    * cannot run until a person resolves the recovery action.
    */
   held?: boolean;
+  /**
+   * paperclip#362: ISO time of the task's last real activity (run, comment,
+   * status or label change; never the plugin's own writes). Absent = unknown:
+   * the task is never judged stalled.
+   */
+  lastActivityAt?: string | null;
 }
 
 export interface BoardItem {
@@ -167,6 +176,12 @@ export interface BoardConfig {
   rolePriority: string[];
   /** Roles outside the ceiling (R08). */
   outsideCeilingRoles: string[];
+  /**
+   * paperclip#451: the priority lane outside the ceiling, highest first. One
+   * execution at a time: a role runs only when no role of the lane executes;
+   * the first role (SysAdmin) is never held by the lane.
+   */
+  priorityLane: string[];
   /** Governance repositories (owner/repo globs) admitted before everything but critical (R09). */
   governanceRepositories: string[];
   /** Labels that mean "server down / critical": admitted before governance (R09). */
@@ -182,6 +197,8 @@ export interface BoardConfig {
   /** GitHub App logins of the organization (R16). A "[bot]" login always passes. */
   appLogins: string[];
   design: DesignPolicy;
+  /** paperclip#362 (R19): minutes without real activity before a live task goes to Blocked. 0 = off. */
+  stallMinutes: number;
 }
 
 export const DEFAULT_PUBLICATION: PublicationRule = {
@@ -197,6 +214,7 @@ export function boardConfig(overrides: Partial<BoardConfig> = {}): BoardConfig {
     maxWorking: 5,
     rolePriority: ["sysadmin", "cto", "devops"],
     outsideCeilingRoles: ["sysadmin"],
+    priorityLane: ["sysadmin", "manager", "cto"],
     governanceRepositories: [],
     criticalLabels: ["server-down", "critical", "incident"], // paperclip#454: English only
     repositoryOwners: [],
@@ -205,6 +223,7 @@ export function boardConfig(overrides: Partial<BoardConfig> = {}): BoardConfig {
     backlogPromotion: { enabled: false },
     appLogins: [],
     design: DEFAULT_DESIGN_POLICY,
+    stallMinutes: DEFAULT_STALL_MINUTES,
     ...overrides,
     publication: { ...DEFAULT_PUBLICATION, ...(overrides.publication ?? {}) },
   };
@@ -294,9 +313,10 @@ export function parkedOnMonitor(status: string, monitorAt: Date | string | null 
 }
 
 /**
- * R17: a task an agent left in_review on its own stage, parked on a future
- * monitor with no run, is not live work either. Only "in_review": a todo uses
- * parkedOnMonitor (the legacy count shares it), DevOps is excluded by the caller.
+ * R17: a task an agent left in_review on its own stage, waiting on a future
+ * monitor with no run (e.g. QA waiting for CI). paperclip#414: outside DevOps
+ * it is in_progress with a monitor: the card stays in Working and keeps its
+ * slot (R05), it never goes back to Ready. DevOps is excluded by the caller.
  */
 export function parkedInReview(
   task: Pick<BoardTask, "status" | "monitorAt" | "activeRun" | "humanOwned"> & Partial<Pick<BoardTask, "assigneeRole">>,
@@ -489,7 +509,10 @@ interface ItemView {
   /** Computed on first use: most of a 2,000+ item board (Backlog, Done) never needs it. */
   readonly owner: OwnerDecision;
   parked: boolean;
+  /** paperclip#414 (R17): a stage task in_review on a future monitor in Working: stays, holds its slot. */
+  waitingInReview: boolean;
   humanWorking: boolean;
+  nowMs: number;
 }
 
 function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
@@ -497,7 +520,12 @@ function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
   const task = item.task;
   // R07: DevOps never parks on a monitor before Deploy; its monitor does not exempt it.
   const devopsBeforeDeploy = task?.assigneeRole === "devops" && !DEPLOY_COLUMNS.has(column ?? "");
-  const parked = !!task && !devopsBeforeDeploy && (parkedOnMonitor(task.status, task.monitorAt, nowMs) || parkedInReview(task, nowMs, item.labels));
+  // paperclip#414 (R17): in Working, a stage task in_review on a future monitor
+  // (waiting for CI) is in_progress with a monitor, not parked: it keeps the
+  // card and its slot (R05). Elsewhere (Ready) it still neither queues nor counts.
+  const inReviewWait = !!task && !devopsBeforeDeploy && parkedInReview(task, nowMs, item.labels);
+  const waitingInReview = inReviewWait && column === BOARD_COLUMNS.working;
+  const parked = !!task && !devopsBeforeDeploy && (parkedOnMonitor(task.status, task.monitorAt, nowMs) || (inReviewWait && !waitingInReview));
   // R18: a gate review (QA, Security, DBA, Design/UX) of a person's delivery is
   // not a capture of the person's card; the person keeps the code.
   const humanWorking = column === BOARD_COLUMNS.working && (item.humanAssignees?.length ?? 0) > 0 && !gateReviewOfPerson(item);
@@ -512,7 +540,9 @@ function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
       return owner;
     },
     parked,
+    waitingInReview,
     humanWorking,
+    nowMs,
   };
 }
 
@@ -527,13 +557,17 @@ function view(item: BoardItem, config: BoardConfig, nowMs: number): ItemView {
 function occupiesSlot(v: ItemView, config: BoardConfig): boolean {
   if (!v.open) return false;
   const task = v.item.task;
-  if (task && config.outsideCeilingRoles.includes(task.assigneeRole ?? "")) return false;
+  if (task && outsideCeiling(task.assigneeRole, config)) return false;
   if (v.parked) return false;
+  if (awaitingRc(v)) return false;
   // paperclip#348 (29/12 20:35): a person works this Working card and no agent
   // runs it (R15). The ceiling counts agent executions; three cards a person
   // created and moved to Working held admission at 4/5 with one agent working.
   if (v.humanWorking && (!task || task.humanOwned || !task.assigneeRole || !(LIVE.has(task.status) || task.activeRun))) return false;
-  if (v.column === BOARD_COLUMNS.working) return true;
+  // paperclip#451 (Luiz, 02/01): the ceiling counts Paperclip executions, not
+  // cards. A Working card with no live agent task (a manual move, a finished
+  // round waiting for its move) is not an execution.
+  if (v.column === BOARD_COLUMNS.working) return !!task && !!task.assigneeRole && (task.activeRun || !ENDED.has(task.status));
   if (v.column === BOARD_COLUMNS.ready) {
     if (!task || !LIVE.has(task.status)) return false;
     // Gates complete: DevOps homologates in place without a slot (R07).
@@ -548,6 +582,73 @@ function occupiesSlot(v: ItemView, config: BoardConfig): boolean {
     return true;
   }
   return false;
+}
+
+/** paperclip#451: roles outside the ceiling: the listed ones and the priority lane. */
+export function outsideCeiling(role: string | null | undefined, config: BoardConfig): boolean {
+  if (!role) return false;
+  const key = roleKey(role);
+  return config.outsideCeilingRoles.map(roleKey).includes(key) || config.priorityLane.map(roleKey).includes(key);
+}
+
+/** paperclip#451: whether the role belongs to the priority lane but is not its head (held while the lane executes). */
+export function laneHeldRole(role: string | null | undefined, config: BoardConfig): boolean {
+  if (!role) return false;
+  const lane = config.priorityLane.map(roleKey);
+  const index = lane.indexOf(roleKey(role));
+  return index > 0;
+}
+
+/**
+ * paperclip#451: a role of the priority lane executes now (a live task in
+ * Ready/Working, not parked on a monitor nor held by a recovery action).
+ * `exceptKey` leaves one card out (the card being decided).
+ */
+export function laneExecuting(state: BoardState, config: BoardConfig, exceptKey: string | null = null): boolean {
+  const nowMs = Date.parse(state.now);
+  const lane = config.priorityLane.map(roleKey);
+  return state.items.some((item) => {
+    if (exceptKey && itemKey(item) === exceptKey) return false;
+    const v = view(item, config, nowMs);
+    return laneView(v, lane);
+  });
+}
+
+function laneView(v: ItemView, lane: string[]): boolean {
+  const task = v.item.task;
+  if (!v.open || !task || !task.assigneeRole || !lane.includes(roleKey(task.assigneeRole))) return false;
+  if (v.column !== BOARD_COLUMNS.ready && v.column !== BOARD_COLUMNS.working) return false;
+  if (v.parked || task.held || task.humanOwned) return false;
+  return LIVE.has(task.status) || task.activeRun;
+}
+
+/**
+ * paperclip#362 (point 3, R19): every gate accepted, the card only waits for
+ * the DevOps RC. Ready already left it out (R07); Working counted it, so cards
+ * waiting for the next RC held the ceiling. A non-DevOps run still counts.
+ */
+function awaitingRc(v: ItemView): boolean {
+  if (v.column !== BOARD_COLUMNS.working || v.owner.role !== "devops") return false;
+  const task = v.item.task;
+  return !task || task.assigneeRole === "devops" || !task.activeRun;
+}
+
+/** paperclip#362 (R19): statuses a stalled task can hold. */
+const STALL_STATUSES = new Set(["in_progress", "in_review", "blocked"]);
+
+/**
+ * paperclip#362 (R19): a live task with no live run and no real activity for
+ * longer than stallMinutes. A task parked on a future monitor waits for it;
+ * an unknown last activity is never stalled.
+ */
+export function stalled(task: BoardTask | null, config: Pick<BoardConfig, "stallMinutes">, nowMs: number): boolean {
+  if (!task || !STALL_STATUSES.has(task.status) || task.activeRun || task.humanOwned) return false;
+  if (!(config.stallMinutes > 0)) return false;
+  const last = toMs(task.lastActivityAt ?? null);
+  if (last === null) return false;
+  const monitor = toMs(task.monitorAt);
+  if (monitor !== null && monitor > nowMs) return false;
+  return nowMs - last > config.stallMinutes * 60_000;
 }
 
 /** R08 occupancy of a whole state, exported for the invariants and the shadow log. */
@@ -820,6 +921,15 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
 
   if (column !== BOARD_COLUMNS.ready && column !== BOARD_COLUMNS.working) return none(v, `column ${column} is not driven by the machine`, null);
 
+  // paperclip#362 (R19, owner's order over R10): a live task with no run and
+  // no real activity for longer than stallMinutes goes to Blocked and frees
+  // its slot, whatever the role. A card that only waits for the DevOps RC
+  // (gates complete) is not stalled: it holds no slot and enters the next RC.
+  if (v.owner.role !== "devops" && !(v.owner.role === null && v.owner.ruleIds.includes("R07-gates-complete-wake-devops-handoff-in-review"))
+    && stalled(task, config, v.nowMs)) {
+    return transition(v, "stalledToBlocked", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.blocked, ruleId: "R19-stalled-task-to-blocked" }]);
+  }
+
   // R07: gates complete -> DevOps homologates now; DevOps finished -> In Review.
   if (v.owner.ruleIds.includes("R07-gates-complete-wake-devops-handoff-in-review") && v.owner.role === null) {
     if (task?.activeRun) return none(v, "a run is still active: hand-off after it ends", "R02-one-execution-per-issue");
@@ -868,13 +978,10 @@ function decideItem(v: ItemView, config: BoardConfig, quota: Set<string>): Board
     if (task.assigneeRole === "devops") return none(v, "DevOps run without the gates: re-routed when it ends", "R07-gates-complete-wake-devops-handoff-in-review");
     return none(v, "work running", "R05-working-stays-until-in-review");
   }
-  if (v.parked) {
-    // R17: a card parked in_review leaves Working, so the column shows only live work.
-    if (task.status === "in_review") {
-      return transition(v, "parkedToReady", [{ kind: "moveColumn", from: column, to: BOARD_COLUMNS.ready, ruleId: "R17-parked-in-review-frees-working" }]);
-    }
-    return none(v, "parked on a future monitor: no slot", "R08-ceiling-counts-whole-working-column");
-  }
+  // paperclip#414 (R17): a stage task waiting in_review on its monitor (CI)
+  // stays in Working with its execution; never Working -> Ready (R05).
+  if (v.waitingInReview) return none(v, "stage task waiting on its monitor: stays Working, holds its slot", "R17-stage-in-review-stays-working");
+  if (v.parked) return none(v, "parked on a future monitor: no slot", "R08-ceiling-counts-whole-working-column");
   const sameOwner = task.assigneeRole === role;
   const pendingLabels = labelActions(v, role, "R05-working-stays-until-in-review").length > 0;
   if (sameOwner && task.status === "todo" && !pendingLabels) {
@@ -897,8 +1004,10 @@ function admissionRank(v: ItemView, config: BoardConfig, workingBlocks: Set<stri
   const labels = v.item.labels.map(normalizeName);
   const critical = labels.some((l) => config.criticalLabels.map(normalizeName).includes(l)) ? 0 : 1;
   const governance = config.governanceRepositories.some((g) => repositoryMatches(g, v.item.repository)) ? 0 : 1;
-  const roleIndex = config.rolePriority.indexOf(v.owner.role ?? "");
-  const role = roleIndex === -1 ? config.rolePriority.length : roleIndex;
+  // paperclip#451: the priority lane (SysAdmin > Manager > CTO) ranks first.
+  const order = [...config.priorityLane.map(roleKey), ...config.rolePriority.filter((r) => !config.priorityLane.map(roleKey).includes(roleKey(r)))];
+  const roleIndex = order.indexOf(roleKey(v.owner.role ?? ""));
+  const role = roleIndex === -1 ? order.length : roleIndex;
   const block = workingBlocks.has(blockOf(v.item)) ? 0 : 1;
   const p = labels.map((l) => PRIORITY_LABEL.exec(l)?.[1]).find((d) => d !== undefined);
   return [critical, governance, role, block, p === undefined ? 9 : Number(p), normalizeName(v.item.repository), v.item.number];
@@ -967,9 +1076,23 @@ export function decideBoard(state: BoardState, config: BoardConfig): BoardDecisi
     .map(({ v, index }) => ({ v, index, rank: admissionRank(v, config, workingBlocks) }))
     .sort((a, b) => compareRank(a.rank, b.rank));
   let admitted = 0;
+  // paperclip#451: the priority lane runs one execution at a time.
+  const lane = config.priorityLane.map(roleKey);
+  let laneBusy = views.some((v, i) => {
+    const t = transitions[i];
+    const projected = t && t.name !== "none" ? view(applyTransition(v.item, t, state.now, {}).item, config, nowMs) : v;
+    return laneView(projected, lane);
+  });
   for (const { v, index } of candidates) {
     const role = v.owner.role!;
-    const outside = config.outsideCeilingRoles.includes(role);
+    const outside = outsideCeiling(role, config);
+    if (lane.includes(roleKey(role))) {
+      if (laneHeldRole(role, config) && laneBusy) {
+        transitions[index] = none(v, `priority lane busy: one execution at a time (${config.priorityLane.join(" > ")})`, "R08-ceiling-counts-whole-working-column");
+        continue;
+      }
+      laneBusy = true;
+    }
     if (!outside && occupied >= config.maxWorking) {
       transitions[index] = none(v, `ceiling ${config.maxWorking} reached (occupancy ${occupied})`, "R08-ceiling-counts-whole-working-column");
       continue;
@@ -1216,9 +1339,8 @@ export function checkInvariants(before: BoardState, after: BoardState, config: B
     if (!was || was === item) continue;
 
     // R05: Working never goes back to Ready (or Backlog) between gates.
-    // R17: a card parked in_review is the one exception (it was not between gates).
-    const parkedOut = column === BOARD_COLUMNS.ready && !!was.task && parkedInReview(was.task, nowMs, was.labels);
-    if (wasColumn === BOARD_COLUMNS.working && (column === BOARD_COLUMNS.ready || column === BOARD_COLUMNS.backlog) && !parkedOut) {
+    // paperclip#414: no exception, a stage task waiting in_review included (R17).
+    if (wasColumn === BOARD_COLUMNS.working && (column === BOARD_COLUMNS.ready || column === BOARD_COLUMNS.backlog)) {
       violations.push({ ruleId: "R05-working-stays-until-in-review", key, message: `Working -> ${column}` });
     }
 
@@ -1286,7 +1408,7 @@ export function checkInvariants(before: BoardState, after: BoardState, config: B
   }
   const quota = new Set((after.quotaExhaustedRoles ?? []).map(roleKey));
   // A card promoted from Backlog in this same pass is admitted on the next one.
-  const eligible = views.filter((v) => eligibleForAdmission(v, quota) && !config.outsideCeilingRoles.includes(v.owner.role ?? "")
+  const eligible = views.filter((v) => eligibleForAdmission(v, quota) && !outsideCeiling(v.owner.role, config)
     && normalizeName(prior.get(v.key)?.column ?? "") !== BOARD_COLUMNS.backlog);
   if (occAfter < config.maxWorking && eligible.length > 0) {
     violations.push({ ruleId: "R08-ceiling-counts-whole-working-column", key: null, message: `occupancy ${occAfter} below ceiling ${config.maxWorking} with ${eligible.length} eligible Ready card(s)` });

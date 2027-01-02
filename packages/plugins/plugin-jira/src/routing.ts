@@ -133,10 +133,13 @@ export function resolveRoute(
 
   if (config.defaultAgentId && usable(config.defaultAgentId, "default_route")) return decide(config.defaultAgentId, "default_route");
 
-  if (config.triageAgentId && byId.has(config.triageAgentId)) {
+  // The triage agent gets the same availability check as every other target:
+  // a terminated or paused triage agent would leave the task with an assignee
+  // that can never run it (paperclip#35).
+  if (config.triageAgentId && usable(config.triageAgentId, "triage agent")) {
     return { agentId: config.triageAgentId, ruleKind: "triage_fallback", unresolved: true, warnings, fingerprint };
   }
-  warnings.push("triage agent is not configured or missing");
+  if (!config.triageAgentId) warnings.push("triage agent is not configured");
   return { agentId: null, ruleKind: "triage_fallback", unresolved: true, warnings, fingerprint };
 }
 
@@ -175,4 +178,29 @@ export function resolveDeliveryAgent(config: JiraConnectorConfig, agents: Routab
     if (available(agent)) return agent.id;
   }
   return null;
+}
+
+/**
+ * Lists every agent the connector settings reference (delivery, reviewer,
+ * default, triage, and enabled rules) that is not an available agent of this
+ * company. The engine reports these as connector health warnings on each sync
+ * and on every settings save, so an agent terminated or paused after it was
+ * configured shows up in the panel instead of silently stranding tasks
+ * (paperclip#35).
+ */
+export function auditAgentRefs(config: JiraConnectorConfig, agents: RoutableAgent[]): string[] {
+  const warnings: string[] = [];
+  const check = (agent: RoutableAgent | null | undefined, ref: string, source: string): void => {
+    if (!agent) warnings.push(`${source} references ${ref}, which is not an agent of this company`);
+    else if (UNAVAILABLE.has(agent.status)) warnings.push(`${source} references agent ${agent.name} in status ${agent.status}`);
+  };
+  const byId = (id: string) => agents.find((a) => a.id === id);
+  if (config.deliveryAgent) check(findAgentByName(agents, config.deliveryAgent), `"${config.deliveryAgent}"`, "routing.deliveryAgent");
+  if (config.reviewerAgent) check(findAgentByName(agents, config.reviewerAgent), `"${config.reviewerAgent}"`, "routing.reviewerAgent");
+  if (config.defaultAgentId) check(byId(config.defaultAgentId), config.defaultAgentId, "routing.defaultAgentId");
+  if (config.triageAgentId) check(byId(config.triageAgentId), config.triageAgentId, "routing.triageAgentId");
+  for (const rule of config.routingRules) {
+    if (rule.enabled) check(byId(rule.agentId), rule.agentId, `routing rule ${rule.kind} "${rule.match}"`);
+  }
+  return warnings;
 }
