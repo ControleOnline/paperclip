@@ -14610,6 +14610,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         resultJson: mode === "legacy_pre_provider"
           ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
           : null,
+        // An unknown legacy outcome comes from a dispatched attempt. A run that
+        // never left the queue has nothing to reconcile (#249).
+        ...(mode === "legacy_unknown" ? { startedAt: new Date() } : {}),
       })
       .where(eq(heartbeatRuns.id, child.runId));
     const heartbeat = heartbeatService(db);

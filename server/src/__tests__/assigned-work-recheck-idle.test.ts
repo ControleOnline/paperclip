@@ -22,7 +22,9 @@ describeIssueRecovery("assigned-work re-checks of tasks whose continuation is re
       companyId: f.companyId, title: `Refused task ${index}`, status: "in_progress", assigneeAgentId: f.agentId,
     }))).returning({ id: issues.id });
     await db.insert(heartbeatRuns).values(tasks.map(task => ({ companyId: f.companyId, agentId: f.agentId,
-      status: "failed", errorCode: "adapter_failed", finishedAt: new Date(Date.now() - HOUR), contextSnapshot: { issueId: task.id } })));
+      // Dispatched attempts: a run that never left the queue has nothing to reconcile (#249).
+      status: "failed", errorCode: "adapter_failed", startedAt: new Date(Date.now() - HOUR - MINUTE),
+      finishedAt: new Date(Date.now() - HOUR), contextSnapshot: { issueId: task.id } })));
     return { ...f, tasks };
   }
 
@@ -76,7 +78,7 @@ describeIssueRecovery("assigned-work re-checks of tasks whose continuation is re
     const before = await attempts(f.companyId, target);
     await state.db.transaction(async tx => {
       const [run] = await tx.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed",
-        errorCode: "adapter_failed", finishedAt: new Date(), contextSnapshot: { issueId: target } }).returning();
+        errorCode: "adapter_failed", startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: target } }).returning();
       await notifyNativeStatusReassessment(tx, { companyId: f.companyId, runId: run!.id });
     });
     await advance(2 * MINUTE);

@@ -1,7 +1,9 @@
 import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
-import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
+
+type Run = typeof heartbeatRuns.$inferSelect;
 
 export function isPreDispatchResourceWait(run: Pick<typeof heartbeatRuns.$inferSelect,
   "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
@@ -57,4 +59,56 @@ export function noRetainedExecutionPredicate() {
       where ${and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
         eq(heartbeatRunEvents.runId, heartbeatRuns.id), executionStartedEventPredicate())})`,
   );
+}
+
+/** Every column that dispatch writes once a run leaves the queue. */
+const DISPATCH_FIELDS = ["startedAt", "runtimeModeResolvedAt", "processPid", "processGroupId", "processStartedAt",
+  "nativeIssueId", "nativeSessionId", "sessionIdAfter", "controllerBootId", "controllerLeaseExpiresAt",
+  "executionStage"] as const satisfies ReadonlyArray<keyof Run>;
+/** Terminal statuses a legacy run can reach while it is still waiting for dispatch. */
+const NEVER_DISPATCHED_STATUSES = ["failed", "cancelled"] as const;
+/** A dispatch refused behind an existing hold proves itself only through its own
+ * executionWait receipt (pre-dispatch-execution-wait.ts), never by empty fields. */
+const RECEIPT_ONLY_DISPATCH_REFUSAL = "execution_reconciliation_required";
+
+export type NeverDispatchedLegacyRunCandidate = Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson">
+  & Partial<Pick<Run, (typeof DISPATCH_FIELDS)[number]>>;
+
+/**
+ * Row-level candidate for a legacy run that ended (failed or cancelled) before
+ * dispatch: every dispatch field is still empty and no saved-file recovery is
+ * owed. A missing field counts as unknown, never as empty. This alone is not
+ * proof; isNeverDispatchedLegacyRunVerified confirms it against retained state.
+ */
+export function isNeverDispatchedLegacyRunCandidate(run: NeverDispatchedLegacyRunCandidate): boolean {
+  return run.runtimeMode === "legacy"
+    && (NEVER_DISPATCHED_STATUSES as readonly string[]).includes(run.status)
+    && run.errorCode !== RECEIPT_ONLY_DISPATCH_REFUSAL
+    && DISPATCH_FIELDS.every(field => run[field] === null)
+    && run.resultJson?.workspaceRestoreFailure !== "restore_unsafe_archive"
+    && !hasRequiredWorkspaceRecovery(run.resultJson);
+}
+
+/** A legacy run that failed or was cancelled with no retained execution: no
+ * dispatch field, runner state, lease, native finalization or execution event. */
+export function neverDispatchedLegacyRunPredicate() {
+  return and(
+    eq(heartbeatRuns.runtimeMode, "legacy"),
+    inArray(heartbeatRuns.status, [...NEVER_DISPATCHED_STATUSES]),
+    sql`${heartbeatRuns.errorCode} is distinct from ${RECEIPT_ONLY_DISPATCH_REFUSAL}`,
+    noRetainedExecutionPredicate(),
+  );
+}
+
+/**
+ * A legacy run that never left the queue never called its provider, so there
+ * is no unknown action outcome to reconcile. Both the row and every retained
+ * execution reference must agree; any dispatch evidence keeps the hold.
+ */
+export async function isNeverDispatchedLegacyRunVerified(db: Db, run: Run): Promise<boolean> {
+  if (!isNeverDispatchedLegacyRunCandidate(run)) return false;
+  const [unstarted] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), neverDispatchedLegacyRunPredicate(),
+  )).limit(1);
+  return Boolean(unstarted);
 }
