@@ -3,6 +3,29 @@ import { stageRoles } from "./board-machine.js";
 import { classifyDesign, designGateSatisfied, designPolicyOf } from "./design.js";
 import type { PromotionHost } from "./backlog-promotion.js";
 import { projectIssues, type ProjectIssueItem } from "./project-queries.js";
+import type { GitHubRawIssue } from "./github-client.js";
+
+const PRODUCTION_LABEL = "agent:devops:production";
+/** An unchecked Markdown task-list item ("- [ ] ..." / "* [ ] ..." / "1. [ ] ..."). */
+const OPEN_CHECKLIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+\[ \]/m;
+
+/**
+ * agents-brain-community#723 (api-platform-integration#455): a parent whose
+ * own delivery is already in production stays open on purpose while a
+ * sub-issue is open (the production close, CON-1741, skips it). Nothing
+ * closed it once the last sub-issue closed, so it depended on someone
+ * remembering. True when the open parent carries agent:devops:production,
+ * GitHub reports every sub-issue closed, and its body has no unchecked
+ * checklist item (pending infra work keeps it open for a person).
+ */
+export function deliveredParentComplete(raw: Pick<GitHubRawIssue, "state" | "labels" | "body" | "sub_issues_summary">): boolean {
+  if (raw.state !== "open") return false;
+  const total = raw.sub_issues_summary?.total ?? 0;
+  if (total <= 0 || (raw.sub_issues_summary?.completed ?? 0) < total) return false;
+  const labels = (raw.labels ?? []).map((l) => normalizeName(typeof l === "string" ? l : l.name ?? ""));
+  if (!labels.includes(PRODUCTION_LABEL)) return false;
+  return !OPEN_CHECKLIST_ITEM.test(raw.body ?? "");
+}
 
 /**
  * ControleOnline fork (paperclip#385): finish the package of an admitted parent.
